@@ -185,6 +185,152 @@ Accept a candidate only when the framed point estimate improves and its 95%
 interval excludes a slowdown greater than 3%; the Direct point estimate may
 regress by at most 3%.
 
+## Results (2026-12-04, same-ELF three-datapath A/B/C and honk-tun vs sing-box 1.15 new Go stack)
+
+Isolated DUT `w6-dut`: lab KVM `10.10.10.49` (4 vCPUs, kernel `7.4.0-070400rc2-generic`) to controlled fixture `10.10.10.70`. Both `w6-src` and `veth-lab` used `rx/tx/tso/gso/gro/rxvlan/txvlan off`; both uplinks were unchanged. These reverse-flow results apply to this KVM/veth only, not WAN, physical NICs or AF_XDP ZeroCopy. `rprx`: `NOT_RUN`.
+
+Cold is the first successful HTTP request after readiness, not process startup time: median of 3 in main, one observation in reverse and multiqueue. Hot is p50/p95 of 15 requests. TCP is the median receiver Mbps of 3×8 s reverse single-stream runs, with that run’s process CPU and RSS; 100% is one core, not whole-host cost. UDP combines 15 echoes and a saturated 8 s reverse flood of 1200 B datagrams; loss is not WAN loss. Loaded columns pair background TCP Mbps with 100 HTTP probes at 250 ms intervals over 25 s. RSS is KiB divided by 1024; only display values are rounded. Reverse checks did not measure UDP or loaded latency.
+
+With default offloads the SYN seen by XDP-copy carried `0x1793` (the `CHECKSUM_PARTIAL` pseudo-header seed); the required full TCP checksum was `0x3e16` and HTTP did not succeed. On a different SYN with all seven off, the field and full recomputation both read `0xcc1f`. XDP-copy / TUN returned HTTP 200 / 200 on the same ELF. This diagnoses the veth case, not physical NICs.
+
+All 6 drops in the TC/Hysteria2 diagnostic rerun were ICMP Type 3 Code 3 (port unreachable), quoting that stage’s reverse iperf UDP flow. The earlier aggregate has no per-packet attribution.
+
+### A · Three datapaths, one ELF
+
+`honk-tc`, `honk-xdp-copy` and `honk-tun` used one honk ELF. Tested bench commit `de053394` merged source `041a5385`; the paired campaign reused this ELF, not a build of today’s documentation merge.
+
+#### Main · TC → XDP-copy → TUN
+
+| Protocol | Arm | Cold / hot p50 / p95 (ms) | TCP Mbps / CPU% / RSS MiB | Echo p50 ms · failed/n | UDP kpps / loss% / CPU% / RSS MiB | Load Mbps | p50 / p95 / p99 / max (ms) | Failed/n |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| direct | TC | 2.92 / 1.01 / 1.80 | 9393.73 / 70.3 / 59.98 | 0.35 · 0/15 | 246.70 / 64.80 / 140.2 / 46.47 | 9402.71 | 3.06 / 5.38 / 6.24 / 7.43 | 0/100 |
+| direct | XDP-copy | 2.98 / 0.83 / 1.42 | 6521.77 / 147.1 / 52.36 | 0.17 · 0/15 | 695.24 / 0.81 / 150.9 / 52.78 | 6423.40 | 2.26 / 2.81 / 2.99 / 3.92 | 0/100 |
+| direct | TUN | 2.78 / 0.77 / 2.16 | 9408.10 / 85.8 / 40.55 | 0.10 · 0/15 | 600.00 / 14.49 / 115.7 / 40.99 | 9410.19 | 2.77 / 3.42 / 3.51 / 3.64 | 0/100 |
+| hysteria2 | TC | 3.69 / 1.04 / 2.32 | 2365.59 / 61.9 / 46.43 | 0.29 · 0/15 | 109.66 / 79.23 / 98.3 / 47.38 | 2210.56 | 2.01 / 2.42 / 2.85 / 3.18 | 0/100 |
+| hysteria2 | XDP-copy | 4.05 / 0.99 / 2.29 | 2495.59 / 106.5 / 52.63 | 0.20 · 0/15 | 112.21 / 78.81 / 68.1 / 46.22 | 2296.21 | 1.97 / 2.43 / 2.61 / 3.96 | 0/100 |
+| hysteria2 | TUN | 3.83 / 1.14 / 2.18 | 2409.06 / 79.7 / 40.04 | 0.18 · 0/15 | 108.08 / 79.49 / 101.4 / 39.80 | 2216.53 | 2.01 / 2.75 / 3.05 / 3.24 | 0/100 |
+| tuic | TC | 3.61 / 1.03 / 2.99 | 3310.45 / 89.5 / 50.50 | 0.20 · 0/15 | 118.09 / 77.66 / 111.0 / 47.31 | 3241.15 | 1.98 / 2.31 / 2.80 / 3.02 | 0/100 |
+| tuic | XDP-copy | 3.70 / 1.05 / 1.83 | 3349.51 / 108.8 / 48.27 | 0.24 · 0/15 | 120.94 / 77.09 / 63.1 / 45.96 | 3349.49 | 1.92 / 2.38 / 2.68 / 3.53 | 0/100 |
+| tuic | TUN | 3.72 / 0.60 / 1.93 | 3216.18 / 103.0 / 41.89 | 0.37 · 0/15 | 118.27 / 77.58 / 109.5 / 40.85 | 3331.94 | 2.04 / 2.57 / 2.79 / 3.09 | 0/100 |
+| ss2022 | TC | 3.38 / 0.98 / 1.85 | 9394.13 / 73.3 / 69.35 | 0.47 · 0/15 | 228.70 / 50.60 / 133.9 / 70.66 | 9397.89 | 2.62 / 7.36 / 10.99 / 13.72 | 0/100 |
+| ss2022 | XDP-copy | 3.38 / 0.96 / 2.14 | 6632.94 / 154.5 / 71.80 | 0.18 · 0/15 | 346.10 / 25.31 / 138.0 / 71.74 | 6042.47 | 2.79 / 4.56 / 7.68 / 8.21 | 0/100 |
+| ss2022 | TUN | 4.04 / 1.18 / 1.67 | 9403.33 / 101.5 / 45.30 | 0.12 · 0/15 | 267.80 / 41.58 / 148.8 / 43.47 | 9405.14 | 3.05 / 9.06 / 13.43 / 13.82 | 0/100 |
+| trojan | TC | 7.61 / 2.43 / 6.96 | 9364.56 / 76.3 / 65.34 | 0.32 · 0/15 | 191.08 / 63.88 / 128.7 / 66.32 | 9364.29 | 2.10 / 6.37 / 7.49 / 8.01 | 0/100 |
+| trojan | XDP-copy | 7.51 / 5.62 / 6.46 | 6181.36 / 155.0 / 61.68 | 0.14 · 0/15 | 438.88 / 11.01 / 174.6 / 57.77 | 5856.54 | 4.62 / 8.67 / 14.81 / 15.95 | 0/100 |
+| trojan | TUN | 7.04 / 3.28 / 6.10 | 9384.73 / 109.5 / 43.74 | 0.09 · 0/15 | 238.30 / 54.34 / 159.4 / 45.10 | 9394.06 | 4.42 / 8.71 / 13.69 / 19.14 | 0/100 |
+| anytls-sb | TC | 3.15 / 1.00 / 4.82 | 9389.78 / 84.5 / 50.61 | 0.51 · 0/15 | 169.54 / 66.20 / 110.2 / 47.73 | 9381.79 | 2.48 / 5.68 / 16.35 / 16.97 | 0/100 |
+| anytls-sb | XDP-copy | 3.49 / 0.70 / 4.69 | 6143.25 / 167.1 / 95.42 | 0.26 · 0/15 | 170.59 / 65.51 / 65.6 / 46.77 | 6043.82 | 1.99 / 5.89 / 8.82 / 9.22 | 0/100 |
+| anytls-sb | TUN | 3.07 / 1.36 / 5.66 | 9382.87 / 116.9 / 46.25 | 0.26 · 0/15 | 171.73 / 65.35 / 120.3 / 40.99 | 9389.74 | 2.32 / 6.91 / 12.33 / 15.97 | 0/100 |
+| anytls-go | TC | 2.71 / 0.83 / 4.04 | 9385.25 / 85.0 / 72.02 | 0.16 · 0/15 | 170.43 / 66.76 / 107.0 / 52.84 | 9367.95 | 2.52 / 10.09 / 14.35 / 14.75 | 0/100 |
+| anytls-go | XDP-copy | 2.88 / 1.16 / 3.68 | 6632.02 / 168.9 / 107.69 | 0.50 · 0/15 | 173.54 / 65.83 / 67.9 / 60.58 | 6479.87 | 1.86 / 6.22 / 10.41 / 14.83 | 0/100 |
+| anytls-go | TUN | 2.54 / 1.12 / 4.17 | 9376.79 / 121.9 / 48.51 | 0.17 · 0/15 | 168.26 / 67.19 / 116.7 / 41.18 | 9361.74 | 2.32 / 8.80 / 16.04 / 16.45 | 0/100 |
+| juicity | TC | 3.97 / 1.28 / 2.49 | 2625.30 / 71.0 / 44.18 | 0.21 · 0/15 | 132.37 / 75.21 / 157.5 / 50.36 | 2577.13 | 1.93 / 2.28 / 2.98 / 3.19 | 0/100 |
+| juicity | XDP-copy | 3.33 / 1.01 / 2.15 | 2615.67 / 116.4 / 46.91 | 0.48 · 0/15 | 133.11 / 74.86 / 94.2 / 43.07 | 2529.27 | 1.84 / 2.20 / 2.60 / 2.94 | 0/100 |
+| juicity | TUN | 3.38 / 0.97 / 1.43 | 2592.16 / 90.3 / 39.47 | 0.23 · 0/15 | 135.13 / 74.52 / 141.6 / 40.13 | 2522.66 | 1.90 / 2.41 / 3.50 / 3.69 | 0/100 |
+
+#### Reverse check · TUN → XDP-copy → TC
+
+| Protocol | Arm | Cold / hot p50 / p95 (ms) | TCP Mbps / CPU% / RSS MiB | TCP Δ% vs main |
+| --- | --- | --- | --- | --- |
+| direct | TUN | 2.23 / 0.86 / 1.94 | 9410.12 / 82.5 / 40.64 | +0.0 |
+| direct | XDP-copy | 2.53 / 0.77 / 1.88 | 5804.61 / 142.9 / 65.60 | -11.0 |
+| direct | TC | 2.02 / 0.80 / 2.29 | 9398.47 / 69.7 / 60.43 | +0.1 |
+| ss2022 | TUN | 3.52 / 1.29 / 1.96 | 9401.28 / 105.8 / 46.39 | -0.0 |
+| ss2022 | XDP-copy | 2.37 / 1.05 / 1.87 | 6488.04 / 151.4 / 50.25 | -2.2 |
+| ss2022 | TC | 2.63 / 0.99 / 2.06 | 9391.04 / 68.9 / 69.53 | -0.0 |
+| hysteria2 | TUN | 2.21 / 1.22 / 2.34 | 2469.58 / 82.4 / 40.59 | +2.5 |
+| hysteria2 | XDP-copy | 4.23 / 1.10 / 2.28 | 2445.48 / 95.6 / 56.79 | -2.0 |
+| hysteria2 | TC | 2.12 / 1.10 / 2.33 | 2407.23 / 66.5 / 50.43 | +1.8 |
+| trojan | TUN | 6.30 / 4.99 / 6.31 | 9382.31 / 111.9 / 43.59 | -0.0 |
+| trojan | XDP-copy | 9.83 / 5.18 / 7.50 | 6510.85 / 152.5 / 66.13 | +5.3 |
+| trojan | TC | 7.38 / 2.78 / 6.41 | 9354.34 / 80.7 / 46.46 | -0.1 |
+
+Direct reverse TCP reached 9393.73 / 9408.10 Mbps on TC / TUN versus 6521.77 on XDP-copy. Direct UDP reverses that ranking: XDP-copy 695.24, TUN 600.00, TC 246.70 kpps. TC had the lowest direct TCP process CPU; Hysteria2, TUIC and Juicity TCP varied far less by datapath than direct. One reverse pass cannot separate drift from order effects.
+
+#### A/B/C · FORWARD DROP
+
+| Phase / arm | Active/starts | tcp_pure_rst | tcp_non_rst | udp | icmp | other | Control SYN |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| main/tc | 24/24 | 0 | 0 | 0 | 24 | 0 | 24 |
+| main/xdp | 24/24 | 0 | 0 | 0 | 0 | 0 | 24 |
+| main/tun | 24/24 | 0 | 0 | 0 | 0 | 0 | 24 |
+| reverse/tun | 4/4 | 0 | 0 | 0 | 0 | 0 | 4 |
+| reverse/xdp | 4/4 | 0 | 0 | 0 | 0 | 0 | 4 |
+| reverse/tc | 4/4 | 0 | 0 | 0 | 0 | 0 | 4 |
+| total | 84/84 | 0 | 0 | 0 | 24 | 0 | 84 |
+
+### B · honk-tun vs sing-box 1.15.0-alpha.16 (New Go Stack)
+
+`honk-core v0.1.0-beta.5-565-gde053394`, SHA-256 `7597a39cee0ddac307ad0e9fb37bec11b161e7f19ed328cdd7f55e5941297e33`; `sing-box version 1.15.0-alpha.16`, SHA-256 `ff5674b285befbad306dc7f3913af6570c955ba1e7116715fb71dd79759eca8a`, using `sing-tun v0.9.7-0.20261130054406-f1dd9d4d8bb9`. The latter is static Go, without `with_gvisor`, with `stack` omitted (new Go stack).
+
+Per-protocol main H → S, both verified 1q; reverse S → H. TUN MTU 1500, `IFF_VNET_HDR` and GSO enabled, distinct from the veth offload settings. Multiqueue H → S: both `honk-4q` and `sing-mq` attached 4 queues; that does not prove a single flow used all 4.
+
+#### Main · honk-1q → sing-1q
+
+| Protocol | Arm | Cold / hot p50 / p95 (ms) | TCP Mbps / CPU% / RSS MiB | Echo p50 ms · failed/n | UDP kpps / loss% / CPU% / RSS MiB | Load Mbps | p50 / p95 / p99 / max (ms) | Failed/n |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| direct | honk-1q | 2.74 / 1.01 / 1.65 | 9403.25 / 85.2 / 41.77 | 0.06 · 0/15 | 599.07 / 14.95 / 114.4 / 43.48 | 9410.39 | 2.71 / 3.20 / 3.47 / 4.20 | 0/100 |
+| direct | sing-1q | 2.90 / 0.97 / 2.12 | 9408.65 / 74.8 / 68.92 | 0.15 · 0/15 | 610.02 / 12.54 / 57.3 / 69.18 | 9409.15 | 2.92 / 4.14 / 7.20 / 9.04 | 0/100 |
+| hysteria2 | honk-1q | 3.87 / 0.96 / 2.05 | 2559.99 / 79.9 / 40.16 | 0.20 · 0/15 | 112.78 / 78.66 / 104.2 / 39.95 | 2392.61 | 1.96 / 2.37 / 2.46 / 3.87 | 0/100 |
+| hysteria2 | sing-1q | 11.34 / 1.05 / 2.17 | 2745.67 / 81.8 / 69.48 | 0.25 · 0/15 | 105.50 / 80.07 / 126.8 / 87.57 | 2456.58 | 2.11 / 2.87 / 3.21 / 3.38 | 0/100 |
+| tuic | honk-1q | 4.05 / 1.00 / 2.37 | 3347.93 / 108.8 / 41.34 | 0.20 · 0/15 | 116.15 / 78.06 / 110.4 / 40.60 | 3292.40 | 2.03 / 2.38 / 3.86 / 3.97 | 0/100 |
+| tuic | sing-1q | 9.23 / 1.25 / 2.24 | 3351.68 / 97.0 / 71.00 | 0.27 · 0/15 | 99.65 / 81.18 / 151.9 / 86.75 | 3342.63 | 2.10 / 2.43 / 3.01 / 3.02 | 0/100 |
+| ss2022 | honk-1q | 3.46 / 1.14 / 2.56 | 9393.97 / 115.2 / 46.84 | 0.12 · 0/15 | 311.04 / 32.31 / 162.1 / 52.73 | 9404.41 | 2.85 / 7.67 / 11.82 / 12.73 | 0/100 |
+| ss2022 | sing-1q | 4.51 / 1.49 / 2.84 | 9360.23 / 101.1 / 70.94 | 0.15 · 0/15 | 220.50 / 52.25 / 104.4 / 64.72 | 9360.41 | 3.70 / 12.98 / 16.91 / 19.98 | 0/100 |
+| trojan | honk-1q | 8.30 / 3.94 / 6.32 | 9386.25 / 108.2 / 42.79 | 0.16 · 0/15 | 225.86 / 56.90 / 161.6 / 44.18 | 9393.35 | 4.30 / 7.56 / 10.93 / 13.56 | 0/100 |
+| trojan | sing-1q | 8.23 / 6.68 / 8.74 | 9200.33 / 130.0 / 74.86 | 0.12 · 0/15 | 255.18 / 50.77 / 102.7 / 65.04 | 9312.20 | 4.48 / 9.10 / 13.99 / 17.12 | 0/100 |
+| anytls-sb | honk-1q | 3.84 / 0.92 / 5.63 | 9392.13 / 112.6 / 45.97 | 0.19 · 0/15 | 163.51 / 67.99 / 117.2 / 42.02 | 9383.66 | 2.60 / 7.29 / 10.98 / 15.86 | 0/100 |
+| anytls-sb | sing-1q | 10.55 / 1.00 / 2.13 | 9381.75 / 109.8 / 68.83 | 0.17 · 0/15 | 163.30 / 68.16 / 83.5 / 64.66 | 9388.25 | 2.35 / 7.92 / 15.88 / 19.16 | 0/100 |
+| anytls-go | honk-1q | 4.48 / 0.81 / 4.87 | 9362.65 / 114.9 / 50.17 | 0.13 · 0/15 | 169.95 / 66.81 / 118.2 / 41.38 | 9368.29 | 2.67 / 10.40 / 15.14 / 15.43 | 0/100 |
+| anytls-go | sing-1q | 8.88 / 1.05 / 1.98 | 9376.45 / 117.6 / 69.74 | 0.15 · 0/15 | 169.66 / 66.76 / 89.1 / 65.00 | 9372.88 | 2.55 / 6.89 / 8.40 / 11.42 | 0/100 |
+
+#### Reverse check · sing-1q → honk-1q
+
+| Protocol | Arm | Cold / hot p50 / p95 (ms) | TCP Mbps / CPU% / RSS MiB | TCP Δ% vs main |
+| --- | --- | --- | --- | --- |
+| direct | sing-1q | 2.07 / 0.96 / 1.64 | 9403.81 / 75.1 / 69.84 | -0.1 |
+| direct | honk-1q | 2.86 / 0.88 / 2.18 | 9409.86 / 81.4 / 40.90 | +0.1 |
+| ss2022 | sing-1q | 3.65 / 1.53 / 2.57 | 9259.98 / 108.9 / 72.43 | -1.1 |
+| ss2022 | honk-1q | 3.84 / 1.42 / 2.96 | 9400.01 / 102.1 / 45.75 | +0.1 |
+| hysteria2 | sing-1q | 13.56 / 1.01 / 2.32 | 2453.73 / 75.8 / 71.40 | -10.6 |
+| hysteria2 | honk-1q | 4.13 / 0.95 / 2.36 | 2509.31 / 86.7 / 39.93 | -2.0 |
+| trojan | sing-1q | 8.15 / 6.10 / 7.22 | 9295.28 / 130.5 / 76.52 | +1.0 |
+| trojan | honk-1q | 7.68 / 4.02 / 8.31 | 9378.40 / 108.2 / 43.69 | -0.1 |
+
+#### Multiqueue · honk-4q → sing-mq
+
+| Protocol | Arm | Cold / hot p50 / p95 (ms) | TCP Mbps / CPU% / RSS MiB | Echo p50 ms · failed/n | UDP kpps / loss% / CPU% / RSS MiB | Load Mbps | p50 / p95 / p99 / max (ms) | Failed/n |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| direct | honk-4q | 3.21 / 1.02 / 1.45 | 9411.48 / 80.2 / 41.40 | 0.10 · 0/15 | 605.60 / 13.96 / 111.4 / 41.71 | 9409.66 | 2.76 / 3.24 / 3.48 / 4.22 | 0/100 |
+| direct | sing-mq | 2.54 / 1.17 / 1.94 | 9408.72 / 76.3 / 69.65 | 0.23 · 0/15 | 594.64 / 15.27 / 62.1 / 70.87 | 9377.31 | 2.92 / 3.77 / 4.24 / 5.18 | 0/100 |
+| ss2022 | honk-4q | 3.45 / 1.20 / 2.04 | 9406.30 / 102.2 / 47.29 | 0.14 · 0/15 | 215.32 / 52.98 / 134.7 / 44.73 | 9402.22 | 3.00 / 6.51 / 12.94 / 15.74 | 0/100 |
+| ss2022 | sing-mq | 4.61 / 1.46 / 3.31 | 9328.38 / 105.3 / 72.59 | 0.31 · 0/15 | 206.41 / 55.06 / 104.0 / 64.66 | 9386.37 | 3.62 / 9.38 / 14.16 / 14.54 | 0/100 |
+
+In 1q main, honk used less TCP/UDP RSS on 7/7 and 7/7 routes, had faster cold requests on 6/7 (except Trojan) and lower loaded p99 on 5/7 (except TUIC and AnyTLS-Go). It received more UDP on SS2022, TUIC and Hy2. Sing direct UDP reached 610.02 kpps at 57.3% CPU versus honk’s 599.07 at 114.4%; sing used less direct/SS2022 TCP CPU and received more Trojan UDP at lower CPU. Sing Hy2 UDP delivered 105.50 kpps rather than the historical zero; different fixtures do not identify a particular fix. Four queues did not uniformly increase UDP throughput.
+
+`attempt-01` retained the first 4 pairs. On the first honk/Trojan loaded run, the iperf control socket closed unexpectedly: 100/100 HTTP 200s but 0 throughput intervals. No tail latency from that window was accepted; cause undetermined. The fixture was recreated with the identical ELFs and the entire Trojan pair rerun; no prefix rerun or cross-process row splicing. Reverse differences also include this fixture recreation.
+
+#### TUN · FORWARD DROP
+
+| Phase / arm | Active/starts | tcp_pure_rst | tcp_non_rst | udp | icmp | other | Control SYN |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| control/sing-1q | 1/1 | 0 | 0 | 0 | 0 | 0 | 1 |
+| control/sing-mq | 1/1 | 0 | 0 | 0 | 0 | 0 | 1 |
+| reentry/sing-1q | 1/1 | 0 | 0 | 0 | 0 | 0 | 1 |
+| reentry/sing-mq | 1/1 | 0 | 0 | 0 | 0 | 0 | 1 |
+| main/honk-1q | 21/21 | 0 | 0 | 0 | 0 | 0 | 21 |
+| main/sing-1q | 21/21 | 0 | 0 | 0 | 0 | 0 | 21 |
+| reverse/sing-1q | 4/4 | 0 | 0 | 0 | 0 | 0 | 4 |
+| reverse/honk-1q | 4/4 | 0 | 0 | 0 | 0 | 0 | 4 |
+| multi/honk-4q | 2/2 | 0 | 0 | 0 | 0 | 0 | 2 |
+| multi/sing-mq | 2/2 | 0 | 0 | 0 | 0 | 0 | 2 |
+| initial-trojan-not-accepted/honk-1q | 3/3 | 0 | 0 | 0 | 0 | 0 | 3 |
+| total | 61/61 | 0 | 0 | 0 | 0 | 0 | 61 |
+
+Five mutually exclusive FORWARD DROP classes logged to NFLOG (group 66, 16 MiB effective receive buffer); header counts matched nft deltas per class. Negative controls are deliberately blocked SYNs with the engine stopped, not active traffic. A/B/C: 84/84 controls and only 24 qualified ICMP drops on active TC. TUN pairs: all five classes zero in 61/61 active windows, including the unaccepted initial starts. No illegal bypass or missing observations in either campaign. Both endpoints restored: 43/43 and 43/43 checks respectively.
+
+[Evidence directory](../bench/results/abc-2026-12-04-x86/) · [Sealed A/B/C summary](../bench/results/abc-2026-12-04-x86/datapath-abc-summary.md) · [Sealed TUN-pair summary](../bench/results/abc-2026-12-04-x86/tun-vs-singtun15-summary.md) · [Full-precision metrics and provenance](../bench/results/abc-2026-12-04-x86/provenance.json)
+
 ## Results (2026-10-31, ARM A/B/C on a NanoPi R2S (`10.10.10.251`))
 
 CPU-bound companion campaign to the 2026-10-30 x86 run: 4x Cortex-A53 (NanoPi R2S), 1 GiB RAM, 1 GbE WAN, kernel 6.12.94, OpenWrt (musl). Client in netns `lab`, server fixture on the canonical `.70`. Only the four-protocol shared surface is measured; `.70`'s HTTP/iperf targets accept this host after adding the `labnat` masquerade plus an `inet fw4` forward accept for `veth-lab`→`eth0`. Absolute Mbps/CPU tails are host-bound and not comparable across architectures; use this table for same-host honk-vs-dae-vs-sing-box ranking only.
