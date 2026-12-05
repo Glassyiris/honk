@@ -291,6 +291,7 @@ struct Flight {
 struct SupervisorState {
     manager: Arc<SubscriptionManager>,
     auto_update: Arc<AtomicBool>,
+    schedule_changed: Arc<tokio::sync::Notify>,
     store: Option<SubscriptionStore>,
     observations: Observations,
     providers: HashMap<uuid::Uuid, Provider>,
@@ -318,6 +319,7 @@ impl SupervisorState {
         Self {
             manager,
             auto_update,
+            schedule_changed: Arc::default(),
             store,
             observations: Arc::new(parking_lot::RwLock::new(HashMap::new())),
             providers: HashMap::new(),
@@ -726,10 +728,23 @@ impl SupervisorState {
         mut commands: mpsc::Receiver<SupervisorCommand>,
         merge_tx: mpsc::Sender<ControlCommand>,
     ) {
-        let mut ticks = tokio::time::interval(Duration::from_secs(1));
-        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let changed = Arc::clone(&self.schedule_changed);
         loop {
             self.start_pending(MAX_ACTIVE_FETCHES);
+            let next = self
+                .auto_update
+                .load(Ordering::Acquire)
+                .then(|| {
+                    self.providers
+                        .values()
+                        .filter_map(|provider| match provider.schedule {
+                            ProviderSchedule::RefreshEligible(next) => next,
+                            #[cfg(feature = "native-api")]
+                            ProviderSchedule::Deferred => None,
+                        })
+                        .min()
+                })
+                .flatten();
             tokio::select! {
                 command = commands.recv() => match command {
                     Some(SupervisorCommand::Reconcile { authorized, done }) => {
@@ -796,7 +811,8 @@ impl SupervisorState {
                     },
                     None => {}
                 },
-                _ = ticks.tick() => {
+                _ = changed.notified() => {},
+                _ = async { tokio::time::sleep_until(next.unwrap()).await }, if next.is_some() => {
                     if !self.auto_update.load(Ordering::Acquire) { continue; }
                     let now = Instant::now();
                     let due: Vec<_> = self.providers.iter_mut().filter_map(|(id, provider)| {
@@ -847,6 +863,8 @@ pub(crate) struct SubscriptionSupervisorHandle {
     command_tx: mpsc::Sender<SupervisorCommand>,
     #[cfg(feature = "native-api")]
     pub(crate) auto_update: Arc<AtomicBool>,
+    #[cfg(feature = "native-api")]
+    pub(crate) schedule_changed: Arc<tokio::sync::Notify>,
     #[cfg(feature = "native-api")]
     observations: Observations,
     /// A subscription store is open, so `cache` has an effect.
@@ -945,6 +963,8 @@ pub(crate) struct SubscriptionSupervisor {
     #[cfg(feature = "native-api")]
     auto_update: Arc<AtomicBool>,
     #[cfg(feature = "native-api")]
+    schedule_changed: Arc<tokio::sync::Notify>,
+    #[cfg(feature = "native-api")]
     caches: bool,
     command_tx: Option<mpsc::Sender<SupervisorCommand>>,
     task: Option<JoinHandle<()>>,
@@ -1011,6 +1031,8 @@ impl SubscriptionSupervisor {
             #[cfg(feature = "native-api")]
             auto_update: Arc::clone(&state.auto_update),
             #[cfg(feature = "native-api")]
+            schedule_changed: Arc::clone(&state.schedule_changed),
+            #[cfg(feature = "native-api")]
             caches: state.store.is_some(),
             prepared: Some(state),
             startup_diagnostics: Some(startup_diagnostics),
@@ -1057,6 +1079,8 @@ impl SubscriptionSupervisor {
             observations: Arc::clone(&self.observations),
             #[cfg(feature = "native-api")]
             auto_update: Arc::clone(&self.auto_update),
+            #[cfg(feature = "native-api")]
+            schedule_changed: Arc::clone(&self.schedule_changed),
             #[cfg(feature = "native-api")]
             caches: self.caches,
             command_tx: self

@@ -1,6 +1,4 @@
-use super::runtime::{
-    CriticalTaskExit, OutboundHealthPublisher, accept_tcp_with_admission, run_tcp_admission_scaler,
-};
+use super::runtime::{CriticalTaskExit, OutboundHealthPublisher, accept_tcp_with_admission};
 use super::udp_ingress::{UdpLoopState, udp_listener_loop};
 use super::*;
 use std::collections::HashSet;
@@ -256,7 +254,8 @@ impl ControlPlane {
             self.tcp_sniff_neg_cache.clone(),
         ));
         tasks.push(self.connection_pool.spawn_janitor());
-        tasks.push(tokio::spawn(run_tcp_admission_scaler(
+        #[cfg(target_os = "linux")]
+        tasks.push(tokio::spawn(super::runtime::run_tcp_admission_scaler(
             self.concurrency_limit.clone(),
             self.resource_budget,
             self.stats.clone(),

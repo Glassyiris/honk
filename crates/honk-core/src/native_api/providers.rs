@@ -303,14 +303,14 @@ impl ProviderApi {
     }
 
     pub(crate) fn set_auto_update(&self, enabled: bool) {
-        if let Some(current) = self.auto_update.read().as_ref() {
-            current.store(enabled, Ordering::Release);
-            return;
-        }
         let mut flag = self.auto_update.write();
-        match flag.as_ref() {
-            Some(current) => current.store(enabled, Ordering::Release),
-            None => *flag = Some(Arc::new(AtomicBool::new(enabled))),
+        if let Some(current) = flag.as_ref() {
+            current.store(enabled, Ordering::Release);
+        } else {
+            *flag = Some(Arc::new(AtomicBool::new(enabled)));
+        }
+        if let Some(supervisor) = self.supervisor.read().as_ref() {
+            supervisor.schedule_changed.notify_one();
         }
     }
 
@@ -321,6 +321,7 @@ impl ProviderApi {
                 .auto_update
                 .store(previous.load(Ordering::Acquire), Ordering::Release);
         }
+        supervisor.schedule_changed.notify_one();
         *self.supervisor.write() = Some(supervisor);
     }
 

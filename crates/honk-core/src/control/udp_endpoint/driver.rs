@@ -617,6 +617,9 @@ impl UdpEndpointPool {
             ),
         };
         drop(drivers);
+        if task.is_some() {
+            self.foreign_replies.janitor_work.notify_one();
+        }
         #[cfg(not(test))]
         drop(task);
         UdpDriverHandle {
