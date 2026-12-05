@@ -39,7 +39,8 @@ fn traffic(at: SystemTime, rate: Option<u64>) -> TrafficSummary {
 
 #[test]
 fn histories_preserve_gaps_nulls_and_newest_anchored_thinning() {
-    let telemetry = Telemetry::new(true, true);
+    let telemetry = Telemetry::new(true);
+    telemetry.start_memory_history();
     let base = SystemTime::UNIX_EPOCH + Duration::from_secs(1000);
     let start = Instant::now();
     for (index, seconds) in [0, 1, 8, 5, 4, 9, 10].into_iter().enumerate() {
@@ -135,7 +136,8 @@ fn histories_preserve_gaps_nulls_and_newest_anchored_thinning() {
 
 #[test]
 fn histories_bound_capacity_age_and_allocate_nothing_when_disabled() {
-    let telemetry = Telemetry::new(true, true);
+    let telemetry = Telemetry::new(true);
+    telemetry.start_memory_history();
     let now = Instant::now();
     let base = SystemTime::UNIX_EPOCH + Duration::from_secs(1000);
     for index in 0..=3600 {
@@ -195,7 +197,7 @@ fn histories_bound_capacity_age_and_allocate_nothing_when_disabled() {
             "0"
         );
     }
-    let disabled = Telemetry::new(false, false);
+    let disabled = Telemetry::new(false);
     disabled.record(
         &traffic(base, Some(99)),
         MemoryReading {
@@ -260,9 +262,32 @@ async fn host_pulls_publish_real_elapsed_rates_and_history() {
     tracker
         .tx_bytes
         .store(5, std::sync::atomic::Ordering::Relaxed);
-    tokio::time::advance(Duration::from_secs(1)).await;
+    tokio::time::advance(Duration::from_secs(60)).await;
     state.sample_traffic_now();
     assert!(state.sample.read().as_ref().unwrap().rates.is_none());
+    let samples = state.observation.telemetry.state.lock();
+    let ring = samples.traffic.as_ref().unwrap();
+    let reset = ring.back().unwrap();
+    for observed in [reset.at, SystemTime::UNIX_EPOCH] {
+        // Expire the preceding points on the monotonic clock to isolate the reset sample.
+        let history = traffic_window(
+            ring,
+            observed,
+            reset.recorded + TRAFFIC_RETENTION - Duration::from_secs(1),
+            1,
+            MAX_POINTS,
+        );
+        assert_eq!(history["sampled_every_seconds"], 60);
+        if observed == reset.at {
+            let [point] = history["samples"].as_array().unwrap().as_slice() else {
+                panic!("missing reset sample: {history}");
+            };
+            assert!(point["upload_bytes_per_second"].is_null());
+            assert_eq!(point["sampled_at"], timestamp(reset.at));
+        } else {
+            assert_eq!(history["samples"], json!([]));
+        }
+    }
 }
 
 #[test]
@@ -494,7 +519,7 @@ async fn memory_reads_real_files_and_preserves_unavailable_metrics() {
 
 #[tokio::test]
 async fn on_demand_snapshot_observes_linux_process_without_enabling_history() {
-    let telemetry = Telemetry::new(false, false);
+    let telemetry = Telemetry::new(false);
     telemetry.refresh_memory().await;
     let samples = telemetry.state.lock();
     assert!(samples.latest.rss.is_some_and(|rss| rss > 0));
@@ -502,6 +527,38 @@ async fn on_demand_snapshot_observes_linux_process_without_enabling_history() {
     assert!(!samples.metrics.contains(&"kernel.ebpf_bytes"));
     assert!(samples.traffic.is_none());
     assert!(samples.memory.is_none());
+}
+
+#[tokio::test]
+async fn configured_memory_without_a_sampler_is_on_demand_only() {
+    let state = super::super::tests::state().await;
+    assert!(state.settings.record_memory);
+    let caps = super::super::types::capabilities(&state).await;
+    assert_eq!(caps["resources"]["memory_history"]["available"], false);
+    let id = RequestId("memory".into());
+    let response = memory(&state, &"/api/v1/runtime/memory".parse().unwrap(), &id)
+        .await
+        .unwrap();
+    let body = axum::body::to_bytes(response.into_body(), 4096)
+        .await
+        .unwrap();
+    let view: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert!(
+        view["process"]["rss_bytes"]
+            .as_str()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap()
+            > 0
+    );
+    let err = memory_history(
+        &state,
+        &"/api/v1/runtime/memory/history".parse().unwrap(),
+        &id,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.into_response().status(), StatusCode::NOT_FOUND);
 }
 
 #[test]

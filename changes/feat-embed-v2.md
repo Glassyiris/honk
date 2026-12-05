@@ -1,0 +1,5 @@
+Fixed
+
+- Embedded engines can open and edit a configuration through a symlinked directory. Stopping a tunnel cancels in-flight geodata downloads and distinguishes an exited worker from incomplete cleanup.
+- The native provider API accepts a per-subscription download route on creation or edit; clearing it restores the configured default.
+- Resuming an embedded tunnel preserves subscription refresh and retry deadlines. Memory snapshots work without a sampler, and traffic history keeps its measured interval across counter resets.

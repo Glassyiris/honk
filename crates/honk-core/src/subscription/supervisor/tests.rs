@@ -3,6 +3,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 mod chain;
+#[cfg(feature = "native-api")]
+mod standby;
 
 fn authorized(id: uuid::Uuid, revision: u64, url: String) -> AuthorizedSubscription {
     AuthorizedSubscription {

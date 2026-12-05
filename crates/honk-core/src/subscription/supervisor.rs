@@ -672,7 +672,16 @@ impl SupervisorState {
         self.auto_schedule_active = active;
         self.auto_stop.send_replace(!active);
         if active {
-            for id in self.providers.keys().copied().collect::<Vec<_>>() {
+            if !self.auto_update.load(Ordering::Acquire) {
+                return;
+            }
+            let now = Instant::now();
+            let due: Vec<_> = self
+                .providers
+                .iter_mut()
+                .filter_map(|(id, provider)| provider.due_on_resume(now).then_some(*id))
+                .collect();
+            for id in due {
                 self.schedule(id);
             }
             return;
@@ -840,6 +849,7 @@ impl SupervisorState {
                                     authorized: provider.clone(),
                                     schedule: ProviderSchedule::Deferred,
                                     failures: 0,
+                                    needs_first_fetch: false,
                                 });
                                 self.reconcile(authorized);
                                 Ok(())

@@ -617,10 +617,7 @@ impl SubscriptionManager {
                     reply = fetch_body(client, sub) => reply?,
                 },
                 #[cfg(feature = "native-api")]
-                SubscriptionHttp::Owned(network) => match stop {
-                    Some(stop) => network.fetch_until(sub, Some(stop)).await?,
-                    None => network.fetch(sub).await?,
-                },
+                SubscriptionHttp::Owned(network) => network.fetch(sub, stop).await?,
             }
         } else {
             let routing = self.routing.get().ok_or_else(|| {

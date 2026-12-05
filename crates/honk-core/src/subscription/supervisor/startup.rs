@@ -188,7 +188,7 @@ impl SupervisorState {
     /// removal, so a rejection keeps the nodes accepted earlier. Returns the
     /// number of nodes published.
     fn add_startup_nodes(
-        &self,
+        &mut self,
         current: &mut Vec<Node>,
         subscriptions: &[Subscription],
         subscription: &Subscription,
@@ -224,6 +224,10 @@ impl SupervisorState {
         let count = nodes.len();
         current.retain(|node| node.subscription_id != Some(subscription.id));
         current.extend(nodes);
+        self.providers
+            .get_mut(&subscription.id)
+            .unwrap()
+            .needs_first_fetch = false;
         *load = ProviderLoad {
             updated_at: Some(SystemTime::now()),
             userinfo,

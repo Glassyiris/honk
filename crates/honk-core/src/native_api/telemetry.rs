@@ -101,19 +101,22 @@ struct CgroupReading {
 }
 
 impl Telemetry {
-    pub(crate) fn new(record_traffic: bool, record_memory: bool) -> Self {
+    pub(crate) fn new(record_traffic: bool) -> Self {
         Self {
             state: Mutex::new(Samples {
                 latest: MemoryReading::default(),
                 metrics: Vec::new(),
                 traffic: record_traffic.then(VecDeque::new),
-                memory: record_memory.then(VecDeque::new),
+                memory: None,
             }),
         }
     }
 
     pub(crate) fn record_traffic(&self) -> bool {
         self.state.lock().traffic.is_some()
+    }
+    pub(super) fn start_memory_history(&self) {
+        self.state.lock().memory.get_or_insert_with(VecDeque::new);
     }
     pub(crate) fn record_memory(&self) -> bool {
         self.state.lock().memory.is_some()
@@ -122,10 +125,12 @@ impl Telemetry {
         self.state.lock().metrics.clone()
     }
 
-    /// Fixes the readable metric names before the first sample, so capabilities do not start empty.
+    /// Discover readable metrics and seed the current snapshot without adding a history point.
     pub(super) async fn discover(&self) {
         let reading = read_memory(Path::new("/proc/self")).await;
-        self.state.lock().learn(&reading);
+        let mut samples = self.state.lock();
+        samples.learn(&reading);
+        samples.latest = reading;
     }
 
     pub(super) async fn refresh_memory(&self) {
@@ -141,6 +146,12 @@ impl Telemetry {
     ) {
         let mut samples = self.state.lock();
         if let Some(ring) = &mut samples.traffic {
+            let last_interval_secs = ring.back().and_then(|last| {
+                now.checked_duration_since(last.recorded)
+                    .filter(|span| !span.is_zero())
+                    .map(|span| span.as_secs_f64())
+                    .or(last.value.recorder_seconds)
+            });
             prune(ring, now, TRAFFIC_RETENTION);
             if let Some(sampled_at) = &traffic.sampled_at {
                 push(
@@ -151,10 +162,7 @@ impl Telemetry {
                         recorded: now,
                         value: TrafficPoint {
                             sampled_at: sampled_at.clone(),
-                            recorder_seconds: traffic
-                                .rates
-                                .as_ref()
-                                .map(|rates| rates.window_seconds),
+                            recorder_seconds: last_interval_secs,
                             upload_bytes_per_second: traffic
                                 .rates
                                 .as_ref()

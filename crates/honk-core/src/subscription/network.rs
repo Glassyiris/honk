@@ -152,13 +152,6 @@ impl SubscriptionNetwork {
     pub(super) async fn fetch(
         &self,
         subscription: &Subscription,
-    ) -> anyhow::Result<(Vec<u8>, SubscriptionUserinfo)> {
-        self.fetch_until(subscription, None).await
-    }
-
-    pub(super) async fn fetch_until(
-        &self,
-        subscription: &Subscription,
         mut stop: Option<watch::Receiver<bool>>,
     ) -> anyhow::Result<(Vec<u8>, SubscriptionUserinfo)> {
         let sender = {

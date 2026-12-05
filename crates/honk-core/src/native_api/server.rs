@@ -19,7 +19,17 @@ use tokio::task::{JoinHandle, JoinSet};
 
 use super::{ConnectionTrackingGuard, NativeState, Peer, router};
 
-pub(super) async fn sample_traffic(state: Arc<NativeState>, mut stop: watch::Receiver<bool>) {
+pub(super) fn sample_traffic(
+    state: Arc<NativeState>,
+    stop: watch::Receiver<bool>,
+) -> impl Future<Output = ()> {
+    if state.settings.record_memory {
+        state.observation.telemetry.start_memory_history();
+    }
+    sample_loop(state, stop)
+}
+
+async fn sample_loop(state: Arc<NativeState>, mut stop: watch::Receiver<bool>) {
     let mut interval = tokio::time::interval(Duration::from_secs(1));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut previous_cpu: Option<(Instant, Duration)> = None;

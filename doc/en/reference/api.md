@@ -638,6 +638,8 @@ The one-second sampler skips missed ticks and records even without clients. The 
 
 `record_traffic: false` or `record_memory: false` disables the corresponding history capability. The buffer is released on restart, without disabling current observations. History selects actual samples in the requested window. If thinning is needed, it uses the smallest stride that fits `max_points`, anchored at the newest sample, and returns oldest first.
 
+An in-process engine without the native memory sampler reads current memory on demand and does not offer memory history, even with `record_memory: true`.
+
 `sampled_every_seconds` describes that nominal stride, not a promise of evenly spaced timestamps: gaps and nulls remain, with no interpolation or zero filling.
 
 `process.cpu_percent` in `/runtime` is the process CPU-time delta (`CLOCK_PROCESS_CPUTIME_ID`) divided by the actual elapsed sampler interval, as a percentage of one CPU. A value of 100 is one fully busy core. Multi-threaded work can exceed 100. Sampling is nominally every second. It is null until two usable samples exist, or when readings are unavailable, time or counters move backward, or the wall interval is zero.

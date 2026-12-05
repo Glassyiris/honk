@@ -111,7 +111,6 @@ impl NativeObservation {
             node_pages: NodePages::default(),
             telemetry: super::telemetry::Telemetry::new(
                 config.experimental.native_api.record_traffic,
-                config.experimental.native_api.record_memory,
             ),
             configuration,
             operations,
