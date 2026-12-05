@@ -326,30 +326,7 @@ pub(super) fn canonical_overlay_path(path: &Path) -> std::io::Result<PathBuf> {
     {
         return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
     }
-    let mut ancestor = path;
-    let mut missing = Vec::new();
-    let mut resolved = loop {
-        match std::fs::canonicalize(ancestor) {
-            Ok(resolved) => break resolved,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                // A dangling symlink is not a new virtual path.
-                if std::fs::symlink_metadata(ancestor)
-                    .is_ok_and(|meta| meta.file_type().is_symlink())
-                {
-                    return Err(error);
-                }
-                missing.push(ancestor.file_name().ok_or(error)?);
-                ancestor = ancestor
-                    .parent()
-                    .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
-            }
-            Err(error) => return Err(error),
-        }
-    };
-    for part in missing.into_iter().rev() {
-        resolved.push(part);
-    }
-    Ok(resolved)
+    crate::paths::canonicalize_existing_prefix(path)
 }
 
 pub(super) fn lexical_source_path(path: &Path) -> std::io::Result<PathBuf> {

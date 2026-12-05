@@ -239,7 +239,17 @@ async fn watch_retains_fatal_epoch_until_stop_or_shutdown() {
                 "tunnel I/O failed"
             }
         );
-        assert!(engine.stop_tunnel().await.is_err());
+        let error = engine.stop_tunnel().await.unwrap_err();
+        if epoch == 4 {
+            // Unwinding the pump also abandons its scope: this is a cleanup failure.
+            assert!(!error.is::<WorkerExited>(), "{error:#}");
+            assert!(
+                error.to_string().contains("abandoned its scope"),
+                "{error:#}"
+            );
+        } else {
+            assert!(error.downcast_ref::<WorkerExited>().is_some(), "{error:#}");
+        }
         assert_eq!(*events.borrow_and_update(), TunnelState::Idle);
     }
     let (cfg, _peer) = pair(Protect::new());

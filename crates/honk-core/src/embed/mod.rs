@@ -268,19 +268,24 @@ impl EmbeddedEngine {
         main: tokio::runtime::Handle,
     ) -> Result<Self, EmbedStartError> {
         let lease = ProcessLease::acquire()?;
-        honk_config::paths::set_data_dir(&options.data_dir)
-            .map_err(|_| EmbedStartError::internal("process data directory is already set"))?;
-        bootstrap::set_fallback_resolvers(options.fallback_dns.clone());
-        let path = options.initial_config.clone();
-        let dir = options.data_dir.clone();
-        let (db, notices) = tokio::task::spawn_blocking(move || {
+        let (mut options, db, notices) = tokio::task::spawn_blocking(move || {
+            options.canonicalize_paths().map_err(|_| {
+                EmbedStartError::internal("cannot resolve the embedded configuration paths")
+            })?;
+            honk_config::paths::set_data_dir(&options.data_dir)
+                .map_err(|_| EmbedStartError::internal("process data directory is already set"))?;
+            bootstrap::set_fallback_resolvers(options.fallback_dns.clone());
             let mut notices = Vec::new();
-            let r = DatabaseStartup::open_embedded(&path, &dir, &mut notices);
-            (r, notices)
+            let db = DatabaseStartup::open_embedded(
+                &options.initial_config,
+                &options.data_dir,
+                &mut notices,
+            )
+            .map_err(|e| EmbedStartError::startup(&e, None, &notices))?;
+            Ok::<_, EmbedStartError>((options, db, notices))
         })
         .await
-        .map_err(|_| EmbedStartError::internal("database startup cancelled"))?;
-        let db = db.map_err(|e| EmbedStartError::startup(&e, None, &notices))?;
+        .map_err(|_| EmbedStartError::internal("database startup cancelled"))??;
         let level = match &db {
             EmbeddedStartup::Ready(s) => s.config.global.log_level.as_str(),
             EmbeddedStartup::Recovery(..) => "info",

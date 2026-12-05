@@ -108,6 +108,17 @@ impl ConfigService {
 }
 
 impl ConfigCoordinator {
+    #[cfg(all(feature = "embedded", packet_datapath))]
+    pub(crate) async fn cancel_geodata_downloads(&self) {
+        let previous = std::mem::replace(
+            &mut *self.service.geodata_cancel.lock(),
+            watch::channel(false).0,
+        );
+        previous.send_replace(true);
+        // Only an active transport holds a receiver; queued work and local publication do not.
+        previous.closed().await;
+    }
+
     pub(crate) async fn shutdown(self) {
         self.service.sender.lock().take();
         let _ = self.stop.send(true);
@@ -139,8 +150,12 @@ impl Worker {
             return;
         }
         match work {
-            Work::GeoUpdate { plan, reservation } => {
-                self.perform_geodata(*plan, reservation).await;
+            Work::GeoUpdate {
+                plan,
+                cancel,
+                reservation,
+            } => {
+                self.perform_geodata(*plan, cancel, reservation).await;
             }
             Work::Manage {
                 mutation,

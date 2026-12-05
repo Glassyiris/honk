@@ -16,6 +16,7 @@ use std::{
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+mod geodata;
 mod standby;
 mod tcp;
 
@@ -409,6 +410,38 @@ fn failed_thread_entry_does_not_run_the_exit_hook() {
     );
 }
 
+#[tokio::test]
+async fn symlinked_open_saves_and_reloads_the_active_revision() {
+    if crate::test_support::run_exact_in_child(
+        "HONK_EMBED_CHILD",
+        "embed::tests::symlinked_open_saves_and_reloads_the_active_revision",
+    ) {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let alias = dir.path().join("alias");
+    std::os::unix::fs::symlink(dir.path(), &alias).unwrap();
+    let opts = options(&alias);
+    let engine = EmbeddedEngine::open(opts).await.unwrap();
+    assert_eq!(engine.state().await, "standby");
+    let router = engine.api_router();
+    update(&router, "saved through alias").await;
+    engine.shutdown().await.unwrap();
+    std::fs::remove_file(alias.join("main.dae")).unwrap();
+    let engine = EmbeddedEngine::open(EmbedOptions::new(dir.path(), alias.join("main.dae")))
+        .await
+        .unwrap();
+    assert_eq!(engine.state().await, "standby");
+    let cfg = ok(&engine.api_router(), Method::GET, "/api/v1/config", None).await;
+    assert!(
+        cfg["sources"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("saved through alias")
+    );
+    engine.shutdown().await.unwrap();
+}
+
 #[test]
 fn reopen_uses_new_embedded_config_without_installing_a_process_mark() {
     if crate::test_support::run_exact_in_child(
@@ -488,10 +521,8 @@ fn fatal_tun_exit_withdraws_socket_protection() {
             !admission().await.unwrap().1.uses_protector(),
             "failed tunnel still protects new sockets"
         );
-        assert!(
-            engine.stop_tunnel().await.is_err(),
-            "fatal packet read was acknowledged as a clean stop"
-        );
+        let error = engine.stop_tunnel().await.unwrap_err();
+        assert!(error.is::<WorkerExited>(), "{error:#}");
         assert_eq!(engine.state().await, "standby");
     });
     rt.shutdown().unwrap();

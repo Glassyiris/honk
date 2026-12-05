@@ -74,12 +74,17 @@ fn unwritten(assets: &[GeoAssetSnapshot]) -> Vec<AssetWrite> {
 }
 
 impl Worker {
-    pub(super) async fn perform_geodata(&mut self, plan: GeoUpdatePlan, reservation: Reservation) {
+    pub(super) async fn perform_geodata(
+        &mut self,
+        plan: GeoUpdatePlan,
+        cancel: watch::Sender<bool>,
+        reservation: Reservation,
+    ) {
         let id = &reservation.id;
         self.service.operations.accept(id);
         self.service.operations.running(id);
         let mut activated = false;
-        match self.update_geodata(&plan, &mut activated).await {
+        match self.update_geodata(&plan, cancel, &mut activated).await {
             Ok(data) => {
                 self.service
                     .operations
@@ -131,6 +136,7 @@ impl Worker {
     async fn update_geodata(
         &mut self,
         plan: &GeoUpdatePlan,
+        cancel: watch::Sender<bool>,
         activated: &mut bool,
     ) -> Result<geodata::GeoData, Value> {
         let writes = unwritten(&plan.assets);
@@ -166,12 +172,16 @@ impl Worker {
             },
         };
         let mut stopping = self.stopping.clone();
+        let mut cancelled = cancel.subscribe();
         for (asset, urls) in plan.assets.iter().zip(&plan.urls) {
             // Shutdown must not wait out `DOWNLOAD_LIMIT`; nothing is written yet.
             let result = tokio::select! {
                 biased;
                 _ = stopping.wait_for(|stopped| *stopped) => {
                     return Err(failure("coordinator_stopped", &writes));
+                }
+                _ = cancelled.wait_for(|cancel| *cancel) => {
+                    return Err(failure("download_cancelled", &writes));
                 }
                 result = geodata::fetch(
                     asset.kind,
@@ -196,6 +206,7 @@ impl Worker {
             });
             fetched.push(origin);
         }
+        drop(cancelled);
         let service = Arc::clone(&self.service);
         let store = self.store.clone();
         let revision = plan.revision.clone();

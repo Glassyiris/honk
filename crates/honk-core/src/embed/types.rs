@@ -78,6 +78,16 @@ impl EmbedOptions {
             max_udp_endpoints: 256,
         }
     }
+
+    pub(super) fn canonicalize_paths(&mut self) -> std::io::Result<()> {
+        std::fs::create_dir_all(&self.data_dir)?;
+        self.data_dir = self.data_dir.canonicalize()?;
+        // Once imported, a database revision does not need the seed file to exist.
+        self.initial_config = honk_config::paths::canonicalize_existing_prefix(
+            &std::path::absolute(&self.initial_config)?,
+        )?;
+        Ok(())
+    }
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TunnelState {
@@ -85,6 +95,11 @@ pub enum TunnelState {
     Running { epoch: u64 },
     Failed { epoch: u64, reason: String },
 }
+
+/// The packet worker exited with an error, but the plane, capture budget and flushes are clean.
+#[derive(Debug, thiserror::Error)]
+#[error(transparent)]
+pub struct WorkerExited(pub anyhow::Error);
 
 pub struct TunnelConfig {
     pub tun_fd: OwnedFd,

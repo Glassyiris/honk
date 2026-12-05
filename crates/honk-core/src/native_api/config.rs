@@ -102,6 +102,7 @@ pub(crate) struct ConfigService {
     operations: Arc<OperationStore>,
     pub(crate) sources: Arc<AcceptedSources>,
     sender: Mutex<Option<mpsc::Sender<Work>>>,
+    geodata_cancel: Mutex<tokio::sync::watch::Sender<bool>>,
     last_reload: RwLock<Option<Value>>,
     phase: RwLock<Option<tokio::sync::watch::Receiver<crate::control::EnginePhase>>>,
     /// The secret set for the accepted sources, keyed by the `SourceUpdate` it was built from.
@@ -123,6 +124,7 @@ enum RecordState {
 enum Work {
     GeoUpdate {
         plan: Box<super::geodata::GeoUpdatePlan>,
+        cancel: tokio::sync::watch::Sender<bool>,
         reservation: Reservation,
     },
     Manage {
@@ -181,6 +183,7 @@ impl ConfigService {
             operations,
             sources: Arc::new(AcceptedSources::default()),
             sender: Mutex::new(None),
+            geodata_cancel: Mutex::new(tokio::sync::watch::channel(false).0),
             last_reload: RwLock::new(None),
             phase: RwLock::new(None),
             secrets: Mutex::new(None),
@@ -312,6 +315,7 @@ impl ConfigService {
     ) -> Result<(), ApiError> {
         self.enqueue(Work::GeoUpdate {
             plan: Box::new(plan),
+            cancel: self.geodata_cancel.lock().clone(),
             reservation,
         })
     }

@@ -175,16 +175,21 @@ impl Tunnel {
             budget,
         };
         if let Err(e) = start {
-            let (restored, result) = tunnel
+            let (restored, worker, cleanup) = tunnel
                 .stop()
                 .await
                 .map_err(|_| EmbedStartError::internal("packet supervisor panicked"))?;
             *plane = Some(restored);
-            return Err(EmbedStartError::tunnel(&result.err().unwrap_or(e), limit));
+            return Err(EmbedStartError::tunnel(
+                &worker.and(cleanup).err().unwrap_or(e),
+                limit,
+            ));
         }
         Ok(tunnel)
     }
-    pub(super) async fn stop(self) -> anyhow::Result<(ControlPlane, anyhow::Result<()>)> {
+    pub(super) async fn stop(
+        self,
+    ) -> anyhow::Result<(ControlPlane, anyhow::Result<()>, anyhow::Result<()>)> {
         let _ = self.stop.send(());
         let thread = tokio::task::spawn_blocking(move || {
             self.thread
@@ -203,11 +208,8 @@ impl Tunnel {
         };
         Ok((
             plane,
-            thread
-                .map_err(anyhow::Error::from)
-                .and_then(|r| r)
-                .and(owner)
-                .and(released),
+            thread.map_err(anyhow::Error::from).and_then(|r| r),
+            owner.and(released),
         ))
     }
 }

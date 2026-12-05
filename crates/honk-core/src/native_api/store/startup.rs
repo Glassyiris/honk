@@ -159,7 +159,7 @@ impl DatabaseStartup {
                 loaded.sources[0].source.clone(),
                 diagnostics,
             )?;
-            same_data_dir(&config, data_dir)?;
+            same_data_dir(&config, data_dir, AdmissionProfile::Daemon)?;
             no_clash_api(&config)?;
             return Ok(Self {
                 store,
@@ -257,7 +257,7 @@ impl DatabaseStartup {
         let profile = AdmissionProfile::EmbeddedBareTun;
         let config =
             profile.admit_operator(loaded.config, loaded.sources[0].source.clone(), diagnostics)?;
-        same_data_dir(&config, data_dir)?;
+        same_data_dir(&config, data_dir, profile)?;
         no_clash_api(&config)?;
         Self::check_embedded_sources(&config, &loaded.sources, data_dir, diagnostics)?;
         Ok(Self {
@@ -361,7 +361,7 @@ impl FreshImport {
             "--store db needs experimental.native_api with enabled, config_write and a credential"
         );
         no_clash_api(&config)?;
-        same_data_dir(&config, data_dir)?;
+        same_data_dir(&config, data_dir, profile)?;
         let (loaded, forbidden) =
             import_tree(entry, &config, &originals).map_err(|error| match error {
                 ImportError::SecretCopy(path) => anyhow!(
@@ -406,9 +406,17 @@ fn update(sources: Vec<SourceSnapshot>) -> SourceUpdate {
     }
 }
 
-pub(crate) fn same_data_dir(config: &Config, data_dir: &Path) -> anyhow::Result<()> {
+fn same_data_dir(
+    config: &Config,
+    data_dir: &Path,
+    profile: AdmissionProfile,
+) -> anyhow::Result<()> {
+    let configured = Path::new(&config.global.data_dir);
     ensure!(
-        Path::new(&config.global.data_dir) == data_dir,
+        configured == data_dir
+            || (profile.in_process()
+                && configured.is_absolute()
+                && configured.canonicalize().is_ok_and(|dir| dir == data_dir)),
         "global.data_dir {} differs from --data-dir {}",
         config.global.data_dir,
         data_dir.display()
