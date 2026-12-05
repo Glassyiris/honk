@@ -453,6 +453,8 @@ pub struct AliveDialerSet {
     health_control: Mutex<runner::HealthControl>,
     health_mode: tokio::sync::watch::Sender<runner::HealthMode>,
     auto_probe_enabled: tokio::sync::watch::Sender<bool>,
+    #[cfg(test)]
+    automatic_ticks: std::sync::atomic::AtomicUsize,
     #[cfg(feature = "owned-tasks")]
     auto_resolver_tasks: Mutex<Option<Arc<crate::runtime::TaskOwner>>>,
     health_changed: tokio::sync::Notify,
@@ -575,6 +577,8 @@ impl AliveDialerSet {
             health_control: Mutex::new(runner::HealthControl::default()),
             health_mode,
             auto_probe_enabled: tokio::sync::watch::channel(true).0,
+            #[cfg(test)]
+            automatic_ticks: Default::default(),
             #[cfg(feature = "owned-tasks")]
             auto_resolver_tasks: Mutex::default(),
             health_changed: tokio::sync::Notify::new(),

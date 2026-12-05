@@ -282,6 +282,8 @@ impl ControlPlane {
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 tick.tick().await;
+                #[cfg(test)]
+                crate::test_support::autonomous_turn();
                 let manager = groups.read().clone();
                 manager.observe_transport_quality();
             }

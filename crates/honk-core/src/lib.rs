@@ -54,6 +54,13 @@ pub(crate) mod xdp;
 
 #[cfg(test)]
 pub(crate) mod test_support {
+    pub(crate) static AUTONOMOUS_TURNS: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+
+    pub(crate) fn autonomous_turn() {
+        AUTONOMOUS_TURNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
     #[cfg(all(target_os = "linux", feature = "packet-ebpf"))]
     pub(crate) mod netns;
 

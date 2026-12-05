@@ -884,6 +884,8 @@ impl SupervisorState {
                 },
                 _ = changed.notified() => {},
                 _ = async { tokio::time::sleep_until(next.unwrap()).await }, if next.is_some() => {
+                    #[cfg(test)]
+                    crate::test_support::autonomous_turn();
                     if !self.auto_update.load(Ordering::Acquire) { continue; }
                     let now = Instant::now();
                     let due: Vec<_> = self.providers.iter_mut().filter_map(|(id, provider)| {

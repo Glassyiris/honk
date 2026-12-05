@@ -79,6 +79,13 @@ impl EmbedOptions {
         }
     }
 }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TunnelState {
+    Idle,
+    Running { epoch: u64 },
+    Failed { epoch: u64, reason: String },
+}
+
 pub struct TunnelConfig {
     pub tun_fd: OwnedFd,
     pub mtu: u16,

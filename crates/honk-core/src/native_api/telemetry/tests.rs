@@ -215,6 +215,56 @@ fn histories_bound_capacity_age_and_allocate_nothing_when_disabled() {
     assert_eq!(samples.metrics, ["process.rss_bytes"]);
 }
 
+#[tokio::test(start_paused = true)]
+async fn host_pulls_publish_real_elapsed_rates_and_history() {
+    let state = super::super::tests::state().await;
+    let tracker = state
+        .stats
+        .outbound_tracker("host", crate::stats::OutboundKind::Node);
+    state.sample_traffic_now();
+    assert!(state.sample.read().as_ref().unwrap().rates.is_none());
+    for n in 1..=4 {
+        tokio::time::advance(Duration::from_secs(60)).await;
+        tracker
+            .tx_bytes
+            .store(n * 6000, std::sync::atomic::Ordering::Relaxed);
+        state.sample_traffic_now();
+        let sample = state.sample.read();
+        let rates = sample.as_ref().unwrap().rates.as_ref().unwrap();
+        assert_eq!(rates.window_seconds, 60.0);
+        assert_eq!(rates.upload_bytes_per_second, Some(100));
+    }
+    let now = tokio::time::Instant::now().into_std();
+    {
+        let samples = state.observation.telemetry.state.lock();
+        let history = traffic_window(
+            samples.traffic.as_ref().unwrap(),
+            SystemTime::now(),
+            now,
+            3600,
+            3,
+        );
+        assert_eq!(history["sampled_every_seconds"], 120);
+        assert_eq!(history["peak_upload_bytes_per_second"], "100");
+        assert_eq!(history["samples"][2]["upload_bytes_per_second"], "100");
+        let empty = traffic_window(
+            samples.traffic.as_ref().unwrap(),
+            SystemTime::UNIX_EPOCH,
+            now,
+            1,
+            3,
+        );
+        assert_eq!(empty["sampled_every_seconds"], 60);
+        assert_eq!(empty["samples"], json!([]));
+    }
+    tracker
+        .tx_bytes
+        .store(5, std::sync::atomic::Ordering::Relaxed);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    state.sample_traffic_now();
+    assert!(state.sample.read().as_ref().unwrap().rates.is_none());
+}
+
 #[test]
 fn history_queries_reject_unknown_duplicate_and_excess_limits() {
     let id = RequestId("test".into());

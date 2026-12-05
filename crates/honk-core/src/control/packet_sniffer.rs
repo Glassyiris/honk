@@ -437,6 +437,30 @@ mod tests {
         )
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn parked_janitor_expires_first_session() {
+        let pool = Arc::new(PacketSnifferPool::new());
+        let owner = pool.spawn_janitor();
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(90)).await;
+        tokio::task::yield_now().await;
+        let key = test_key();
+        assert_eq!(
+            pool.feed_quic_initial(key, &test_utils::rfc9001_client_initial()),
+            QuicSniffOutcome::Domain("example.com".into())
+        );
+        pool.expire_for_test();
+        tokio::task::yield_now().await;
+        tokio::time::advance(JANITOR_INTERVAL + Duration::from_millis(1)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(
+            pool.feed_quic_initial(key, b"not QUIC"),
+            QuicSniffOutcome::NotQuic
+        );
+        owner.abort();
+        assert!(owner.await.unwrap_err().is_cancelled());
+    }
+
     #[test]
     fn completed_sni_is_not_reused_in_another_scope() {
         let pool = PacketSnifferPool::new();

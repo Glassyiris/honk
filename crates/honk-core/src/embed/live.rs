@@ -218,7 +218,11 @@ impl Live {
             .map_err(|_| anyhow::anyhow!("embedded command receiver closed"))?;
         Ok(rx.await?)
     }
-    pub(super) async fn start(&mut self, cfg: TunnelConfig) -> Result<(), EmbedStartError> {
+    pub(super) async fn start(
+        &mut self,
+        cfg: TunnelConfig,
+        events: Arc<super::TunnelEvents>,
+    ) -> Result<(), EmbedStartError> {
         if !matches!(self.capture, Some(Capture::Standby(_))) {
             return Err(EmbedStartError::internal("tunnel is not in Standby"));
         }
@@ -257,6 +261,7 @@ impl Live {
                 self.udp_capacity,
                 self.limit,
                 self.gate.clone(),
+                events,
             )
             .await;
             match start {
@@ -331,13 +336,21 @@ mod tests {
     use std::io::Read;
     async fn resolve_at(socket: tokio::net::UdpSocket, octet: u8) {
         let server = async {
-            for _ in 0..2 {
+            // Running health checks share this resolver. Only the two test questions prove the new fallback.
+            let mut families = std::collections::HashSet::new();
+            while families.len() < 2 {
                 let mut buf = [0u8; 512];
                 let (n, peer) = socket.recv_from(&mut buf).await.unwrap();
-                let a = buf[n - 4..n - 2] == [0, 1];
+                let test_question =
+                    buf.get(12..n.saturating_sub(4)) == Some(b"\x0emobile-network\x07invalid\0");
+                let qtype = u16::from_be_bytes([buf[n - 4], buf[n - 3]]);
+                if test_question {
+                    assert!(matches!(qtype, 1 | 28));
+                    families.insert(qtype);
+                }
                 let mut reply = buf[..n].to_vec();
                 reply[2..4].copy_from_slice(&[0x81, 0x80]);
-                if a {
+                if test_question && qtype == 1 {
                     reply[7] = 1;
                     reply.extend_from_slice(&[
                         0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 10, 0, 4, 192, 0, 2, octet,

@@ -5,6 +5,40 @@ fn id(n: u128) -> Uuid {
     Uuid::from_u128(n)
 }
 
+#[tokio::test(start_paused = true)]
+async fn parked_health_has_no_ticks_but_serves_external_probes() {
+    let set = Arc::new(AliveDialerSet::new());
+    set.set_auto_probe_enabled(false).await;
+    let task = set.spawn_health_check_loop(Duration::from_secs(2), Duration::from_secs(1));
+    for _ in 0..3 {
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(10)).await;
+    }
+    tokio::task::yield_now().await;
+    assert_eq!(
+        set.automatic_ticks.load(Ordering::Relaxed),
+        0,
+        "parked health timer fired"
+    );
+    assert!(
+        set.run_external_probe(|cancel| async move { !cancel.is_cancelled() })
+            .await
+            .unwrap()
+    );
+    set.set_auto_probe_enabled(true).await;
+    tokio::task::yield_now().await;
+    tokio::time::advance(Duration::from_secs(3)).await;
+    tokio::task::yield_now().await;
+    assert!(set.automatic_ticks.load(Ordering::Relaxed) > 0);
+    set.set_auto_probe_enabled(false).await;
+    let parked = set.automatic_ticks.load(Ordering::Relaxed);
+    tokio::time::advance(Duration::from_secs(90)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(set.automatic_ticks.load(Ordering::Relaxed), parked);
+    set.shutdown_health_checks().await.unwrap();
+    task.await.unwrap();
+}
+
 #[test]
 fn test_parse_check_literals() {
     let lits = AliveDialerSet::parse_check_literals(

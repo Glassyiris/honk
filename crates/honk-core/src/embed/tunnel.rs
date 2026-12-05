@@ -1,4 +1,4 @@
-use super::EmbedStartError;
+use super::{EmbedStartError, TunnelEvents, TunnelState};
 use crate::control::{
     ControlPlane,
     netstack::capture_scope_with_output,
@@ -17,11 +17,31 @@ use tokio::sync::oneshot;
 
 // The worker closes admission synchronously on unwind. The packet owner releases
 // socket protection only after joining the autonomous work of this capture.
-struct UnexpectedExit<'a>(Option<&'a AtomicBool>);
+struct UnexpectedExit<'a> {
+    gate: &'a AtomicBool,
+    events: &'a TunnelEvents,
+    epoch: Option<u64>,
+    reason: &'static str,
+}
 impl Drop for UnexpectedExit<'_> {
     fn drop(&mut self) {
-        if let Some(gate) = self.0 {
-            gate.store(false, Ordering::Release);
+        self.gate.store(false, Ordering::Release);
+        if let Some(epoch) = self.epoch {
+            self.events.state.send_if_modified(|state| {
+                if *state != (TunnelState::Running { epoch }) {
+                    return false;
+                }
+                let reason = if thread::panicking() {
+                    "tunnel worker panicked"
+                } else {
+                    self.reason
+                };
+                *state = TunnelState::Failed {
+                    epoch,
+                    reason: reason.into(),
+                };
+                true
+            });
         }
     }
 }
@@ -44,6 +64,7 @@ impl Tunnel {
         capacity: usize,
         limit: usize,
         gate: Arc<AtomicBool>,
+        events: Arc<TunnelEvents>,
     ) -> Result<Self, EmbedStartError> {
         let budget = MemoryBudget::new(limit);
         let (scope, owner) = capture_scope_with_output(
@@ -70,32 +91,39 @@ impl Tunnel {
         let (stop, mut stopping) = oneshot::channel();
         let (armed, ready) = oneshot::channel();
         let (activate, mut activated) = oneshot::channel::<()>();
+        let (running, running_ack) = oneshot::channel();
         let worker_ep = endpoints.clone();
         let memory = budget.clone();
         let admission = gate.clone();
         let worker = thread::Builder::new().name("honk-tun-pump".into()).spawn(move || -> anyhow::Result<()> {
             tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async move {
                 let mut pump = TunPump::<false, _, Vec<_>>::from_drivers(fd, mtu, drivers, worker_ep.clone(), id, admission.clone(), &memory)?;
-                let mut unexpected = UnexpectedExit(Some(&admission));
+                let mut unexpected = UnexpectedExit { gate: &admission, events: &events, epoch: None, reason: "tunnel I/O failed" };
                 let _ = armed.send(());
                 let timer = None;
                 tokio::pin!(timer);
-                let mut opened = false;
+                let mut running = Some(running);
                 let result = loop {
                     tokio::select! {
                         biased;
                         signal = &mut stopping => {
                             if signal.is_err() { break Err(anyhow::anyhow!("tunnel stop owner dropped")); }
-                            unexpected.0 = None;
+                            unexpected.epoch = None;
                             break Ok(());
                         },
-                        signal = &mut activated, if !opened => {
+                        signal = &mut activated, if running.is_some() => {
                             if signal.is_err() { break Ok(()); }
-                            opened = true;
+                            unexpected.epoch = Some(events.activate());
+                            let _ = running.take().unwrap().send(());
+                            #[cfg(test)]
+                            assert!(!events.panic_worker.swap(false, Ordering::Relaxed), "injected tunnel worker panic");
                         },
-                        turn = poll_fn(|cx| pump.poll_turn(cx, timer.as_mut())) => match turn {
+                        turn = poll_fn(|cx| pump.poll_turn(cx, timer.as_mut())), if running.is_none() => match turn {
                             Err(e) => break Err(e),
-                            Ok(()) if worker_ep.is_closing() => break Err(anyhow::anyhow!("packet endpoint closed before stop")),
+                            Ok(()) if worker_ep.is_closing() => {
+                                unexpected.reason = "packet endpoint closed";
+                                break Err(anyhow::anyhow!(unexpected.reason));
+                            }
                             Ok(()) => {},
                         },
                     }
@@ -132,6 +160,7 @@ impl Tunnel {
             activate
                 .send(())
                 .map_err(|_| anyhow::anyhow!("packet thread stopped before activation"))?;
+            running_ack.await?;
             Ok::<_, anyhow::Error>(())
         }
         .await;

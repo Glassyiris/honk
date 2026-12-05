@@ -26,10 +26,10 @@ use std::{
     net::SocketAddr,
     sync::{
         Arc, Weak,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, watch};
 use tower::ServiceExt;
 pub use types::*;
 #[cfg(test)]
@@ -72,7 +72,27 @@ struct Inner {
     main: tokio::runtime::Handle,
     live: parking_lot::RwLock<Option<Router>>,
     tracker: Arc<crate::connection_tracker::ConnectionTracker>,
+    tunnel: Arc<TunnelEvents>,
 }
+struct TunnelEvents {
+    state: watch::Sender<TunnelState>,
+    epoch: AtomicU64,
+    #[cfg(test)]
+    panic_worker: AtomicBool,
+}
+
+impl TunnelEvents {
+    fn activate(&self) -> u64 {
+        let epoch = self
+            .epoch
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .expect("tunnel epoch exhausted")
+            + 1;
+        self.state.send_replace(TunnelState::Running { epoch });
+        epoch
+    }
+}
+
 /// Host-facing handle. A router kept by the host becomes unavailable after shutdown.
 pub struct EmbeddedEngine {
     inner: Arc<Inner>,
@@ -105,6 +125,7 @@ fn admission() -> ApiError {
 impl Inner {
     async fn close(&self) -> anyhow::Result<()> {
         let mut life = self.life.lock().await;
+        self.tunnel.state.send_replace(TunnelState::Idle);
         self.live.write().take();
         let result = match std::mem::replace(&mut life.mode, Mode::Closed) {
             Mode::Live(l) => l.shutdown().await,
@@ -289,6 +310,12 @@ impl EmbeddedEngine {
                 main,
                 live: parking_lot::RwLock::new(live),
                 tracker,
+                tunnel: Arc::new(TunnelEvents {
+                    state: watch::channel(TunnelState::Idle).0,
+                    epoch: AtomicU64::new(0),
+                    #[cfg(test)]
+                    panic_worker: AtomicBool::new(false),
+                }),
             }),
         })
     }
@@ -307,6 +334,11 @@ impl EmbeddedEngine {
             }
         })
     }
+    /// The latest state remains observable even if this subscriber missed the exit itself.
+    pub fn subscribe_tunnel_state(&self) -> watch::Receiver<TunnelState> {
+        self.inner.tunnel.state.subscribe()
+    }
+
     pub async fn state(&self) -> &'static str {
         match &self.inner.life.lock().await.mode {
             Mode::Live(l) => l.phase(),
@@ -320,7 +352,7 @@ impl EmbeddedEngine {
             .main
             .spawn(async move {
                 match &mut inner.life.lock().await.mode {
-                    Mode::Live(l) => l.start(cfg).await,
+                    Mode::Live(l) => l.start(cfg, inner.tunnel.clone()).await,
                     Mode::Recovery(_, e) => Err(e.clone()),
                     Mode::Closed => Err(EmbedStartError::internal("engine is closed")),
                 }
@@ -333,7 +365,9 @@ impl EmbeddedEngine {
         self.inner
             .main
             .spawn(async move {
-                match &mut inner.life.lock().await.mode {
+                let mut life = inner.life.lock().await;
+                inner.tunnel.state.send_replace(TunnelState::Idle);
+                match &mut life.mode {
                     Mode::Live(l) => l.stop().await,
                     Mode::Recovery(..) | Mode::Closed => Ok(()),
                 }

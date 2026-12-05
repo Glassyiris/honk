@@ -908,9 +908,13 @@ impl AliveDialerSet {
                         }
                     }
                     _ = ticker.tick() => {
+                        #[cfg(test)]
+                        this.automatic_ticks.fetch_add(1, Ordering::Relaxed);
                         this.run_health_check_cycle_concurrent(timeout, concurrency).await;
                     }
                     _ = recovery_ticker.tick() => {
+                        #[cfg(test)]
+                        this.automatic_ticks.fetch_add(1, Ordering::Relaxed);
                         this.run_recovery_check_cycle_concurrent(timeout, concurrency).await;
                     }
                 }

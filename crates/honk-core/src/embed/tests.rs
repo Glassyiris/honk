@@ -16,6 +16,9 @@ use std::{
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+mod standby;
+mod tcp;
+
 const REVS: &str = "/api/v1/x-honk/config/revisions";
 pub(super) fn options(dir: &Path) -> EmbedOptions {
     let entry = dir.join("main.dae");
