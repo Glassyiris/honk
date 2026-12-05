@@ -259,6 +259,7 @@ paths:
                         create_options:
                           update_interval: 86400
                           user_agent: honk/0.0.1-alpha
+                          route: routing
                           cache: true
                         max_page_size: 1000
                       groups:
@@ -2494,7 +2495,7 @@ paths:
         URL in url_redacted, as written apart from listener secrets. A name already in use
         returns 409 state_conflict, as does a configuration change while the create is
         being admitted. A URL that is not HTTP(S) returns 422 unsupported_value.
-        update_interval, user_agent and cache are accepted only when named in
+        update_interval, user_agent, route and cache are accepted only when named in
         resources.providers.create_options; an omitted one takes the default listed there,
         and one the engine does not list returns 422 unsupported_value.
         Returns 201 with the provider once the change is active, or 202 with a
@@ -2524,6 +2525,7 @@ paths:
                   url: https://subscriptions.example.com/sub?token=secret
                   update_interval: 3600
                   user_agent: clash.meta
+                  route: direct
                   cache: false
       responses:
         '201':
@@ -6770,6 +6772,11 @@ paths:
               properties:
                 name: {type: string, minLength: 1, maxLength: 64, not: {pattern: '[\u0000-\u001f\u007f-\u009f]'}}
                 user_agent: {type: [string, 'null'], minLength: 1, maxLength: 256, pattern: '^[ -~]+$', description: Null restores the configured default.}
+                route:
+                  oneOf:
+                    - {$ref: '#/components/schemas/ProviderRoute'}
+                    - {type: 'null'}
+                  description: Null removes the override and restores assets.route.
                 update_interval: {type: integer, minimum: 0, maximum: 31536000, description: Seconds between refreshes. Zero disables periodic refresh.}
                 cache: {type: boolean}
       responses:
@@ -8432,6 +8439,7 @@ components:
                     user_agent:
                       type: string
                       minLength: 1
+                    route: {type: string, minLength: 1}
                     cache:
                       type: boolean
                 max_page_size:
@@ -10403,6 +10411,13 @@ components:
               $ref: '#/components/schemas/DeleteCount'
             error:
               type: 'null'
+    ProviderRoute:
+      type: string
+      minLength: 1
+      maxLength: 64
+      pattern: '\S'
+      not: {pattern: '[\u0000-\u001f\u007f-\u009f]'}
+      description: The download route, either direct, routing or the name of a configured group.
     ProviderCreate:
       type: object
       additionalProperties: false
@@ -10436,6 +10451,7 @@ components:
           maxLength: 256
           pattern: ^[\x20-\x7E]+$
           description: User-Agent header sent when fetching the URL.
+        route: {$ref: '#/components/schemas/ProviderRoute'}
         cache:
           type: boolean
           description: Keep the last fetched body so the provider loads without the network at startup. false keeps none and removes a kept one.

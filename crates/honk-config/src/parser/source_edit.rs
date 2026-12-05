@@ -582,10 +582,15 @@ fn managed_entry(
                 .or(reason);
             continue;
         }
-        match config.validate_detailed() {
-            Ok(()) => return Ok((entry, config)),
-            Err(error) => reason = Some(error.diagnostic.message),
+        // A subscription's group may be declared in another source; the coordinator
+        // validates that reference against the assembled candidate.
+        if section == "node"
+            && let Err(error) = config.validate_detailed()
+        {
+            reason = Some(error.diagnostic.message);
+            continue;
         }
+        return Ok((entry, config));
     }
     Err(SourceEditError::with_reason(reason))
 }

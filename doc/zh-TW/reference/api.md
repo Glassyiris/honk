@@ -62,7 +62,7 @@ listener 預設關閉，需要在設定裡明確啟用 [`experimental.native_api
 | GET | `/api/v1/dns/rules` | 回傳目前 generation 的 DNS 請求規則與回應規則，每個清單以 fallback 結尾。 |
 | GET | `/api/v1/providers`、`/api/v1/providers/{id}` | 回傳實際訂閱 owner 的狀態；讀取時不抓取。 |
 | POST | `/api/v1/providers/{id}/refresh` | 明確重新整理訂閱，並等待實際的執行時發布操作。 |
-| POST | `/api/v1/providers` | 用 `{name,kind:"subscription",url}` 建立尚未抓取的主檔案訂閱，可選 `update_interval`、`user_agent`、`cache`。 |
+| POST | `/api/v1/providers` | 用 `{name,kind:"subscription",url}` 建立尚未抓取的主檔案訂閱，可選 `update_interval`、`user_agent`、`route`、`cache`。 |
 | DELETE | `/api/v1/providers/{id}` | 刪除主檔案的 HTTP(S) 訂閱及其已載入的節點。 |
 | GET | `/api/v1/geodata` | 讀取流量與 DNS 路由載入的資產及 `updating` 狀態。 |
 | POST | `/api/v1/geodata/update` | 下載設定資產，完整驗證後透過操作啟用精確的候選位元組。 |
@@ -406,7 +406,7 @@ flow 清單接受 `network/state/connection_id/detail/limit/cursor`。最多保�
 
 `Node.stream_transport` 是可選、可為 null 的字串，反映已接受的 Trojan/VMess/VLESS 設定：`tcp`、`ws`、`grpc` 或 `xhttp`，包括 `splithttp` 別名。無法識別或不適用時，honk 回傳 null。這個欄位表示設定中的傳輸方式，不表示協商結果或健康狀態。
 
-`protocol` 與 TCP/UDP 健康傳輸欄位的意義不變。`stream_transport` 不暴露憑證、host、路徑、extra 選項或連結。測試 fixture 來自 doona 契約包，並包含 `read_only_reason`、geodata cron 排程等本地擴充；本地檔案的 SHA-256 是 `bdc0eb0d3a8cd367ec2df532926e3f2f669986f5adb0843548217e8a0f1b33bf`。
+`protocol` 與 TCP/UDP 健康傳輸欄位的意義不變。`stream_transport` 不暴露憑證、host、路徑、extra 選項或連結。測試 fixture 來自 doona 契約包，並包含 `read_only_reason`、geodata cron 排程等本地擴充；本地檔案的 SHA-256 是 `979a2761449f399a4c28f02f42380c886fb0fd74b289cbcfe7aa3bfbc099c706`。
 
 這個固定版本不代表已發行的前端版本。
 
@@ -823,7 +823,7 @@ JSON 轉義會讓修訂比原始檔本身更大。單一修訂的 JSON 超過 16
 - `GET /config/revisions` 用於資料庫模式，回傳 `{active, max_revisions, revisions:[{revision, parent, name, created_at, principal, origin, content_sha256, bytes, sources:[{path, sha256}]}]}`，由新到舊排列，不含內容。`active` 與各列來自同一個資料庫快照。父修訂被留存清理刪掉後，`parent` 為 null。
 - `GET /config/revisions/{number}` 在該修訂的中繼資料中增加 `files:[{path,parent,sha256,content}]`。檔案的 `parent` 是父檔案從 0 開始的索引，主檔案為 `null`。回應會遮蔽監聽密鑰。`PATCH` 接受 `{"name":"備份"}` 或 `{"name":null}`。名稱長 1–128 個字元，不含控制字元。成功後回傳更新的中繼資料，修訂編號與 head 維持原值。
 - `POST /config/revisions/{n}/activate` 用於資料庫模式，要求可寫。它接受空內容或 `{}`，`Idempotency-Key` 可選。它會驗證並啟用修訂 `n`，再記錄成 origin 為 `activate` 的新修訂。`store.recorded` 為 true 時，啟用目前修訂不會產生變更。未知的 `n` 回傳 `404 resource_not_found`。
-- `PATCH /providers/{provider_id}` 編輯主檔案的 HTTP(S) 訂閱。請至少提交 `name`、`user_agent`、`update_interval`（秒）或 `cache` 中的一項。`user_agent:null` 還原設定的預設值。抓取身分變更時可能更換 provider ID，並清空節點或從快取還原。請以 `200 {provider,nodes_cleared}` 回應中的 `provider.id` 與 `nodes_cleared` 為準。重新命名會保留其他來源中 `subtag(...)` 參照的原文。
+- `PATCH /providers/{provider_id}` 編輯主檔案的 HTTP(S) 訂閱。請至少提交 `name`、`user_agent`、`route`、`update_interval`（秒）或 `cache` 中的一項。`user_agent:null` 還原設定的預設值；`route:null` 移除下載路由覆寫，恢復繼承 `assets.route`。抓取身分變更時可能更換 provider ID，並清空節點或從快取還原。請以 `200 {provider,nodes_cleared}` 回應中的 `provider.id` 與 `nodes_cleared` 為準。重新命名會保留其他來源中 `subtag(...)` 參照的原文。
 - `GET /runtime/usage` 讀取狀態資料庫保留 90 天的 UTC 每小時流量。`granularity` 為 `hour` 或 `day`（預設）。按日查詢時，依每小時區間起點在 `tz_offset_minutes`（−840 至 840，預設 0）下的日期，加總整個區間。每筆含 `bucket_start`、`date`（依小時查詢時為 `null`），以及十進位字串 `upload_bytes`、`download_bytes`。用量儲存服務無法使用時回傳 `404 capability_not_supported`。未啟動 `NativeServer` 的嵌入端需定時呼叫 `sample_usage_now()`，關閉時等候 `flush_usage()` 完成。
 - `GET /nodes/{node_id}/share-link` 為可無損表示的單跳代理節點回傳 `{link}`。內建節點、鏈式節點或明文 Trojan 等無法無損還原的設定回傳 `422 unsupported_value`。顯示名稱會遮蔽監聽密鑰。若連結仍含受保護的監聽密鑰，回傳 `403 permission_denied`。
 - `GET` 與 `PUT /runtime/mode` 讀寫目前模式與目標。[模式與資料面生命週期](#連線關閉模式與資料面生命週期)
@@ -1124,11 +1124,12 @@ GET 與成功的 PATCH 回應中有唯讀的 `recording`：`flows`、`logs`、`d
 | --- | --- | --- |
 | `update_interval` | 秒，最多一年；`0` 表示僅依請求重新整理 | `86400` |
 | `user_agent` | 1–256 個可列印 ASCII 字元 | `honk/<version>` |
+| `route` | `direct`、`routing` 或已設定的策略群組名稱（1–64 個字元，不含控制字元）；預設繼承 `assets.route` | `routing` |
 | `cache` | 僅在 `global.store_subscribe` 開啟訂閱儲存時可用 | `true` |
 
 如果 `assets.subscription` 設定了對應的預設值，`create_options` 回傳那個值，而不是內建的 fallback 值。
 
-`resources.providers` 還會宣告 `create_unfetched: true`，表示支援先建立、暫不抓取的方式。明確寫了選項的 provider 會寫成 `tag: 'url' { ... }`，`ua`、`interval` 與 `cache` 各佔一行。結構中的長度、匹配模式、型別、interval 或 user-agent 邊界不滿足時，回傳 `400 invalid_request`。
+`resources.providers` 也會宣告 `create_unfetched: true`，表示先建立、暫不抓取。明確指定的選項寫在 `tag: 'url' { ... }` 區塊內；編輯 `route` 時會移除舊的 `download_detour`。路由無效時回傳 `400 invalid_request`，並標明 `details.field: "route"`。
 
 未宣告的選項回傳 `422 unsupported_value`，例如沒有 store 時的 `cache`。嚴格 JSON 與 64 KiB 內容限制不變。這裡沿用引擎解析器、完整離線 admission、相對於 FD 的耐久寫入與實際 reload。
 

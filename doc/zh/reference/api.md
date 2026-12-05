@@ -62,7 +62,7 @@ listener 默认关闭，要在配置里显式启用 [`experimental.native_api`](
 | GET | `/api/v1/dns/rules` | 返回当前 generation 的 DNS 请求规则和响应规则，每个列表以回退结尾。 |
 | GET | `/api/v1/providers`、`/api/v1/providers/{id}` | 返回真实订阅 owner 的状态；读取时不拉取。 |
 | POST | `/api/v1/providers/{id}/refresh` | 显式刷新订阅，并等待真实的运行时发布操作。 |
-| POST | `/api/v1/providers` | 用 `{name,kind:"subscription",url}` 创建尚未拉取的主文件订阅，可选 `update_interval`、`user_agent`、`cache`。 |
+| POST | `/api/v1/providers` | 用 `{name,kind:"subscription",url}` 创建尚未拉取的主文件订阅，可选 `update_interval`、`user_agent`、`route`、`cache`。 |
 | DELETE | `/api/v1/providers/{id}` | 删除主文件的 HTTP(S) 订阅及其已加载节点。 |
 | GET | `/api/v1/geodata` | 读取流量和 DNS 路由加载的资产及 `updating` 状态。 |
 | POST | `/api/v1/geodata/update` | 下载配置资产，完整校验后通过操作激活精确的候选字节。 |
@@ -408,7 +408,7 @@ Score 的 `previous_leaf_node_id` 和 `previous_member_id` 分开记录：仅有
 
 `Node.stream_transport` 是可选、可为 null 的字符串，反映已接受的 Trojan/VMess/VLESS 配置：`tcp`、`ws`、`grpc` 或 `xhttp`，包括 `splithttp` 别名。无法识别或不适用时，honk 返回 null。这个字段表示配置的传输方式，不表示协商结果或健康状态。
 
-`protocol` 和 TCP/UDP 健康传输字段的含义不变。`stream_transport` 不暴露凭据、host、路径、extra 选项或链接。测试 fixture 来自 doona 契约包，并包含 `read_only_reason`、geodata cron 计划等本地扩展；本地文件的 SHA-256 是 `bdc0eb0d3a8cd367ec2df532926e3f2f669986f5adb0843548217e8a0f1b33bf`。
+`protocol` 和 TCP/UDP 健康传输字段的含义不变。`stream_transport` 不暴露凭据、host、路径、extra 选项或链接。测试 fixture 来自 doona 契约包，并包含 `read_only_reason`、geodata cron 计划等本地扩展；本地文件的 SHA-256 是 `979a2761449f399a4c28f02f42380c886fb0fd74b289cbcfe7aa3bfbc099c706`。
 
 这个固定版本不代表已发布的前端版本。
 
@@ -829,7 +829,7 @@ JSON 转义会让修订比源文件本身更大。单个修订的 JSON 超过 16
 - `GET /config/revisions` 用于数据库模式，返回 `{active, max_revisions, revisions:[{revision, parent, name, created_at, principal, origin, content_sha256, bytes, sources:[{path, sha256}]}]}`，从新到旧排列，不含正文。`active` 和各行来自同一个数据库快照。父修订被留存清理删掉后，`parent` 为 null。
 - `GET /config/revisions/{number}` 在该修订的元数据上增加 `files:[{path,parent,sha256,content}]`。文件的 `parent` 是父文件从 0 开始的索引，主文件为 `null`。响应遮蔽监听密钥。`PATCH` 接受 `{"name":"备份"}` 或 `{"name":null}`。名称长 1–128 个字符，不含控制字符。成功返回更新后的元数据，修订号与 head 保持不变。
 - `POST /config/revisions/{n}/activate` 用于数据库模式，要求可写。它接受空正文或 `{}`，`Idempotency-Key` 可选。它会校验并激活修订 `n`，再记录成 origin 为 `activate` 的新修订。`store.recorded` 为 true 时，激活当前修订不会产生变更。未知的 `n` 返回 `404 resource_not_found`。
-- `PATCH /providers/{provider_id}` 编辑主源 HTTP(S) 订阅，至少提交 `name`、`user_agent`、`update_interval`（秒）或 `cache` 中的一项。`user_agent:null` 恢复配置的默认值。拉取身份改变可能更换 provider ID，并清空节点或从缓存恢复。以 `200 {provider,nodes_cleared}` 响应中的 `provider.id` 和 `nodes_cleared` 为准。改名保留其他源中的 `subtag(...)` 引用原文。
+- `PATCH /providers/{provider_id}` 编辑主源 HTTP(S) 订阅，至少提交 `name`、`user_agent`、`route`、`update_interval`（秒）或 `cache` 中的一项。`user_agent:null` 恢复配置的默认值；`route:null` 移除下载路由覆盖，恢复继承 `assets.route`。拉取身份改变可能更换 provider ID，并清空节点或从缓存恢复。以 `200 {provider,nodes_cleared}` 响应中的 `provider.id` 和 `nodes_cleared` 为准。改名保留其他源中的 `subtag(...)` 引用原文。
 - `GET /runtime/usage` 读取状态数据库保留 90 天的 UTC 小时流量桶。`granularity` 为 `hour` 或 `day`（默认）。按日查询时，按小时桶起点在 `tz_offset_minutes`（−840 至 840，默认 0）下的日期归并整桶。每项含 `bucket_start`、`date`（按小时时为 `null`），以及十进制字符串 `upload_bytes`、`download_bytes`。无可用存储时返回 `404 capability_not_supported`。未启动 `NativeServer` 的嵌入端需定时调用 `sample_usage_now()`，关闭时等待 `flush_usage()` 完成。
 - `GET /nodes/{node_id}/share-link` 为可无损表示的单跳代理节点返回 `{link}`。内置节点、链式节点或明文 Trojan 等无法无损往返的配置返回 `422 unsupported_value`。显示名会遮蔽监听密钥。若链接仍包含受保护的监听密钥，返回 `403 permission_denied`。
 - `GET` 和 `PUT /runtime/mode` 读写当前模式及目标。[模式与数据面生命周期](#连接关闭模式与数据面生命周期)
@@ -1130,11 +1130,12 @@ GET 和成功的 PATCH 响应里有只读的 `recording`：`flows`、`logs`、`d
 | --- | --- | --- |
 | `update_interval` | 秒，最多一年；`0` 表示仅按请求刷新 | `86400` |
 | `user_agent` | 1–256 个可打印 ASCII 字符 | `honk/<version>` |
+| `route` | `direct`、`routing` 或已配置的策略组名（1–64 个字符，不含控制字符）；默认继承 `assets.route` | `routing` |
 | `cache` | 仅在 `global.store_subscribe` 打开订阅存储时可用 | `true` |
 
 如果 `assets.subscription` 设置了对应的默认值，`create_options` 返回那个值，而不是内置的回退值。
 
-`resources.providers` 还会声明 `create_unfetched: true`，表示支持先创建、暂不拉取的方式。显式写了选项的 provider 会写成 `tag: 'url' { ... }`，`ua`、`interval` 和 `cache` 各占一行。结构里的长度、匹配模式、类型、interval 或 user-agent 边界不满足时，返回 `400 invalid_request`。
+`resources.providers` 还会声明 `create_unfetched: true`，表示先创建、暂不拉取。显式选项写在 `tag: 'url' { ... }` 块内；编辑 `route` 时会移除旧的 `download_detour`。路由无效时返回 `400 invalid_request`，并标明 `details.field: "route"`。
 
 未声明的选项返回 `422 unsupported_value`，例如没有 store 时的 `cache`。严格 JSON 和 64 KiB 正文限制不变。这里复用引擎解析器、完整离线 admission、FD 相对的耐久写入和真实 reload。
 

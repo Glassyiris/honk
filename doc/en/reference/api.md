@@ -45,7 +45,7 @@ Source administration needs a captured `.dae` startup. Writes also need `config_
 | POST | `/api/v1/probes` | Queue bounded typed measurements of configured nodes/groups. |
 | GET | `/api/v1/providers`, `/api/v1/providers/{id}` | Accepted node counts and real subscription-owner status. |
 | POST | `/api/v1/providers/{id}/refresh` | Fetch, admit and publish a configured provider through an operation. |
-| POST | `/api/v1/providers` | Create an unfetched main-source subscription from `{name,kind:"subscription",url}` plus optional `update_interval`, `user_agent` and `cache`. |
+| POST | `/api/v1/providers` | Create an unfetched main-source subscription from `{name,kind:"subscription",url}` plus optional `update_interval`, `user_agent`, `route` and `cache`. |
 | DELETE | `/api/v1/providers/{id}` | Remove a main-source HTTP(S) subscription and its loaded nodes. |
 | GET | `/api/v1/geodata` | Loaded traffic and DNS assets and the `updating` flag. |
 | POST | `/api/v1/geodata/update` | Download configured assets, validate all candidates and activate verified bytes through an operation. |
@@ -425,7 +425,7 @@ Unrepresentable or oversized text, and step or byte overflow, stay explicit part
 
 `Node.stream_transport` is an optional nullable string projected from accepted Trojan, VMess or VLESS configuration. Its values are `tcp`, `ws`, `grpc` or `xhttp`, and `splithttp` is accepted as an alias for `xhttp`. honk returns null when the value is unrecognized or inapplicable. The field describes configured transport, not negotiation or health.
 
-`protocol` and the TCP and UDP health transports keep their existing meanings. `stream_transport` exposes no credentials, host, path, extra options or link. The fixture comes from the doona contract bundle and adds local extensions such as `read_only_reason` and geodata cron schedules. The local fixture's SHA-256 is `bdc0eb0d3a8cd367ec2df532926e3f2f669986f5adb0843548217e8a0f1b33bf`.
+`protocol` and the TCP and UDP health transports keep their existing meanings. `stream_transport` exposes no credentials, host, path, extra options or link. The fixture comes from the doona contract bundle and adds local extensions such as `read_only_reason` and geodata cron schedules. The local fixture's SHA-256 is `979a2761449f399a4c28f02f42380c886fb0fd74b289cbcfe7aa3bfbc099c706`.
 
 The fixture pin does not identify a published frontend release.
 
@@ -888,7 +888,7 @@ Admitted discovery lists these links under `links.x-honk`. All paths here are re
 - `GET /config/revisions` (db mode) returns `{active, max_revisions, revisions:[{revision, parent, name, created_at, principal, origin, content_sha256, bytes, sources:[{path, sha256}]}]}`, newest first and without content. `active` and rows share one database snapshot. `parent` becomes null if retention removes that parent revision.
 - `GET /config/revisions/{number}` adds `files:[{path,parent,sha256,content}]` to that revision's metadata. `parent` in a file is the zero-based index of its parent file, or null for the main file. Listener secrets are masked in the response. `PATCH` accepts `{"name":"backup"}` or `{"name":null}`. A name is 1–128 characters without control characters. Success returns the updated metadata and keeps the same revision and head.
 - `POST /config/revisions/{n}/activate` (db mode, writable) takes an empty body or `{}` and an optional `Idempotency-Key`. It validates revision `n`, activates it and records it as a new revision with origin `activate`. Activating the active revision is a no-op unless `store.recorded` is false. An unknown `n` returns `404 resource_not_found`.
-- `PATCH /providers/{provider_id}` edits a main-source HTTP(S) subscription. Send at least one of `name`, `user_agent`, `update_interval` (seconds) or `cache`. `user_agent:null` restores the configured default. A change in fetch identity can change the provider ID and clear or restore cached nodes. Use `provider.id` and `nodes_cleared` from the `200 {provider,nodes_cleared}` response. Renaming leaves `subtag(...)` references as written.
+- `PATCH /providers/{provider_id}` edits a main-source HTTP(S) subscription. Send at least one of `name`, `user_agent`, `route`, `update_interval` (seconds) or `cache`. `user_agent:null` restores the configured default; `route:null` removes the download override and inherits `assets.route`. A change in fetch identity can change the provider ID and clear or restore cached nodes. Use `provider.id` and `nodes_cleared` from the `200 {provider,nodes_cleared}` response. Renaming leaves `subtag(...)` references as written.
 - `GET /runtime/usage` reads the state db's 90-day hourly UTC byte totals. `granularity` is `hour` or `day` (default). Daily totals group whole UTC hours by their start in `tz_offset_minutes` (−840 to 840, default 0). Each bucket has `bucket_start`, `date` (null for hours), and decimal-string `upload_bytes` and `download_bytes`. Without usage storage the route returns `404 capability_not_supported`. Embedders without `NativeServer` drive `sample_usage_now()` on their timer and await `flush_usage()` at shutdown.
 - `GET /nodes/{node_id}/share-link` returns `{link}` for a single-hop proxy node whose settings the link can reproduce. Builtins, chains and lossy encodings such as plaintext Trojan return `422 unsupported_value`. Display names mask listener secrets. A link that still contains a protected listener secret returns `403 permission_denied`.
 - `GET` and `PUT /runtime/mode` read and publish the active mode and target. [Mode and datapath lifecycle](#connection-closing-mode-and-datapath-lifecycle)
@@ -1180,11 +1180,12 @@ Submitted names, links and option values are never echoed, and nothing is writte
 | --- | --- | --- |
 | `update_interval` | Seconds, at most one year; `0` means refresh only on request | `86400` |
 | `user_agent` | 1–256 printable ASCII characters | `honk/<version>` |
+| `route` | `direct`, `routing`, or a configured group name (1–64 characters, no controls); inherits `assets.route` | `routing` |
 | `cache` | Available only when `global.store_subscribe` opened a subscription store | `true` |
 
 Where `assets.subscription` sets a default, `create_options` returns that value instead of the built-in fallback.
 
-`resources.providers` also advertises `create_unfetched: true` for this creation path. A provider with any explicit option is written as `tag: 'url' { ... }`, with `ua`, `interval` and `cache` on separate lines. A schema length, pattern, kind, interval or user-agent bound violation returns `400 invalid_request`.
+`resources.providers` also advertises `create_unfetched: true`. Explicit options are written in a `tag: 'url' { ... }` block; editing `route` replaces the legacy `download_detour` if present. An invalid route returns `400 invalid_request` with `details.field: "route"`.
 
 An unadvertised option, such as `cache` without its store, returns `422 unsupported_value`. Strict JSON and the 64 KiB body limit remain. The engine parser and full offline admission run before the existing FD-relative durable replacement and real reload.
 

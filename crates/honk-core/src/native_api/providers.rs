@@ -326,12 +326,17 @@ impl ProviderApi {
     }
 
     /// `create_options` gives the value an omitted field takes, so it reports
-    /// the `assets.subscription` defaults over the built-in ones.
-    pub(crate) fn capability(&self, assets: &honk_config::assets::AssetsConfig) -> Value {
+    /// the asset defaults over the built-in ones.
+    pub(crate) fn capability(
+        &self,
+        assets: &honk_config::assets::AssetsConfig,
+        secrets: &super::secrets::ListenerSecrets,
+    ) -> Value {
         let base = assets.subscription_base();
         let mut create_options = json!({
             "update_interval": base.update_interval,
-            "user_agent": crate::subscription::effective_subscription_user_agent(&base),
+            "user_agent": secrets.mask_borrowed(crate::subscription::effective_subscription_user_agent(&base)),
+            "route": if assets.route.is_empty() { "routing".into() } else { secrets.mask_borrowed(&assets.route) },
         });
         if self.caches() {
             create_options["cache"] = json!(base.cache);

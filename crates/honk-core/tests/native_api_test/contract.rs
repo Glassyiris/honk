@@ -12,7 +12,7 @@ use serde_json::Value;
 // Derived from api-standardize e6b0dbab5599689d965bc18a71be67c809d99d0f via
 // doona contract/api-standardize/openapi.yaml, with local extensions including
 // read_only_reason and geodata cron schedules.
-// Local fixture SHA-256: bdc0eb0d3a8cd367ec2df532926e3f2f669986f5adb0843548217e8a0f1b33bf.
+// Local fixture SHA-256: 979a2761449f399a4c28f02f42380c886fb0fd74b289cbcfe7aa3bfbc099c706.
 const CONTRACT: &str = include_str!("../fixtures/native_api_openapi.yaml");
 const CONTRACT_URL: &str = "https://contract.honk.invalid/openapi.json";
 
@@ -356,6 +356,25 @@ fn check_value(label: &str, pointer: &str, instance: &Value) {
         errors.is_empty(),
         "contract: {label}: {}\nvalue: {instance}",
         errors.join("; ")
+    );
+}
+
+#[test]
+fn provider_route_requests_match_the_create_and_patch_schemas() {
+    let create = "/paths/~1api~1v1~1providers/post/requestBody/content/application~1json/schema";
+    let patch = "/paths/~1api~1v1~1x-honk~1providers~1{provider_id}/patch/requestBody/content/application~1json/schema";
+    for route in ["direct", "routing", "East exit"] {
+        check_value(
+            "create provider",
+            create,
+            &serde_json::json!({"name":"feed","kind":"subscription","url":"https://example.test/sub","route":route}),
+        );
+        check_value("patch provider", patch, &serde_json::json!({"route":route}));
+    }
+    check_value(
+        "clear provider route",
+        patch,
+        &serde_json::json!({"route":null}),
     );
 }
 

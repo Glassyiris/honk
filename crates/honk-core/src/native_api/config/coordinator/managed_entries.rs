@@ -115,6 +115,7 @@ fn plan_manage(
             }
         }
         Mutation::CreateProvider(input) => {
+            management::validate_provider_route(input.route.as_deref(), active)?;
             if active
                 .subscriptions
                 .iter()
@@ -122,16 +123,20 @@ fn plan_manage(
             {
                 return Err(management::conflict());
             }
-            let content =
-                append_subscription_source(main, &input.name, &input.url, &input.options())
-                    .map_err(|error| {
-                        management::unsupported_value(
-                            error.reason.unwrap_or(
-                                "The main source cannot hold this provider name, URL or user agent",
-                            ),
-                            json!({"resource":"/providers","fields":["name","url","user_agent"]}),
-                        )
-                    })?;
+            let content = append_subscription_source(
+                main,
+                &input.name,
+                &input.url,
+                &input.options(),
+            )
+            .map_err(|error| {
+                management::unsupported_value(
+                    error
+                        .reason
+                        .unwrap_or("The main source cannot hold this provider declaration"),
+                    json!({"resource":"/providers","fields":["name","url","user_agent","route"]}),
+                )
+            })?;
             PlannedEdit {
                 content,
                 outcome: PlannedOutcome::CreateProvider { name: input.name },
@@ -200,6 +205,10 @@ fn plan_manage(
             }
         }
         Mutation::EditProvider { id, patch } => {
+            management::validate_provider_route(
+                patch.route.as_ref().and_then(Option::as_deref),
+                active,
+            )?;
             let Some(subscription) = editable_subscription(active, &id)? else {
                 return Err(crate::native_api::providers::not_found());
             };
@@ -216,13 +225,14 @@ fn plan_manage(
                 user_agent: patch.user_agent.as_ref().map(Option::as_deref),
                 update_interval: patch.update_interval,
                 cache: patch.cache,
+                route: patch.route.as_ref().map(Option::as_deref),
             };
             let (content, target) =
                 edit_subscription_source(main, subscription, &active.assets, &options)
                     .map_err(|_| {
                         management::unsupported_value(
                             "Provider declaration cannot be updated with these values",
-                            json!({"resource":"/providers","fields":["name","user_agent","update_interval","cache"]}),
+                            json!({"resource":"/providers","fields":["name","user_agent","update_interval","cache","route"]}),
                         )
                     })?
                     .ok_or_else(management::unsupported)?;

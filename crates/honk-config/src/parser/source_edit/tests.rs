@@ -55,6 +55,7 @@ fn subscription_edits_preserve_other_fields_comments_and_inherited_defaults() {
         user_agent: Some(None),
         update_interval: Some(0),
         cache: Some(false),
+        ..Default::default()
     };
     let (output, target) = edit_first_subscription(&loaded, &edit).unwrap().unwrap();
     assert_eq!(target.user_agent.as_deref(), Some("inherited"));
@@ -92,6 +93,57 @@ fn subscription_edits_preserve_other_fields_comments_and_inherited_defaults() {
         output,
         "subscription {\r\n  feed: 'https://a.test/' {\r\n      ua: 'agent:A'\r\n      cache: true\r\n  } # keep\r\n}\r\n"
     );
+}
+
+#[test]
+fn subscription_routes_override_and_clear_without_rewriting_siblings() {
+    for newline in ["\n", "\r\n"] {
+        let source = "assets { route: direct }\ngroup { East exit {} }\nsubscription {\n old: {\n  url: 'https://old.test/'\n  download_detour: routing # keep note\n }\n other: 'https://other.test/' # sibling\n}\n".replace('\n', newline);
+        let loaded = managed_source(&source);
+        for route in ["direct", "routing", "East exit"] {
+            let created = append_subscription_source(
+                &loaded.sources[0],
+                "new",
+                "https://new.test/",
+                &SubscriptionOptions {
+                    route: Some(route),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                managed_source(&created).config.subscriptions[2].download_detour,
+                route
+            );
+        }
+        let (changed, _) = edit_first_subscription(
+            &loaded,
+            &SubscriptionEdit {
+                route: Some(Some("East exit")),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            managed_source(&changed).config.subscriptions[0].download_detour,
+            "East exit"
+        );
+        let (cleared, _) = edit_first_subscription(
+            &managed_source(&changed),
+            &SubscriptionEdit {
+                route: Some(None),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(cleared, source.replace("download_detour: routing", ""));
+        assert_eq!(
+            managed_source(&cleared).config.subscriptions[0].download_detour,
+            "direct"
+        );
+    }
 }
 
 #[test]
@@ -408,6 +460,7 @@ fn managed_subscription_options_write_a_block_that_reads_back_and_deletes_whole(
             update_interval: Some(3600),
             user_agent: Some("east's agent/1.0"),
             cache: Some(false),
+            ..Default::default()
         };
         let edited =
             append_subscription_source(&loaded.sources[0], "b", "https://example.test/b", &options)
@@ -478,6 +531,7 @@ fn managed_subscription_options_equal_to_built_in_defaults_override_assets() {
         update_interval: Some(86400),
         user_agent: None,
         cache: Some(true),
+        ..Default::default()
     };
     let edited =
         append_subscription_source(&loaded.sources[0], "b", "https://example.test/b", &options)

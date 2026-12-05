@@ -275,7 +275,7 @@ async fn managed_provider_options_are_advertised_validated_and_written() {
     // The fixture turns store_subscribe off, so cache is not offered.
     assert_eq!(
         capabilities["resources"]["providers"]["create_options"],
-        json!({"update_interval": 86400, "user_agent": format!("honk/{}", env!("CARGO_PKG_VERSION"))})
+        json!({"update_interval": 86400, "user_agent": format!("honk/{}", env!("CARGO_PKG_VERSION")), "route":"routing"})
     );
     for invalid in [
         json!({"kind":"other"}),
@@ -334,7 +334,7 @@ async fn managed_provider_options_are_advertised_validated_and_written() {
     let body: Value = unquotable.json().await.unwrap();
     assert_eq!(
         rejected(&body),
-        json!({"resource":"/providers","fields":["name","url","user_agent"]})
+        json!({"resource":"/providers","fields":["name","url","user_agent","route"]})
     );
     assert!(!body.to_string().contains("PRIVATE"), "{body}");
     assert!(
@@ -401,14 +401,14 @@ async fn managed_provider_names_outside_bare_tags_are_written_quoted() {
 async fn managed_provider_options_follow_assets_subscription_defaults() {
     let fixture = Fixture::new_custom(Access::Admin, false, |_, originals| {
         originals.get_mut("main.dae").unwrap().push_str(
-            "assets {\n subscription {\n  ua: 'clash.meta'\n  interval: 3600s\n  cache: false\n }\n}\n",
+            "assets {\n route: direct\n subscription {\n  ua: 'clash.meta'\n  interval: 3600s\n  cache: false\n }\n}\n",
         );
     })
     .await;
     let capabilities = fixture.get("/api/v1/capabilities").await;
     assert_eq!(
         capabilities["resources"]["providers"]["create_options"],
-        json!({"update_interval": 3600, "user_agent": "clash.meta"})
+        json!({"update_interval": 3600, "user_agent": "clash.meta", "route":"direct"})
     );
     // The built-in default differs from the assets one, so it is written.
     created(
@@ -431,5 +431,89 @@ async fn managed_provider_options_follow_assets_subscription_defaults() {
         main.contains("    daily: 'https://example.test/sub' {\n        interval: 86400s\n    }\n"),
         "{main}"
     );
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
+async fn provider_route_is_validated_and_published_by_create_and_patch() {
+    let fixture = Fixture::new_custom(Access::Admin, false, |_, files| {
+        files
+            .get_mut("editable.dae")
+            .unwrap()
+            .push_str("group { East exit {} }\nassets { route: direct }\n");
+    })
+    .await;
+    let group_id = fixture.get("/api/v1/groups").await[0]["id"].clone();
+    assert!(group_id.is_string());
+    for (name, route) in [
+        ("first", "direct"),
+        ("second", "routing"),
+        ("third", "East exit"),
+    ] {
+        let input = json!({"kind":"subscription", "name":name, "url":format!("http://127.0.0.1:9/{name}"), "route":route});
+        let provider = created(
+            fixture
+                .request(Method::POST, PROVIDERS)
+                .json(&input)
+                .send()
+                .await
+                .unwrap(),
+            "providers",
+        )
+        .await;
+        let path = format!(
+            "/api/v1/x-honk/providers/{}",
+            provider["id"].as_str().unwrap()
+        );
+        let group = json!({"route":"group","group_id":group_id});
+        let expected = if route == "East exit" {
+            group.clone()
+        } else {
+            json!({"route":route,"group_id":null})
+        };
+        assert_eq!(provider["download"], expected);
+        if name == "first" {
+            for invalid in [
+                "",
+                "  ",
+                "PRIVATE\nroute",
+                &"私".repeat(65),
+                "PRIVATE-unknown-group",
+            ] {
+                for (method, path, mut body) in [
+                    (Method::POST, PROVIDERS, input.clone()),
+                    (Method::PATCH, path.as_str(), json!({})),
+                ] {
+                    body["route"] = json!(invalid);
+                    let err = error(
+                        fixture
+                            .request(method, path)
+                            .json(&body)
+                            .send()
+                            .await
+                            .unwrap(),
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request",
+                    )
+                    .await;
+                    assert_eq!(err["error"]["details"]["field"], "route");
+                    assert!(!err.to_string().contains("PRIVATE"));
+                }
+            }
+            for (route, expected) in [
+                (json!("East exit"), group),
+                (Value::Null, json!({"route":"direct","group_id":null})),
+            ] {
+                let updated = ok(fixture
+                    .request(Method::PATCH, &path)
+                    .json(&json!({"route":route}))
+                    .send()
+                    .await
+                    .unwrap())
+                .await;
+                assert_eq!(updated["provider"]["download"], expected);
+            }
+        }
+    }
     fixture.shutdown().await;
 }

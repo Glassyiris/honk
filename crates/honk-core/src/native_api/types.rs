@@ -484,17 +484,10 @@ pub(super) async fn capabilities(state: &super::NativeState) -> Value {
     let kinds = super::events::kind_names();
     let (mut providers, dns_rules) = {
         let active_config = state.config.read().await;
-        let mut providers = state
+        let providers = state
             .observation
             .providers
-            .capability(&active_config.assets);
-        if let Some(ua) = providers
-            .pointer_mut("/create_options/user_agent")
-            .and_then(|value| value.as_str().map(str::to_owned))
-        {
-            let secrets = config.secrets_with(&active_config);
-            providers["create_options"]["user_agent"] = json!(secrets.mask_borrowed(&ua));
-        }
+            .capability(&active_config.assets, &config.secrets_with(&active_config));
         let dns_rules = super::dns::rules_capability(&active_config.dns.routing);
         (providers, dns_rules)
     };
