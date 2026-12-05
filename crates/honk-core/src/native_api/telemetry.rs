@@ -58,6 +58,8 @@ struct Sample<T> {
 #[derive(Serialize)]
 struct TrafficPoint {
     sampled_at: String,
+    #[serde(skip)]
+    recorder_seconds: Option<f64>,
     #[serde(serialize_with = "decimal_rate")]
     upload_bytes_per_second: Option<u64>,
     #[serde(serialize_with = "decimal_rate")]
@@ -126,34 +128,33 @@ impl Telemetry {
         self.state.lock().learn(&reading);
     }
 
-    pub(super) async fn sample(&self, traffic: &TrafficSummary) {
+    pub(super) async fn refresh_memory(&self) {
         let reading = read_memory(Path::new("/proc/self")).await;
-        let at = SystemTime::now();
-        self.record(traffic, reading, at, Instant::now());
+        self.record_memory_sample(reading, SystemTime::now(), Instant::now());
     }
 
-    fn record(
+    pub(super) fn record_traffic_sample(
         &self,
         traffic: &TrafficSummary,
-        reading: MemoryReading,
         at: SystemTime,
         now: Instant,
     ) {
         let mut samples = self.state.lock();
-        samples.learn(&reading);
         if let Some(ring) = &mut samples.traffic {
             prune(ring, now, TRAFFIC_RETENTION);
-            if let Some(sampled_at) = &traffic.sampled_at
-                && let Ok(sample_time) = chrono::DateTime::parse_from_rfc3339(sampled_at)
-            {
+            if let Some(sampled_at) = &traffic.sampled_at {
                 push(
                     ring,
                     TRAFFIC_CAPACITY,
                     Sample {
-                        at: sample_time.into(),
+                        at,
                         recorded: now,
                         value: TrafficPoint {
                             sampled_at: sampled_at.clone(),
+                            recorder_seconds: traffic
+                                .rates
+                                .as_ref()
+                                .map(|rates| rates.window_seconds),
                             upload_bytes_per_second: traffic
                                 .rates
                                 .as_ref()
@@ -171,6 +172,11 @@ impl Telemetry {
                 );
             }
         }
+    }
+
+    fn record_memory_sample(&self, reading: MemoryReading, at: SystemTime, now: Instant) {
+        let mut samples = self.state.lock();
+        samples.learn(&reading);
         if let Some(ring) = &mut samples.memory {
             prune(ring, now, MEMORY_RETENTION);
             push(
@@ -304,8 +310,31 @@ fn traffic_window(
             down.max(sample.value.download_bytes_per_second),
         )
     });
+    let mut cadence = samples.iter().map(|s| s.recorded);
+    let first = cadence.next();
+    let period = first
+        .and_then(|first| {
+            let (low, high) = cadence.fold((first, first), |(low, high), at| {
+                (low.min(at), high.max(at))
+            });
+            (samples.len() > 1 && high > low)
+                .then(|| (high - low).as_secs_f64() / (samples.len() - 1) as f64)
+        })
+        .or_else(|| {
+            samples
+                .last()
+                .and_then(|sample| sample.value.recorder_seconds)
+        })
+        .or_else(|| ring.back().and_then(|sample| sample.value.recorder_seconds))
+        .unwrap_or(1.0);
     let (stride, values) = thin(samples, points);
-    json!({"observed_at": timestamp(observed_at), "window_seconds": window, "sampled_every_seconds": stride,
+    // Clock jitter is not a new recorder cadence. Preserve subsecond host intervals.
+    let interval = if (period - period.round()).abs() < 0.05 && period >= 0.95 {
+        json!(period.round() as u64 * stride as u64)
+    } else {
+        json!(period * stride as f64)
+    };
+    json!({"observed_at": timestamp(observed_at), "window_seconds": window, "sampled_every_seconds": interval,
         "peak_upload_bytes_per_second": upload.map(|value| value.to_string()),
         "peak_download_bytes_per_second": download.map(|value| value.to_string()), "samples": values})
 }
@@ -334,6 +363,9 @@ pub(super) async fn memory(
     id: &RequestId,
 ) -> Result<Response, ApiError> {
     parse_query(uri, &[], id)?;
+    if !state.observation.telemetry.record_memory() {
+        state.observation.telemetry.refresh_memory().await;
+    }
     let samples = state.observation.telemetry.state.lock();
     let reading = &samples.latest;
     let cgroup = reading.cgroup.as_ref().map(|value| json!({

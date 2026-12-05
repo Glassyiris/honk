@@ -100,6 +100,8 @@ impl Drop for ConnectionTrackingGuard {
     }
 }
 
+type TrafficBaseline = (Instant, Option<(u64, u64)>);
+
 /// Process-owned handles; constructing a router never starts observers or I/O.
 pub struct NativeState {
     settings: NativeApiConfig,
@@ -133,6 +135,7 @@ pub struct NativeState {
     healthy: Arc<AtomicBool>,
     #[cfg(test)]
     after_generation: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    traffic_baseline: parking_lot::Mutex<Option<TrafficBaseline>>,
     sample: parking_lot::RwLock<Option<TrafficSummary>>,
     cpu_percent: parking_lot::RwLock<Option<f64>>,
 }
@@ -283,6 +286,7 @@ impl NativeState {
             #[cfg(test)]
             after_generation: parking_lot::Mutex::new(None),
             healthy: control.datapath_health_handle(),
+            traffic_baseline: Default::default(),
             sample: parking_lot::RwLock::new(None),
             cpu_percent: parking_lot::RwLock::new(None),
         })
@@ -298,7 +302,62 @@ impl NativeState {
         ConnectionTrackingGuard::new(&self.tracker)
     }
 
-    /// Sample visible traffic for an embedded runtime that drives its own timer.
+    /// Update the visible counters and process-local history without sampling the OS or storage.
+    pub fn sample_traffic_now(&self) {
+        self.capture_traffic();
+    }
+
+    fn capture_traffic(&self) -> TrafficBaseline {
+        let mut previous = self.traffic_baseline.lock();
+        self.observation.settings.maintain(&self.observation);
+        self.observation.core.flows.maintain();
+        let now = tokio::time::Instant::now().into_std();
+        let at = SystemTime::now();
+        let totals = self.stats.traffic_totals();
+        let rates = previous.replace((now, totals)).and_then(|(instant, old)| {
+            let elapsed = now.checked_duration_since(instant)?;
+            let rate = |bytes: u64| {
+                u64::try_from((u128::from(bytes) * 1_000_000_000).checked_div(elapsed.as_nanos())?)
+                    .ok()
+            };
+            let (old_up, old_down) = old?;
+            let (up, down) = totals?;
+            Some(TrafficRates {
+                window_seconds: elapsed.as_secs_f64(),
+                upload_bytes_per_second: Some(rate(up.checked_sub(old_up)?)?),
+                download_bytes_per_second: Some(rate(down.checked_sub(old_down)?)?),
+            })
+        });
+        let (mut tcp, mut udp) = (0, 0);
+        self.tracker.visit(|entry| match entry.network {
+            "tcp" => tcp += 1,
+            "udp" => udp += 1,
+            _ => {}
+        });
+        let sample = TrafficSummary {
+            scope: "visible",
+            observed_by: "userspace",
+            counter_since: Some(timestamp(self.stats.counter_since())),
+            sampled_at: Some(timestamp(at)),
+            connections: TrafficConnections {
+                tcp: Some(tcp),
+                udp: Some(udp),
+                total: Some(tcp + udp),
+            },
+            bytes: TrafficBytes {
+                upload: totals.map(|v| v.0.to_string()),
+                download: totals.map(|v| v.1.to_string()),
+            },
+            rates,
+        };
+        self.observation
+            .telemetry
+            .record_traffic_sample(&sample, at, now);
+        *self.sample.write() = Some(sample);
+        (now, totals)
+    }
+
+    /// Account durable hourly usage independently of the visible traffic sampling cadence.
     pub async fn sample_usage_now(&self) -> anyhow::Result<()> {
         if let Some(usage) = &self.usage {
             let at = Instant::now();

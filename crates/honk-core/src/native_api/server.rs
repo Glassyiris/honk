@@ -4,7 +4,7 @@ use std::collections::{HashMap, hash_map::Entry};
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use axum::Extension;
 use hyper::body::{Body, Bytes, Frame, Incoming, SizeHint};
@@ -17,13 +17,11 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio::task::{JoinHandle, JoinSet};
 
-use super::types::{TrafficBytes, TrafficConnections, TrafficRates, TrafficSummary};
-use super::{ConnectionTrackingGuard, NativeState, Peer, router, timestamp};
+use super::{ConnectionTrackingGuard, NativeState, Peer, router};
 
 pub(super) async fn sample_traffic(state: Arc<NativeState>, mut stop: watch::Receiver<bool>) {
     let mut interval = tokio::time::interval(Duration::from_secs(1));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut previous: Option<(Instant, Option<(u64, u64)>)> = None;
     let mut previous_cpu: Option<(Instant, Duration)> = None;
     let mut trace_failing = false;
     loop {
@@ -31,39 +29,19 @@ pub(super) async fn sample_traffic(state: Arc<NativeState>, mut stop: watch::Rec
             biased;
             _ = stop.changed() => break,
             _ = interval.tick() => {
-                state.observation.settings.maintain(&state.observation);
+                let (now, totals) = state.capture_traffic();
                 reconcile_kernel_trace(&state, &mut trace_failing).await;
-                state.observation.core.flows.maintain();
-                let now = Instant::now();
-                let totals = state.stats.traffic_totals();
                 if let Some(usage) = &state.usage
                     && let Err(error) = usage.sample(totals, chrono::Utc::now().timestamp(), now).await
                 {
                     crate::logging::warn_throttled!(%error, "traffic usage write deferred");
                 }
-                let rates = previous.and_then(|(instant, old)| {
-                    let elapsed = now.duration_since(instant);
-                    let (old_up, old_down) = old?;
-                    let (up, down) = totals?;
-                    let up = up.checked_sub(old_up)?;
-                    let down = down.checked_sub(old_down)?;
-                    if elapsed.is_zero() { return None; }
-                    let rate = |bytes: u64| u64::try_from(u128::from(bytes) * 1_000_000_000 / elapsed.as_nanos()).ok();
-                    Some(TrafficRates { window_seconds: elapsed.as_secs_f64(), upload_bytes_per_second: rate(up), download_bytes_per_second: rate(down) })
-                });
-                let (mut tcp, mut udp) = (0u64, 0u64);
-                state.tracker.visit(|entry| match entry.network { "tcp" => tcp += 1, "udp" => udp += 1, _ => {} });
-                *state.sample.write() = Some(TrafficSummary {
-                    scope: "visible", observed_by: "userspace", counter_since: Some(timestamp(state.stats.counter_since())), sampled_at: Some(timestamp(SystemTime::now())),
-                    connections: TrafficConnections { tcp: Some(tcp), udp: Some(udp), total: Some(tcp + udp) },
-                    bytes: TrafficBytes { upload: totals.map(|bytes| bytes.0.to_string()), download: totals.map(|bytes| bytes.1.to_string()) }, rates,
-                });
-                previous = Some((now, totals));
                 let cpu = process_cpu_time().map(|time| (now, time));
                 *state.cpu_percent.write() = previous_cpu.zip(cpu).and_then(|(old, new)| cpu_percent(old, new));
                 previous_cpu = cpu;
-                let sample = state.sample.read().clone().expect("sample published above");
-                state.observation.telemetry.sample(&sample).await;
+                if state.observation.telemetry.record_memory() {
+                    state.observation.telemetry.refresh_memory().await;
+                }
                 state.observation.events.publish("runtime.updated", serde_json::json!({}), None);
             }
         }

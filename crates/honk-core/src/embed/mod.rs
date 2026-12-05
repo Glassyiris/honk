@@ -376,6 +376,15 @@ impl EmbeddedEngine {
     pub fn enable_connection_tracking(&self) -> ConnectionTrackingGuard {
         ConnectionTrackingGuard::new(&self.inner.tracker)
     }
+    pub async fn sample_traffic_now(&self) -> anyhow::Result<()> {
+        let state = match &self.inner.life.lock().await.mode {
+            Mode::Live(l) => l.state.clone(),
+            _ => anyhow::bail!("traffic is unavailable"),
+        };
+        state.sample_traffic_now();
+        Ok(())
+    }
+
     pub async fn sample_usage_now(&self) -> anyhow::Result<()> {
         match &self.inner.life.lock().await.mode {
             Mode::Live(l) => l.state.sample_usage_now().await,

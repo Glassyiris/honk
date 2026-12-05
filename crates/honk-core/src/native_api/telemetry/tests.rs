@@ -1,6 +1,19 @@
 use super::super::types::{TrafficBytes, TrafficConnections, TrafficRates};
 use super::*;
 
+impl Telemetry {
+    fn record(
+        &self,
+        traffic: &TrafficSummary,
+        reading: MemoryReading,
+        at: SystemTime,
+        now: Instant,
+    ) {
+        self.record_traffic_sample(traffic, at, now);
+        self.record_memory_sample(reading, at, now);
+    }
+}
+
 fn traffic(at: SystemTime, rate: Option<u64>) -> TrafficSummary {
     TrafficSummary {
         scope: "visible",
@@ -430,9 +443,9 @@ async fn memory_reads_real_files_and_preserves_unavailable_metrics() {
 }
 
 #[tokio::test]
-async fn sampler_observes_linux_process_without_enabling_history() {
+async fn on_demand_snapshot_observes_linux_process_without_enabling_history() {
     let telemetry = Telemetry::new(false, false);
-    telemetry.sample(&traffic(SystemTime::now(), None)).await;
+    telemetry.refresh_memory().await;
     let samples = telemetry.state.lock();
     assert!(samples.latest.rss.is_some_and(|rss| rss > 0));
     assert!(samples.metrics.contains(&"process.rss_bytes"));
