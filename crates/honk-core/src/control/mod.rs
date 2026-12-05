@@ -303,6 +303,7 @@ pub struct ControlPlane {
     /// would otherwise leave ECS on stale network-derived state.
     network_refresh_retry: Option<tokio::task::JoinHandle<()>>,
     alive_set: Arc<crate::outbound::AliveDialerSet>,
+    autonomous_plane: bool,
     connection_pool: Arc<ConnectionPool>,
     connection_tracker: Arc<ConnectionTracker>,
     uid_worker: Option<uid::Worker>,

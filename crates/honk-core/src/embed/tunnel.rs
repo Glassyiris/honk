@@ -15,14 +15,13 @@ use std::{
 };
 use tokio::sync::oneshot;
 
-// start/stop hold the process lease until this worker joins. An unexpected exit,
-// including unwind, must withdraw its gate and protector without waiting for stop.
+// The worker closes admission synchronously on unwind. The packet owner releases
+// socket protection only after joining the autonomous work of this capture.
 struct UnexpectedExit<'a>(Option<&'a AtomicBool>);
 impl Drop for UnexpectedExit<'_> {
     fn drop(&mut self) {
         if let Some(gate) = self.0 {
             gate.store(false, Ordering::Release);
-            honk_outbound::util::set_protect_policy(honk_outbound::util::ProtectPolicy::Inactive);
         }
     }
 }

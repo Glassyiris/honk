@@ -1394,6 +1394,13 @@ impl OutboundRuntimeRegistry {
         background
     }
 
+    /// Join speculative dials before an owner releases its physical socket policy.
+    pub async fn stop_background_dials(&self) {
+        if let Some(owner) = std::sync::LazyLock::get(&self.background_tasks) {
+            owner.close().await;
+        }
+    }
+
     /// Make the generation unavailable to new generation-owned work without
     /// cutting streams that already own its sessions. The DNS runtime that
     /// captured this generation starts pool draining after its leases retire.

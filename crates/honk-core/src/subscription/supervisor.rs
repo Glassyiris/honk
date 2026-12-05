@@ -244,17 +244,20 @@ async fn fetch_once(
     manager: Arc<SubscriptionManager>,
     store: Option<SubscriptionStore>,
     authorized: AuthorizedSubscription,
-    mut stop: watch::Receiver<bool>,
+    stop: watch::Receiver<bool>,
 ) -> FetchCompletion {
     let mut diagnostics = Vec::new();
     let fetched = if *stop.borrow() {
         None
     } else {
-        tokio::select! {
-            biased;
-            _ = stop.changed() => None,
-            result = manager.fetch_content(&authorized.subscription, &mut diagnostics) => Some(result),
-        }
+        let result = manager
+            .fetch_content(
+                &authorized.subscription,
+                &mut diagnostics,
+                Some(stop.clone()),
+            )
+            .await;
+        (!*stop.borrow() || result.is_ok()).then_some(result)
     };
     let result = match fetched {
         Some(Ok((parsed, content, userinfo))) => {
@@ -288,10 +291,21 @@ struct Flight {
     operation: Option<Box<dyn RefreshReport>>,
 }
 
+impl Flight {
+    fn automatic(&self) -> bool {
+        #[cfg(feature = "native-api")]
+        return self.operation.is_none();
+        #[cfg(not(feature = "native-api"))]
+        true
+    }
+}
+
 struct SupervisorState {
     manager: Arc<SubscriptionManager>,
     auto_update: Arc<AtomicBool>,
     schedule_changed: Arc<tokio::sync::Notify>,
+    auto_schedule_active: bool,
+    auto_stop: watch::Sender<bool>,
     store: Option<SubscriptionStore>,
     observations: Observations,
     providers: HashMap<uuid::Uuid, Provider>,
@@ -320,6 +334,8 @@ impl SupervisorState {
             manager,
             auto_update,
             schedule_changed: Arc::default(),
+            auto_schedule_active: true,
+            auto_stop: watch::channel(false).0,
             store,
             observations: Arc::new(parking_lot::RwLock::new(HashMap::new())),
             providers: HashMap::new(),
@@ -335,7 +351,7 @@ impl SupervisorState {
     }
 
     fn schedule(&mut self, id: uuid::Uuid) {
-        if self.auto_update.load(Ordering::Acquire) {
+        if self.auto_schedule_active && self.auto_update.load(Ordering::Acquire) {
             self.enqueue_automatic(id);
         }
     }
@@ -371,8 +387,9 @@ impl SupervisorState {
                 break;
             };
             let flight = &self.flights[&id];
-            #[cfg(feature = "native-api")]
-            if flight.operation.is_none() && !self.auto_update.load(Ordering::Acquire) {
+            let automatic = flight.automatic();
+            if automatic && !(self.auto_schedule_active && self.auto_update.load(Ordering::Acquire))
+            {
                 self.flights.remove(&id);
                 continue;
             }
@@ -384,7 +401,11 @@ impl SupervisorState {
                 Arc::clone(&self.manager),
                 self.store.clone(),
                 flight.authorized.clone(),
-                self.stop.subscribe(),
+                if automatic {
+                    self.auto_stop.subscribe()
+                } else {
+                    self.stop.subscribe()
+                },
             ));
             self.fetch_ids.insert(task.id(), id);
         }
@@ -643,8 +664,55 @@ impl SupervisorState {
         self.pending.push_back(id);
     }
 
+    #[cfg(feature = "native-api")]
+    async fn set_active(&mut self, active: bool, merges: &mpsc::Sender<ControlCommand>) {
+        if self.auto_schedule_active == active {
+            return;
+        }
+        self.auto_schedule_active = active;
+        self.auto_stop.send_replace(!active);
+        if active {
+            for id in self.providers.keys().copied().collect::<Vec<_>>() {
+                self.schedule(id);
+            }
+            return;
+        }
+        self.pending.retain(|id| {
+            if self.flights[id].automatic() {
+                self.flights.remove(id);
+                false
+            } else {
+                true
+            }
+        });
+        // A published merge can be waiting on the very plane parking us. It does not dial.
+        while self
+            .fetch_ids
+            .values()
+            .any(|id| self.flights[id].automatic())
+        {
+            match self
+                .fetches
+                .join_next_with_id()
+                .await
+                .expect("registered subscription fetch")
+            {
+                Ok((task, completion)) => {
+                    self.fetch_ids.remove(&task);
+                    self.fetched(completion, merges);
+                }
+                Err(error) => {
+                    if let Some(id) = self.fetch_ids.remove(&error.id()) {
+                        self.finish(id, Err("fetch_failed"));
+                    }
+                }
+            }
+        }
+    }
+
     async fn stop_fetches(&mut self) -> anyhow::Result<()> {
         self.stop.send_replace(true);
+        self.auto_stop.send_replace(true);
         while let Some(id) = self.pending.pop_front() {
             self.finish(id, Err("supervisor_stopped"));
         }
@@ -731,9 +799,7 @@ impl SupervisorState {
         let changed = Arc::clone(&self.schedule_changed);
         loop {
             self.start_pending(MAX_ACTIVE_FETCHES);
-            let next = self
-                .auto_update
-                .load(Ordering::Acquire)
+            let next = (self.auto_schedule_active && self.auto_update.load(Ordering::Acquire))
                 .then(|| {
                     self.providers
                         .values()
@@ -747,6 +813,11 @@ impl SupervisorState {
                 .flatten();
             tokio::select! {
                 command = commands.recv() => match command {
+                    #[cfg(feature = "native-api")]
+                    Some(SupervisorCommand::SetActive(active, done)) => {
+                        self.set_active(active, &merge_tx).await;
+                        let _ = done.send(());
+                    }
                     Some(SupervisorCommand::Reconcile { authorized, done }) => {
                         self.reconcile(authorized);
                         let _ = done.send(());
@@ -834,6 +905,8 @@ impl SupervisorState {
 // ponytail: only 16 commands can queue; box refresh payloads if this bound grows.
 #[allow(clippy::large_enum_variant)]
 enum SupervisorCommand {
+    #[cfg(feature = "native-api")]
+    SetActive(bool, oneshot::Sender<()>),
     Reconcile {
         authorized: Vec<AuthorizedSubscription>,
         done: oneshot::Sender<()>,
@@ -873,6 +946,16 @@ pub(crate) struct SubscriptionSupervisorHandle {
 }
 
 impl SubscriptionSupervisorHandle {
+    #[cfg(feature = "native-api")]
+    pub(crate) async fn set_active(&self, active: bool) -> anyhow::Result<()> {
+        let (done, wait) = oneshot::channel();
+        self.command_tx
+            .send(SupervisorCommand::SetActive(active, done))
+            .await
+            .map_err(|_| anyhow::anyhow!("subscription supervisor stopped before transition"))?;
+        Ok(wait.await?)
+    }
+
     #[cfg(feature = "native-api")]
     pub(crate) fn running(&self) -> bool {
         !self.command_tx.is_closed()
@@ -999,6 +1082,7 @@ impl SubscriptionSupervisor {
             store,
             static_diagnostics,
             auto_update,
+            true,
             #[cfg(feature = "native-api")]
             owned,
         )
@@ -1009,6 +1093,7 @@ impl SubscriptionSupervisor {
         store: Option<SubscriptionStore>,
         static_diagnostics: Vec<honk_config::diagnostic::DetailedDiagnostic>,
         auto_update: Arc<AtomicBool>,
+        auto_schedule_active: bool,
         #[cfg(feature = "native-api")] owned: bool,
     ) -> anyhow::Result<Self> {
         let authorizations = SubscriptionAuthorizations::new(&config.subscriptions)?;
@@ -1022,8 +1107,11 @@ impl SubscriptionSupervisor {
         #[cfg(not(feature = "native-api"))]
         let manager = SubscriptionManager::new()?;
         let mut state = SupervisorState::with_auto_update(Arc::new(manager), store, auto_update);
+        state.auto_schedule_active = false;
         state.reconcile(initial);
-        let startup_diagnostics = state.prepare_startup(config, static_diagnostics).await;
+        let startup_diagnostics = state
+            .prepare_startup_for(config, static_diagnostics, auto_schedule_active)
+            .await;
 
         Ok(Self {
             #[cfg(feature = "native-api")]

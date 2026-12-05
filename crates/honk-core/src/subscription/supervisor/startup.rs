@@ -1,10 +1,21 @@
 use super::*;
 
 impl SupervisorState {
+    #[cfg(test)]
     pub(super) async fn prepare_startup(
         &mut self,
         config: &mut Config,
         static_diagnostics: Vec<honk_config::diagnostic::DetailedDiagnostic>,
+    ) -> DiagnosticBuckets {
+        self.prepare_startup_for(config, static_diagnostics, true)
+            .await
+    }
+
+    pub(super) async fn prepare_startup_for(
+        &mut self,
+        config: &mut Config,
+        static_diagnostics: Vec<honk_config::diagnostic::DetailedDiagnostic>,
+        active: bool,
     ) -> DiagnosticBuckets {
         let mut startup_diagnostics = DiagnosticBuckets {
             static_diagnostics,
@@ -60,6 +71,18 @@ impl SupervisorState {
                         .error = Some("cache_load_failed");
                 }
             }
+        }
+        if !active {
+            return startup_diagnostics;
+        }
+        self.auto_schedule_active = true;
+        for id in config
+            .subscriptions
+            .iter()
+            .filter(|s| s.enabled)
+            .map(|s| s.id)
+        {
+            self.schedule(id);
         }
         if !self.auto_update.load(Ordering::Acquire) {
             return startup_diagnostics;

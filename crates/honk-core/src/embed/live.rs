@@ -67,6 +67,7 @@ impl Live {
             store,
             std::mem::take(&mut diagnostics),
             auto,
+            false,
             true,
         )
         .await?;
@@ -289,7 +290,6 @@ impl Live {
             unreachable!()
         };
         let reclaimed = tunnel.stop().await;
-        set_protect_policy(ProtectPolicy::Inactive);
         match reclaimed {
             Ok((plane, joined)) => {
                 self.capture = Some(Capture::Standby(Standby::start(plane)));

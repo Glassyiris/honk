@@ -123,6 +123,9 @@ impl HealthUpdates {
 impl ControlPlane {
     pub(in crate::control) async fn configure_health_loop(&mut self) {
         let alive_set = self.alive_set.clone();
+        alive_set
+            .set_auto_probe_enabled(self.autonomous_plane)
+            .await;
         let interval_secs = {
             let c = self.config.read().await;
             c.global.check_interval_secs
@@ -207,9 +210,13 @@ impl ControlPlane {
                 })
             };
             let dns_probe = UdpDnsProbeTarget::new(dns_raw, Some(resolver.clone()));
-            match tokio::time::timeout(check_timeout, dns_probe.resolve()).await {
-                Ok(Ok((target, _))) => info!("UDP health check enabled (dns={})", target),
-                _ => info!("UDP DNS health target initialization deferred to later health checks"),
+            if self.autonomous_plane {
+                match tokio::time::timeout(check_timeout, dns_probe.resolve()).await {
+                    Ok(Ok((target, _))) => info!("UDP health check enabled (dns={})", target),
+                    _ => info!(
+                        "UDP DNS health target initialization deferred to later health checks"
+                    ),
+                }
             }
             self.quic_score_target = quic_url.map(|url| {
                 Arc::new(QuicScoreProbeTarget::new(

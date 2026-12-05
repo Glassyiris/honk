@@ -198,6 +198,7 @@ impl ControlPlane {
         let initial_generation = ebpf.routing_policy_generation();
         let (ebpf_arc, tc_kernel) = TcKernelController::share(ebpf);
         let diagnostics = crate::config_diagnostics::ActiveDiagnostics::default();
+        let autonomous_plane = !host.embedded();
         let connection_tracker = host.tracker();
         #[cfg(feature = "native-api")]
         connection_tracker.reset_rule_traffic(diagnostics.generation, router.route_count() + 1);
@@ -301,6 +302,7 @@ impl ControlPlane {
             command_rx: Some(rx),
             network_refresh_retry: None,
             alive_set,
+            autonomous_plane,
             connection_pool: Arc::new(ConnectionPool::with_capacity_limit(
                 resource_budget.tcp_pool_entries,
             )),

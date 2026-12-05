@@ -10,6 +10,7 @@ type ThreadResult = Result<(), &'static str>;
 
 struct Request {
     subscription: Subscription,
+    stop: Option<watch::Receiver<bool>>,
     reply: oneshot::Sender<anyhow::Result<(Vec<u8>, SubscriptionUserinfo)>>,
 }
 
@@ -152,19 +153,29 @@ impl SubscriptionNetwork {
         &self,
         subscription: &Subscription,
     ) -> anyhow::Result<(Vec<u8>, SubscriptionUserinfo)> {
+        self.fetch_until(subscription, None).await
+    }
+
+    pub(super) async fn fetch_until(
+        &self,
+        subscription: &Subscription,
+        mut stop: Option<watch::Receiver<bool>>,
+    ) -> anyhow::Result<(Vec<u8>, SubscriptionUserinfo)> {
         let sender = {
             let mut state = self.state.lock().await;
             Self::await_ready(&mut state).await?;
             state.active.as_ref().unwrap().requests.clone()
         };
         // Reserve before cloning: startup overflow waits rather than losing work.
-        let permit = sender
-            .reserve()
-            .await
-            .map_err(|_| anyhow::anyhow!("subscription network is paused"))?;
+        let permit = tokio::select! {
+            biased;
+            _ = super::fetch_stopped(&mut stop) => anyhow::bail!("subscription network request cancelled"),
+            permit = sender.reserve() => permit.map_err(|_| anyhow::anyhow!("subscription network is paused"))?,
+        };
         let (reply, result) = oneshot::channel();
         permit.send(Request {
             subscription: subscription.clone(),
+            stop,
             reply,
         });
         result
@@ -223,11 +234,12 @@ async fn run(
                 }
             }
             request = requests.recv(), if active.len() < MAX_REQUESTS => {
-                let Some(Request { subscription, mut reply }) = request else { break; };
+                let Some(Request { subscription, mut reply, mut stop }) = request else { break; };
                 let client = client.clone();
                 active.spawn(async move {
                     tokio::select! {
                         biased;
+                        _ = super::fetch_stopped(&mut stop) => {},
                         _ = reply.closed() => {}
                         body = fetch_body(&client, &subscription) => { let _ = reply.send(body); }
                     }

@@ -1105,10 +1105,16 @@ impl ControlPlane {
             .retire_generation(old_registry.generation());
         self.stop_udp_warm_coordinator().await;
         self.stop_selector_warm_coordinator().await;
-        self.start_udp_warm_coordinator(Arc::clone(&new_runtime_registry))
-            .await;
-        self.start_selector_warm_coordinator(new_runtime_registry)
-            .await;
+        if self.autonomous_plane {
+            // Daemon preconnect is startup-only; a policy edit must not consume a business dial.
+            if self.reversible_capture() {
+                self.start_preconnect().await;
+            }
+            self.start_udp_warm_coordinator(Arc::clone(&new_runtime_registry))
+                .await;
+            self.start_selector_warm_coordinator(new_runtime_registry)
+                .await;
+        }
         #[cfg(feature = "native-api")]
         if mode_reset_failed {
             self.settle_committed_datapath(

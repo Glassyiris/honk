@@ -1787,15 +1787,12 @@ impl EndpointRuntime {
                 Err(error) => failure = Some(error),
             }
         }
-        let mut maintenance = if failure.is_none() && !self.shared.is_closing() {
-            if self.shared.reversible() {
-                super::lifecycle::OwnedTasks(vec![self.plane.udp_pool.spawn_janitor()])
-            } else {
+        let mut maintenance =
+            if failure.is_none() && !self.shared.is_closing() && !self.shared.reversible() {
                 maintenance::start(&mut self.plane).await
-            }
-        } else {
-            Default::default()
-        };
+            } else {
+                Default::default()
+            };
         #[cfg(all(test, feature = "native-api"))]
         for scope in self.shared.scopes.iter() {
             scope.startup_checkpoint().await;
@@ -1838,7 +1835,7 @@ impl EndpointRuntime {
                 .is_ok()
         {
             #[cfg(feature = "native-api")]
-            if !configured_packet {
+            if !configured_packet && !self.shared.reversible() {
                 self.plane.publish_phase(super::EnginePhase::Running);
                 running_published = true;
             }
@@ -1851,6 +1848,18 @@ impl EndpointRuntime {
                 break;
             }
             if !running_published && self.shared.capture_ready.load(Ordering::Acquire) {
+                if self.shared.reversible() {
+                    self.plane.autonomous_plane = true;
+                    self.plane.alive_set.set_auto_probe_enabled(true).await;
+                    #[cfg(feature = "native-api")]
+                    if let Some(subscriptions) = &self.plane.subscriptions
+                        && let Err(error) = subscriptions.set_active(true).await
+                    {
+                        failure = Some(error);
+                        break;
+                    }
+                    maintenance = self.plane.start_userspace_maintenance().await;
+                }
                 let router = self.plane.router.read().await;
                 let backend = self.plane.ebpf.read().await;
                 crate::ebpf::record_pname_routing(&router, &**backend, &self.plane.degradations);
@@ -1994,6 +2003,21 @@ impl EndpointRuntime {
             super::EnginePhase::Draining
         });
         if self.shared.reversible() {
+            self.plane.autonomous_plane = false;
+            self.plane.alive_set.set_auto_probe_enabled(false).await;
+            #[cfg(feature = "native-api")]
+            if let Some(subscriptions) = &self.plane.subscriptions
+                && let Err(error) = subscriptions.set_active(false).await
+            {
+                failure.get_or_insert(error);
+            }
+            let udp = self.plane.stop_udp_warm_coordinator().await;
+            let selector = self.plane.stop_selector_warm_coordinator().await;
+            if !udp || !selector {
+                failure.get_or_insert_with(|| anyhow::anyhow!("packet warmer cleanup failed"));
+            }
+            let registry = self.plane.runtime_registry.read().clone();
+            registry.stop_background_dials().await;
             self.plane.command_rx = commands.take();
         } else if let Some(mut commands) = commands.take() {
             commands.close();
@@ -2081,6 +2105,7 @@ impl EndpointRuntime {
             if !shutdown.graceful {
                 failure.get_or_insert_with(|| anyhow::anyhow!("packet UDP cleanup failed"));
             }
+            honk_outbound::util::set_protect_policy(honk_outbound::util::ProtectPolicy::Inactive);
             return (self.plane, failure.map_or(Ok(()), Err));
         }
         let result = maintenance::shutdown(&mut self.plane, failure, Some(shutdown)).await;

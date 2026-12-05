@@ -520,6 +520,15 @@ async fn fetch_following(
     unreachable!("redirect bound checked before following");
 }
 
+async fn fetch_stopped(stop: &mut Option<tokio::sync::watch::Receiver<bool>>) {
+    match stop {
+        Some(stop) => {
+            let _ = stop.wait_for(|stopped| *stopped).await;
+        }
+        None => std::future::pending().await,
+    }
+}
+
 enum SubscriptionHttp {
     Shared(crate::marked_http::Client),
     #[cfg(feature = "native-api")]
@@ -589,7 +598,7 @@ impl SubscriptionManager {
         diagnostics: &mut Vec<DetailedDiagnostic>,
     ) -> anyhow::Result<Vec<Node>> {
         let start = diagnostics.len();
-        let (parsed, content, _) = self.fetch_content(sub, diagnostics).await?;
+        let (parsed, content, _) = self.fetch_content(sub, diagnostics, None).await?;
         Self::persist_content(sub, store, content, diagnostics, start).await;
         Ok(parsed.nodes)
     }
@@ -598,12 +607,20 @@ impl SubscriptionManager {
         &self,
         sub: &Subscription,
         diagnostics: &mut Vec<DetailedDiagnostic>,
+        mut stop: Option<tokio::sync::watch::Receiver<bool>>,
     ) -> anyhow::Result<(ParsedSubscription, String, SubscriptionUserinfo)> {
         let (body, userinfo) = if route::direct(sub) {
             match &self.http {
-                SubscriptionHttp::Shared(client) => fetch_body(client, sub).await?,
+                SubscriptionHttp::Shared(client) => tokio::select! {
+                    biased;
+                    _ = fetch_stopped(&mut stop) => anyhow::bail!("subscription fetch cancelled"),
+                    reply = fetch_body(client, sub) => reply?,
+                },
                 #[cfg(feature = "native-api")]
-                SubscriptionHttp::Owned(network) => network.fetch(sub).await?,
+                SubscriptionHttp::Owned(network) => match stop {
+                    Some(stop) => network.fetch_until(sub, Some(stop)).await?,
+                    None => network.fetch(sub).await?,
+                },
             }
         } else {
             let routing = self.routing.get().ok_or_else(|| {
@@ -613,7 +630,11 @@ impl SubscriptionManager {
                 routing,
                 original: None,
             };
-            fetch_following(sub, hop).await?
+            tokio::select! {
+                biased;
+                _ = fetch_stopped(&mut stop) => anyhow::bail!("subscription fetch cancelled"),
+                reply = fetch_following(sub, hop) => reply?,
+            }
         };
         let content = finish_attempt(
             String::from_utf8(body).map_err(|_| {
