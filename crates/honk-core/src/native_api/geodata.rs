@@ -649,7 +649,8 @@ async fn exchange(
         wants_body: |status, _| status == StatusCode::OK,
         deadline,
         max_bytes,
-        bootstrap: Some(bootstrap),
+        // An unset resolver is empty: resolve like subscriptions do, through the global bootstrap.
+        bootstrap: Some(bootstrap).filter(|b| !b.is_empty()),
     };
     let (reply, group) = match routed {
         None => (download_route::fetch_direct(&request).await?, None),
