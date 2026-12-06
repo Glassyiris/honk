@@ -396,18 +396,28 @@ fn read_limit(max_bytes: usize) -> u64 {
 }
 
 fn open_directory(path: &Path) -> Result<File, Errno> {
-    let flags = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
-    let mut directory = File::from(open(Path::new("/"), flags, Mode::empty())?);
+    let mut names = Vec::new();
     for component in path.components() {
-        let name = match component {
+        names.push(match component {
             Component::RootDir | Component::CurDir => continue,
             Component::Normal(name) => name,
             Component::ParentDir => std::ffi::OsStr::new(".."),
             Component::Prefix(_) => return Err(Errno::EINVAL),
-        };
-        directory = File::from(openat(&directory, name, flags, Mode::empty())?);
+        });
     }
-    Ok(directory)
+    // An ancestor is only walked through, which needs search permission
+    // alone: Android lets an app search `/data` and `/data/data` but not read
+    // them. The directory itself is opened for reading, as `fsync` needs.
+    let read = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+    let search = OFlag::O_PATH | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+    let Some((last, ancestors)) = names.split_last() else {
+        return open(Path::new("/"), read, Mode::empty()).map(File::from);
+    };
+    let mut directory = File::from(open(Path::new("/"), search, Mode::empty())?);
+    for name in ancestors {
+        directory = File::from(openat(&directory, *name, search, Mode::empty())?);
+    }
+    openat(&directory, *last, read, Mode::empty()).map(File::from)
 }
 
 fn open_source(directory: &File, filename: &OsString) -> Result<File, Errno> {
