@@ -32,7 +32,6 @@ pub(super) fn sample_traffic(
 async fn sample_loop(state: Arc<NativeState>, mut stop: watch::Receiver<bool>) {
     let mut interval = tokio::time::interval(Duration::from_secs(1));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut previous_cpu: Option<(Instant, Duration)> = None;
     let mut trace_failing = false;
     loop {
         tokio::select! {
@@ -46,9 +45,7 @@ async fn sample_loop(state: Arc<NativeState>, mut stop: watch::Receiver<bool>) {
                 {
                     crate::logging::warn_throttled!(%error, "traffic usage write deferred");
                 }
-                let cpu = process_cpu_time().map(|time| (now, time));
-                *state.cpu_percent.write() = previous_cpu.zip(cpu).and_then(|(old, new)| cpu_percent(old, new));
-                previous_cpu = cpu;
+                state.sample_cpu(now);
                 if state.observation.telemetry.record_memory() {
                     state.observation.telemetry.refresh_memory().await;
                 }
@@ -84,7 +81,7 @@ async fn reconcile_kernel_trace(state: &NativeState, failing: &mut bool) {
     }
 }
 
-fn process_cpu_time() -> Option<Duration> {
+pub(super) fn process_cpu_time() -> Option<Duration> {
     nix::time::clock_gettime(nix::time::ClockId::CLOCK_PROCESS_CPUTIME_ID)
         .ok()
         .map(Duration::from)

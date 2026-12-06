@@ -43,7 +43,7 @@ use std::collections::{BinaryHeap, HashMap};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use axum::extract::{Extension, Query, Request, State};
 use axum::http::{StatusCode, Uri};
@@ -137,6 +137,7 @@ pub struct NativeState {
     after_generation: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>,
     traffic_baseline: parking_lot::Mutex<Option<TrafficBaseline>>,
     sample: parking_lot::RwLock<Option<TrafficSummary>>,
+    cpu_baseline: parking_lot::Mutex<Option<(Instant, Duration)>>,
     cpu_percent: parking_lot::RwLock<Option<f64>>,
 }
 
@@ -288,6 +289,7 @@ impl NativeState {
             healthy: control.datapath_health_handle(),
             traffic_baseline: Default::default(),
             sample: parking_lot::RwLock::new(None),
+            cpu_baseline: parking_lot::Mutex::new(None),
             cpu_percent: parking_lot::RwLock::new(None),
         })
     }
@@ -302,9 +304,21 @@ impl NativeState {
         ConnectionTrackingGuard::new(&self.tracker)
     }
 
-    /// Update the visible counters and process-local history without sampling the OS or storage.
+    /// Update the visible counters, process-local history and process CPU without sampling storage.
+    /// An embedder without the HTTP listener has no sampler tick, so this is its only CPU sample.
     pub fn sample_traffic_now(&self) {
-        self.capture_traffic();
+        let (now, _) = self.capture_traffic();
+        self.sample_cpu(now);
+    }
+
+    /// Process CPU since the previous sample; unknown until two samples exist.
+    fn sample_cpu(&self, now: Instant) {
+        let cpu = server::process_cpu_time().map(|time| (now, time));
+        let mut previous = self.cpu_baseline.lock();
+        *self.cpu_percent.write() = previous
+            .zip(cpu)
+            .and_then(|(old, new)| server::cpu_percent(old, new));
+        *previous = cpu;
     }
 
     fn capture_traffic(&self) -> TrafficBaseline {
@@ -1135,6 +1149,16 @@ mod tests {
         assert!(state.cpu_percent.read().is_some());
         stop.send(true).unwrap();
         sampler.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn embedded_sampling_measures_cpu_after_two_samples() {
+        let state = state().await;
+        state.sample_traffic_now();
+        assert!(state.cpu_percent.read().is_none());
+        std::thread::sleep(Duration::from_millis(5));
+        state.sample_traffic_now();
+        assert!(state.cpu_percent.read().is_some());
     }
 
     #[tokio::test]
