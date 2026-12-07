@@ -1108,6 +1108,8 @@ capability 宣告的是取值範圍，不是目前值：`logs.min_buffered_recor
 
 這些記錄器覆寫值不會寫進 `.dae` 或快取資料庫。每次明確的設定啟用被接受時，包括 no-op 或提交後 degraded 的啟用，都會恢復設定中的等級、啟動時的主控台與日誌檔案過濾器、初始留存上限，並把記錄模式重設成 `"auto"`。啟用被拒絕、provider 重新整理或網路重新整理時，執行時設定保留。
 
+`resources.runtime_settings.log_level_if_match` 為真時，用戶端可以還原暫時的日誌層級，不會蓋掉較新的設定。每次成功寫入 `log.level`，即使層級相同，也會回傳新的 `log.level_version` UUID。變更其他欄位不影響版本，重新啟用設定後版本為 `null`。條件式更新請將 UUID 加上雙引號作為 `If-Match`，並在 PATCH 中包含 `log.level`，不可混用 `geodata` 或 `subscriptions`。僅強標籤能比對成功；`*` 要求目前已有覆寫值。過期或弱標籤回傳 `412 stale_revision`，語法有誤或不適用的條件回傳 `400 invalid_request`。設定回應不傳送 `ETag`。
+
 在頂層記錄欄位中，`"on"` 讓已放行的記錄器一直開著，`"off"` 強制關閉。初始的 `"auto"` 讓 flow、日誌、DNS 日誌各自依對應的獨立診斷需求決定。省略的欄位保持不變。
 
 null 會被拒絕。設定中寫了 `false` 就禁止記錄；執行時請求開啟這個記錄器，會讓整次 PATCH 以 `422 unsupported_value` 被拒絕。哪些等級與留存控制可用，由設定權限決定，和記錄器是不是暫時停著無關。

@@ -1114,6 +1114,8 @@ capability 声明的是取值范围，不是当前值：`logs.min_buffered_recor
 
 这些记录器覆盖值不会写进 `.dae` 或缓存数据库。每次显式配置激活被接受时，包括 no-op 或提交后 degraded 的激活，都会恢复配置里的级别、启动时的控制台与日志文件过滤器、初始留存上限，并把记录模式重置成 `"auto"`。激活被拒绝、provider 刷新或网络刷新时，运行时设置保留。
 
+`resources.runtime_settings.log_level_if_match` 为真时，客户端可以恢复临时日志级别而不覆盖更新的设置。每次成功写入 `log.level`，即使级别相同，也返回新的 `log.level_version` UUID。修改其他字段不影响版本，配置激活后版本为 `null`。如需条件更新，请将 UUID 加双引号作为 `If-Match`，并在 PATCH 中包含 `log.level`，不含 `geodata` 或 `subscriptions`。仅强标签匹配；`*` 要求当前存在覆盖值。版本过期或弱标签返回 `412 stale_revision`，语法错误或不适用的条件返回 `400 invalid_request`。设置响应不发送 `ETag`。
+
 在顶层记录字段里，`"on"` 让已放行的记录器一直开着，`"off"` 强制关闭。初始的 `"auto"` 让流、日志、DNS 日志各自按对应的独立诊断需求决定。省略的字段保持不变。
 
 null 会被拒绝。配置里写了 `false` 就禁止记录；运行时请求开启这个记录器，会让整次 PATCH 以 `422 unsupported_value` 被拒绝。哪些级别和留存控制可用，由配置权限决定，和记录器是不是暂时停着无关。

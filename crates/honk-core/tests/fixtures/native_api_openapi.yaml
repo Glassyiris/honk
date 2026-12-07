@@ -5535,6 +5535,12 @@ paths:
         until the process restarts or the next configuration activation resets it; it
         is not written to the configuration file.
 
+        If-Match is optional and applies only to log.level, not the settings representation.
+        It requires log.level in the body and forbids geodata and subscriptions (400).
+        A strong match, or * with a current override, permits the change. Otherwise the
+        server returns 412 stale_revision without applying any part of the patch.
+        Malformed If-Match is 400; the credential requirement for persistent settings still applies.
+
         subscriptions.auto_update requires a credential and a state database. An anonymous
         loopback caller receives 403 and a credentialed caller without storage receives 404.
         A successful change takes effect immediately and survives restart.
@@ -5559,6 +5565,11 @@ paths:
       security:
         - bearerAuth: []
         - {}
+      parameters:
+        - name: If-Match
+          in: header
+          description: Strong entity tag list for the current log.level_version override only.
+          schema: {$ref: '#/components/schemas/EntityTagList'}
       requestBody:
         required: true
         content:
@@ -5732,6 +5743,9 @@ paths:
                     Content-Type: application/json
                     Cache-Control: no-store
                     X-Content-Type-Options: nosniff
+        '412':
+          $ref: '#/components/responses/ErrorResponseCommon'
+          description: No current log level override matches the condition (stale_revision).
         '413':
           $ref: '#/components/responses/TooLarge'
         '415':
@@ -8911,6 +8925,9 @@ components:
               properties:
                 available:
                   type: boolean
+                log_level_if_match:
+                  type: boolean
+                  description: The server accepts an If-Match guard on a writable log.level override, using log.level_version.
                 fields:
                   type: array
                   uniqueItems: true
@@ -14279,6 +14296,11 @@ components:
             level:
               $ref: '#/components/schemas/LogLevel'
               description: Minimum severity the engine emits. A lower stream level cannot recover records the engine did not emit.
+            level_version:
+              type: [string, 'null']
+              format: uuid
+              readOnly: true
+              description: Opaque manual level override version. Every accepted level write replaces it, including same-value writes. Null after activation. Not an ETag for settings.
             buffered_records:
               $ref: '#/components/schemas/SafeUInt'
               minimum: 1

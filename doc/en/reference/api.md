@@ -1491,6 +1491,8 @@ The capabilities advertise the bounds, not the current values: `logs.min_buffere
 
 Recorder overrides are memory-only. Every accepted explicit activation, including a no-op or committed-degraded activation, restores configured settings and the startup console and file filters. Recorder modes reset to `"auto"`. Rejected activation and provider/network refresh do not reset them.
 
+When `resources.runtime_settings.log_level_if_match` is true, a client can restore a temporary log level without overwriting a newer one. Each successful `log.level` write returns a fresh `log.level_version` UUID, even for the same level. Other settings leave it unchanged; activation resets it to `null`. Send the UUID in double quotes as `If-Match` on a PATCH containing `log.level` and no `geodata` or `subscriptions`. Strong tags match; `*` requires an existing override. A stale or weak tag returns `412 stale_revision`; malformed or inapplicable conditions return `400 invalid_request`. The settings response has no `ETag`.
+
 The top-level recorder fields accept `"on"` to keep a permitted recorder on, `"off"` to force it off, or `"auto"` to follow the corresponding independent flow, log or DNS-log demand. Omitted fields remain unchanged. Null is rejected.
 
 Configuration false prohibits recording, and a runtime request to pin that recorder on rejects the entire patch with `422 unsupported_value`.
