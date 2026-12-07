@@ -796,6 +796,7 @@ pub(super) async fn groups(
                 GroupView::Summary,
             );
             value["config_revision"] = json!(revision);
+            value["source"] = json!(state.observation.configuration.group_source(&group.name));
             value
         })
         .collect();
@@ -866,6 +867,9 @@ pub(super) fn group_document_value(
         .revision()
         .unwrap_or_else(|| identity.revision.clone());
     let mut value = group_value(manager, group, identity, alive, view);
+    if !matches!(view, GroupView::Config) {
+        value["source"] = json!(service.group_source(&group.name));
+    }
     match view {
         GroupView::Config => {}
         GroupView::Summary => {

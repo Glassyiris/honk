@@ -675,11 +675,11 @@ fn prepare_and_replace(
     Ok(Some(PreparedGeodata {
         activation: ActivationRequest {
             candidate: validated.config,
-            sources: Some(SourceUpdate {
-                sources: validated.sources,
-                dependencies: validated.dependencies,
-                geo_sources: validated.geo_sources,
-            }),
+            sources: Some(SourceUpdate::new(
+                validated.sources,
+                validated.dependencies,
+                validated.geo_sources,
+            )),
             diagnostics,
             expected_group_revision: Some(revision.to_owned()),
             deferred_provider: None,

@@ -35,6 +35,7 @@ mod records;
 pub(super) mod rules;
 #[cfg(test)]
 mod tests;
+pub(super) mod upstreams;
 
 pub(crate) use rules::capability as rules_capability;
 

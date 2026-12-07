@@ -70,17 +70,44 @@ use super::{
 use crate::configuration::{
     Accepted, AcceptedSources, MAX_SOURCE_BYTES, MAX_SOURCES, SourceUpdate,
 };
+use honk_config::parser::source_edit::{SectionAnchor, SourceIndex, SourceLocation, SourceSpan};
 
 /// Replacement and creation content bound: the body limit less the creation
 /// envelope with a 1024-byte path, even if JSON escapes every path byte.
 pub(super) const MAX_CONTENT_BYTES: usize = super::security::MAX_BODY_BYTES - 4096;
 
-/// A rule's source id, redacted display file and masked location.
-pub(crate) type LocatedRule = (
-    String,
-    String,
-    honk_config::parser::source_edit::RuleSourceLocation,
-);
+#[derive(Clone, Debug, serde::Serialize)]
+pub(crate) struct DeclarationSource {
+    pub(crate) source_id: String,
+    pub(crate) content_sha256: String,
+    pub(crate) span: SourceSpan,
+}
+
+impl Accepted {
+    pub(crate) fn declaration(&self, loc: SourceLocation) -> DeclarationSource {
+        let path = &self.update.sources[loc.source_index].path;
+        DeclarationSource {
+            source_id: self.ids[path].clone(),
+            content_sha256: self.hashes[loc.source_index].clone(),
+            span: loc.span,
+        }
+    }
+
+    pub(crate) fn subscription_location(
+        &self,
+        ordinal: usize,
+        row: &honk_config::subscription::Subscription,
+    ) -> Option<&honk_config::parser::source_edit::SubscriptionLocation> {
+        let loc = self.index.subscriptions.get(ordinal)?;
+        (self.update.sources[loc.declaration.source_index]
+            .source
+            .index()
+            == row.source.as_ref()?.0.index())
+        .then_some(loc)
+    }
+}
+
+pub(crate) type LocatedRule = (DeclarationSource, String, String);
 
 fn source_path(accepted: &Accepted, index: usize) -> &Path {
     let root = accepted.update.sources[0]
@@ -468,6 +495,25 @@ impl ConfigService {
         })
     }
 
+    pub(crate) fn group_source(&self, name: &str) -> Option<DeclarationSource> {
+        let guard = self.sources.accepted.read();
+        let accepted = guard.as_ref()?;
+        Some(accepted.declaration(*accepted.index.groups.get(name)?))
+    }
+
+    pub(crate) fn fallback_anchor(
+        &self,
+        select: impl FnOnce(&SourceIndex) -> Option<SectionAnchor>,
+    ) -> Option<Value> {
+        let guard = self.sources.accepted.read();
+        let accepted = guard.as_ref()?;
+        let anchor = select(&accepted.index)?;
+        Some(
+            json!({"source_id": accepted.ids[&accepted.update.sources[anchor.source_index].path],
+            "content_sha256": accepted.hashes[anchor.source_index], "section_span": anchor.section_span, "insert_at": anchor.insert_at}),
+        )
+    }
+
     pub(crate) fn rule_source(&self, index: Option<usize>) -> Option<LocatedRule> {
         self.located_rule(|sources| match index {
             Some(index) => sources.routing.rules.get(index),
@@ -503,16 +549,15 @@ impl ConfigService {
         let guard = self.sources.accepted.read();
         let accepted = guard.as_ref()?;
         let location = pick(&accepted.index)?;
-        let source = &accepted.update.sources[location.location.source_index];
+        let source = accepted.declaration(location.location);
         let secrets = self.secrets(Some(accepted));
-        let mut location = location.clone();
-        location.expression = secrets.mask(&location.expression).0;
+        let expression = secrets.mask(&location.expression).0;
         Some((
-            accepted.ids[&source.path].clone(),
+            source,
             secrets
                 .mask(&source_path(accepted, location.location.source_index).to_string_lossy())
                 .0,
-            location,
+            expression,
         ))
     }
 
@@ -814,18 +859,10 @@ struct ValidationRequest {
     mode: String,
 }
 
-#[derive(serde::Serialize)]
-struct ConfigDiagnosticSpan {
-    start_line: usize,
-    start_column: usize,
-    end_line: usize,
-    end_column: usize,
-}
-
 fn diagnostic_span(
     diagnostic: &DetailedDiagnostic,
     source: Option<&SourceSnapshot>,
-) -> Option<ConfigDiagnosticSpan> {
+) -> Option<SourceSpan> {
     let range = diagnostic.span.as_ref()?;
     if range.start > range.end {
         return None;
@@ -853,7 +890,7 @@ fn diagnostic_span(
             (start, advance(start, bytes.get(range.clone())?))
         }
     };
-    Some(ConfigDiagnosticSpan {
+    Some(SourceSpan {
         start_line: start.0,
         start_column: start.1,
         end_line: end.0,

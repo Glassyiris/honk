@@ -734,6 +734,22 @@ async fn static_member_ids_round_trip_duplicate_names_and_subgroups() {
     let direct = Config::builtin_direct_node().id.to_string();
     let block = Config::builtin_block_node().id.to_string();
     let g = named_group(&fixture, "G").await;
+    let summaries = fixture.get("/api/v1/groups").await;
+    let summary = summaries
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == g["id"])
+        .unwrap();
+    assert_eq!(summary["source"], g["source"]);
+    assert_eq!(
+        g["source"]["content_sha256"],
+        sha256(&fixture.originals["editable.dae"])
+    );
+    assert!(
+        g["source"]["span"]["end_line"].as_u64().unwrap()
+            > g["source"]["span"]["start_line"].as_u64().unwrap()
+    );
     let child = named_group(&fixture, "Child").await["id"].take();
     let unrepresentable = named_group(&fixture, "Other|Child").await["id"].take();
     let ids = g["members"]

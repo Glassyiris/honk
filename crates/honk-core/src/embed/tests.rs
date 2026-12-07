@@ -101,6 +101,11 @@ pub(super) async fn update(r: &Router, suffix: &str) {
     terminal(r, v).await;
     let cfg = ok(r, Method::GET, "/api/v1/config", None).await;
     assert_eq!(cfg["sources"][0]["content"], content);
+    let rules = ok(r, Method::GET, "/api/v1/rules", None).await;
+    assert_eq!(
+        rules["fallback"]["source"]["content_sha256"],
+        cfg["sources"][0]["content_sha256"]
+    );
     assert_eq!(
         ok(r, Method::GET, REVS, None).await["revisions"][0]["principal"],
         "control"

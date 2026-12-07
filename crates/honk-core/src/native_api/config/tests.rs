@@ -185,11 +185,7 @@ impl Fixture {
             )
             .unwrap();
             let store = SourceStore::File(loaded.sources[0].path.clone().into());
-            let initial = SourceUpdate {
-                sources: loaded.sources,
-                dependencies: Vec::new(),
-                geo_sources: None,
-            };
+            let initial = SourceUpdate::new(loaded.sources, Vec::new(), None);
             (loaded.config, initial, store, None)
         };
         config.validate_detailed().unwrap();

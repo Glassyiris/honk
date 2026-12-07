@@ -164,7 +164,7 @@ impl DatabaseStartup {
             return Ok(Self {
                 store,
                 config,
-                sources: update(loaded.sources),
+                sources: SourceUpdate::new(loaded.sources, Vec::new(), None),
                 import: None,
                 head: Some(head),
             });
@@ -181,7 +181,7 @@ impl DatabaseStartup {
         Ok(Self {
             store,
             config: fresh.config,
-            sources: update(fresh.stripped.clone()),
+            sources: SourceUpdate::new(fresh.stripped.clone(), Vec::new(), None),
             import: Some(Import {
                 stripped: fresh.stripped,
                 forbidden: fresh.forbidden,
@@ -207,7 +207,7 @@ impl DatabaseStartup {
         let (head, rows) = store.revision_rows(true)?;
         if head.is_none() && rows.is_empty() {
             let fresh = FreshImport::load(entry, data_dir, diagnostics, profile)?;
-            let sources = update(fresh.stripped);
+            let sources = SourceUpdate::new(fresh.stripped, Vec::new(), None);
             Self::check_embedded_sources(&fresh.config, &sources.sources, data_dir, diagnostics)?;
             store.initialize(
                 &sources.sources,
@@ -263,7 +263,7 @@ impl DatabaseStartup {
         Ok(Self {
             store: store.clone(),
             config,
-            sources: update(loaded.sources),
+            sources: SourceUpdate::new(loaded.sources, Vec::new(), None),
             import: None,
             head: Some(number),
         })
@@ -336,7 +336,8 @@ impl FreshImport {
         profile: AdmissionProfile,
     ) -> anyhow::Result<Self> {
         let captured = match profile {
-            AdmissionProfile::Daemon => crate::load_operator_config_captured(entry, diagnostics),
+            AdmissionProfile::Daemon => crate::load_operator_config_captured(entry, diagnostics)
+                .map(|(config, update)| (config, update.map(|u| u.sources))),
             #[cfg(all(feature = "embedded", packet_datapath))]
             AdmissionProfile::EmbeddedBareTun => Config::from_dae_file_with_sources(
                 entry,
@@ -344,7 +345,7 @@ impl FreshImport {
                 SourceLimits::DEFAULT,
                 diagnostics,
             )
-            .map(|loaded| (loaded.config, Some(update(loaded.sources)))),
+            .map(|loaded| (loaded.config, Some(loaded.sources.into()))),
         };
         let (config, sources) = captured.with_context(|| {
             format!(
@@ -352,9 +353,7 @@ impl FreshImport {
                 entry.display()
             )
         })?;
-        let originals = sources
-            .ok_or_else(|| anyhow!("--store db imports a dae source tree"))?
-            .sources;
+        let originals = sources.ok_or_else(|| anyhow!("--store db imports a dae source tree"))?;
         let native = &config.experimental.native_api;
         ensure!(
             (profile.in_process() || native.enabled) && profile.can_write(native),
@@ -396,14 +395,6 @@ impl FreshImport {
 /// A symlink in its place counts, so that `StateDb::open` reports the refusal.
 fn db_exists(data_dir: &Path) -> bool {
     std::fs::symlink_metadata(data_dir.join(STATE_DIR).join(DB_FILE)).is_ok()
-}
-
-fn update(sources: Vec<SourceSnapshot>) -> SourceUpdate {
-    SourceUpdate {
-        sources,
-        dependencies: Vec::new(),
-        geo_sources: None,
-    }
 }
 
 fn same_data_dir(

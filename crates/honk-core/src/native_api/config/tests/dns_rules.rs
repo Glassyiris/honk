@@ -124,6 +124,12 @@ async fn dns_rules_list_both_lists_across_sources_with_spliceable_locations() {
         assert_eq!(rule["source"]["line"], line, "{rule}");
         assert_eq!(rule["source"]["column"], column, "{rule}");
         let (row, text) = at(&config, rule);
+        assert_eq!(rule["source"]["content_sha256"], row["content_sha256"]);
+        assert_eq!(rule["source"]["span"]["start_column"], column);
+        assert_eq!(
+            rule["source"]["span"]["end_column"].as_u64().unwrap(),
+            column + rule["expression"].as_str().unwrap().len() as u64
+        );
         assert_eq!(row["path"], file);
         assert!(
             text.starts_with(rule["expression"].as_str().unwrap()),
@@ -153,6 +159,15 @@ async fn dns_rules_list_both_lists_across_sources_with_spliceable_locations() {
             },
         ])
     );
+    assert!(rules["request_fallback_anchor"].is_null());
+    assert_eq!(
+        rules["response_fallback_anchor"]["source_id"],
+        rules["response"][0]["source"]["source_id"]
+    );
+    assert_eq!(
+        rules["response_fallback_anchor"]["insert_at"],
+        json!({"start_line":9,"start_column":3,"end_line":9,"end_column":3})
+    );
     let encoded = rules.to_string();
     for withheld in [
         SECRET,
@@ -174,6 +189,7 @@ async fn dns_rules_without_dns_routing_list_only_default_fallbacks() {
         rules,
         json!({
             "generation_id": generation,
+            "request_fallback_anchor": null, "response_fallback_anchor": null,
             "request": [{
                 "rule_id": format!("{generation}:dns_request:fallback"),
                 "index": 0,
@@ -245,5 +261,41 @@ async fn dns_stats_exclude_prior_process_events_and_survive_reload() {
         .await
         .unwrap();
     error(bad, StatusCode::BAD_REQUEST, "invalid_request").await;
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
+async fn effective_upstreams_use_the_winning_source_and_never_return_uri_credentials() {
+    let fixture = Fixture::new_custom(Access::Metadata, false, |_, files| {
+        files.get_mut("main.dae").unwrap().push_str("dns { upstream { default: 'udp://192.0.2.1' } }\n");
+        files.insert("locked.dae", format!("dns {{ upstream {{ default: 'https://{SECRET}.test:8443/path-token?k=query-token' }} }}\n"));
+    }).await;
+    let path = "/api/v1/x-honk/dns/upstreams";
+    let config = fixture.get(CONFIG).await;
+    let current = fixture.get(path).await;
+    let rules = fixture.get("/api/v1/dns/rules").await;
+    assert_eq!(current["generation_id"], rules["generation_id"]);
+    assert_eq!(
+        fixture.get("/api").await["links"]["x-honk"]["dns_upstreams"],
+        path
+    );
+    assert_eq!(
+        fixture.get("/api/v1/capabilities").await["resources"]["x-honk"]["dns_upstreams"]["available"],
+        true
+    );
+    let rows = current["upstreams"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    let row = &rows[0];
+    assert_eq!(row["name"], "default");
+    assert_eq!(row["scheme"], "https");
+    assert_eq!(row["host"], "<redacted>.test");
+    assert_eq!(row["port"], 8443);
+    assert_eq!(row["path_present"], true);
+    let locked = source(&config, &fixture.originals["locked.dae"]);
+    assert_eq!(row["source"]["source_id"], locked["id"]);
+    assert_eq!(row["source"]["content_sha256"], locked["content_sha256"]);
+    for private in [SECRET, "query-token", "path-token", "192.0.2.1"] {
+        assert!(!current.to_string().contains(private));
+    }
     fixture.shutdown().await;
 }

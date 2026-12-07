@@ -61,6 +61,7 @@ listener 默认关闭，要在配置里显式启用 [`experimental.native_api`](
 | POST | `/api/v1/routing/trace` | 固定当前 generation 的离线路由模拟，只支持 `resolve=none`。 |
 | GET | `/api/v1/rules` | 读取当前 generation 的规则字典、来源位置和字节计数，含回退行。 |
 | GET | `/api/v1/dns/rules` | 返回当前 generation 的 DNS 请求规则和响应规则，每个列表以回退结尾。 |
+| GET | `/api/v1/x-honk/dns/upstreams` | 同一代内生效的 DNS 上游及其来源；不返回 URI 路径、凭据或查询参数。 |
 | GET | `/api/v1/providers`、`/api/v1/providers/{id}` | 返回真实订阅 owner 的状态；读取时不拉取。 |
 | POST | `/api/v1/providers/{id}/refresh` | 显式刷新订阅，并等待真实的运行时发布操作。 |
 | POST | `/api/v1/providers` | 用 `{name,kind:"subscription",url}` 创建尚未拉取的主文件订阅，可选 `update_interval`、`user_agent`、`route`、`cache`。 |
@@ -1026,6 +1027,8 @@ DNS 查询、缓存和日志的完整 JSON 响应上限都是 262144 字节。�
 没有保留源文本时，用 `fallback: <outbound>`。路由模拟的求值结果也用 `fallback: <outbound>`。两者在 deadline 内无法固定路由器时，返回 `503 snapshot_unavailable`，带 `Retry-After`。
 
 规则 ID 和用户态捕获证据共用同一个 generation 范围内的身份。有已接受的解析器来源位置时，给出不透明的 `source_id`、从 1 开始的 `line` 和按字节计的 `column`。`file` 与该来源相对入口目录的 `path` 一致；否则 `source` 为 null。
+
+规则、组、DNS 上游和订阅提供者的 `source` 可为空，否则含 `source_id`、`content_sha256` 与完整语句的 `span`。行号与 UTF-8 字节列从 1 开始，终点不包含在范围内。订阅的 `ua_span` 指向本地 UA 值；继承或未设置时为 `null`。旧订阅包装块只标记声明头。隐式回退的 `source` 为 `null`；`fallback_anchor`（DNS 为 `request_fallback_anchor`、`response_fallback_anchor`）指向对应区块 `section_span` 和右花括号前的零宽插入点 `insert_at`。无区块时锚点为 `null`。仅对哈希匹配的源字节使用这些坐标。
 
 历史流不会从当前字典重建；内核 final 的来源仍然可能是 unknown。编辑时请用来源 ID 和对应的内容权限，不要从显示标签推导文件系统路径。
 

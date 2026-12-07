@@ -7096,6 +7096,27 @@ paths:
         '422': {$ref: '#/components/responses/Unprocessable'}
         '429': {$ref: '#/components/responses/RateLimited'}
         '503': {$ref: '#/components/responses/Unavailable'}
+  /api/v1/x-honk/dns/upstreams:
+    get:
+      operationId: getHonkDnsUpstreams
+      summary: Read effective DNS upstreams and their accepted declarations
+      tags: [DNS]
+      x-permission: observe
+      security: [{bearerAuth: []}, {}]
+      responses:
+        '200':
+          description: Effective upstreams in name order from one generation, without paths, userinfo or query strings
+          headers:
+            Cache-Control: {$ref: '#/components/headers/NoStore'}
+            X-Content-Type-Options: {$ref: '#/components/headers/NoSniff'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/HonkDnsUpstreams'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+        '429': {$ref: '#/components/responses/RateLimited'}
   /api/v1/x-honk/dns/stats:
     get:
       operationId: getHonkDnsStats
@@ -7766,6 +7787,44 @@ components:
     HonkMode:
       type: string
       enum: [rule, direct, global]
+    HonkDeclarationSource:
+      type: object
+      required: [source_id, content_sha256, span]
+      properties:
+        source_id: {type: string, minLength: 1}
+        content_sha256: {type: string, pattern: '^[0-9a-f]{64}$'}
+        span: {$ref: '#/components/schemas/ConfigDiagnosticSpan'}
+    HonkFallbackAnchor:
+      oneOf:
+        - type: 'null'
+        - type: object
+          required: [source_id, content_sha256, section_span, insert_at]
+          properties:
+            source_id: {type: string, minLength: 1}
+            content_sha256: {type: string, pattern: '^[0-9a-f]{64}$'}
+            section_span: {$ref: '#/components/schemas/ConfigDiagnosticSpan'}
+            insert_at: {$ref: '#/components/schemas/ConfigDiagnosticSpan', description: Zero-width insertion point before the closing brace.}
+    HonkDnsUpstreams:
+      type: object
+      required: [generation_id, upstreams]
+      properties:
+        generation_id: {type: string, minLength: 1}
+        upstreams:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required: [name, scheme, host, port, path_present, source]
+            properties:
+              name: {type: string}
+              scheme: {enum: [udp, tcp, tls, https, h3, quic]}
+              host: {type: [string, 'null']}
+              port: {type: [integer, 'null'], minimum: 0, maximum: 65535}
+              path_present: {type: boolean}
+              source:
+                oneOf:
+                  - type: 'null'
+                  - $ref: '#/components/schemas/HonkDeclarationSource'
     HonkDnsStats:
       type: object
       required: [observed_at, counter_since, counters]
@@ -7986,6 +8045,7 @@ components:
                 - node_share_link
                 - provider_edit
                 - dns_stats
+                - dns_upstreams
                 - runtime_usage
                 - runtime_mode
               properties:
@@ -8003,6 +8063,8 @@ components:
                   const: /api/v1/x-honk/providers/{provider_id}
                 dns_stats:
                   const: /api/v1/x-honk/dns/stats
+                dns_upstreams:
+                  const: /api/v1/x-honk/dns/upstreams
                 runtime_usage:
                   const: /api/v1/x-honk/runtime/usage
                 runtime_mode:
@@ -8287,6 +8349,7 @@ components:
                 - node_share_link
                 - provider_edit
                 - dns_stats
+                - dns_upstreams
                 - runtime_usage
                 - runtime_mode
               properties:
@@ -8317,6 +8380,8 @@ components:
                 provider_edit:
                   $ref: '#/components/schemas/AvailableResource'
                 dns_stats:
+                  $ref: '#/components/schemas/AvailableResource'
+                dns_upstreams:
                   $ref: '#/components/schemas/AvailableResource'
                 runtime_usage:
                   type: object
@@ -10382,7 +10447,20 @@ components:
         - traffic
         - status
         - last_error
+        - source
       properties:
+        source:
+          oneOf:
+            - type: 'null'
+            - allOf:
+                - $ref: '#/components/schemas/HonkDeclarationSource'
+                - type: object
+                  required: [ua_span]
+                  properties:
+                    ua_span:
+                      oneOf:
+                        - type: 'null'
+                        - $ref: '#/components/schemas/ConfigDiagnosticSpan'
         id:
           type: string
           minLength: 1
@@ -11266,7 +11344,12 @@ components:
         - config
         - runtime
         - capabilities
+        - source
       properties:
+        source:
+          oneOf:
+            - type: 'null'
+            - $ref: '#/components/schemas/HonkDeclarationSource'
         id:
           type: string
           minLength: 1
@@ -11305,7 +11388,12 @@ components:
         - exit
         - member_count
         - selection
+        - source
       properties:
+        source:
+          oneOf:
+            - type: 'null'
+            - $ref: '#/components/schemas/HonkDeclarationSource'
         id:
           type: string
           minLength: 1
@@ -13559,7 +13647,11 @@ components:
             - source_id
             - line
             - column
+            - span
+            - content_sha256
           properties:
+            span: {$ref: '#/components/schemas/ConfigDiagnosticSpan'}
+            content_sha256: {type: string, pattern: '^[0-9a-f]{64}$'}
             file:
               type: string
               minLength: 1
@@ -13639,7 +13731,9 @@ components:
         - generation_id
         - rules
         - fallback
+        - fallback_anchor
       properties:
+        fallback_anchor: {$ref: '#/components/schemas/HonkFallbackAnchor'}
         generation_id:
           type: string
           minLength: 1
@@ -14030,7 +14124,11 @@ components:
         - generation_id
         - request
         - response
+        - request_fallback_anchor
+        - response_fallback_anchor
       properties:
+        request_fallback_anchor: {$ref: '#/components/schemas/HonkFallbackAnchor'}
+        response_fallback_anchor: {$ref: '#/components/schemas/HonkFallbackAnchor'}
         generation_id:
           type: string
           minLength: 1

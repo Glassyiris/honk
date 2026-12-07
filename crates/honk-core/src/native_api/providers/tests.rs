@@ -813,9 +813,31 @@ fn failed_fetch(config: &Config, fetch: Option<FetchFailure>) -> Value {
     };
     let group_id = |name: &str| (name == "proxy").then(|| "group-proxy".to_owned());
     serde_json::to_value(
-        Provider::observed(&subscription, load, 0, group_id).mask_listener_secrets(config, None),
+        Provider::observed(&subscription, load, 0, group_id)
+            .mask_listener_secrets(&super::super::secrets::ListenerSecrets::from_config(config)),
     )
     .unwrap()
+}
+
+#[test]
+fn snapshot_charges_provider_source_id_and_digest_storage() {
+    let mut provider = Provider::inline(0);
+    let before = provider.retained_bytes();
+    let span = honk_config::parser::source_edit::SourceSpan {
+        start_line: 1,
+        start_column: 1,
+        end_line: 1,
+        end_column: 2,
+    };
+    provider.source = Some(ProviderSource {
+        declaration: super::super::config::DeclarationSource {
+            source_id: String::from("source"),
+            content_sha256: "0".repeat(64),
+            span,
+        },
+        ua_span: None,
+    });
+    assert_eq!(provider.retained_bytes() - before, 6 + 64);
 }
 
 #[cfg(target_os = "linux")]

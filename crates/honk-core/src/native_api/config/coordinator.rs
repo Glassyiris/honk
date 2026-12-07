@@ -485,11 +485,7 @@ impl Worker {
             config.ensure_builtin_nodes();
             Ok((
                 config,
-                Some(SourceUpdate {
-                    sources: loaded.sources,
-                    dependencies,
-                    geo_sources: None,
-                }),
+                Some(SourceUpdate::new(loaded.sources, dependencies, None)),
                 diagnostics,
             ))
         })
@@ -575,7 +571,7 @@ impl Worker {
             } else {
                 None
             };
-            let mut documents = original.clone();
+            let mut documents = original.to_vec();
             let mut overlay = HashMap::new();
             let mut pins = Vec::new();
             let mut edited_bytes = 0;
@@ -937,11 +933,7 @@ fn prepared(
     diagnostics: Vec<DetailedDiagnostic>,
     committed: Committed,
 ) -> Prepared {
-    let update = SourceUpdate {
-        sources: validated.sources,
-        dependencies: validated.dependencies,
-        geo_sources: None,
-    };
+    let update = SourceUpdate::new(validated.sources, validated.dependencies, None);
     (validated.config, update, diagnostics, committed)
 }
 

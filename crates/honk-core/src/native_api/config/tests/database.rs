@@ -699,6 +699,10 @@ async fn import_export_and_activate_record_revisions() {
     assert_eq!(store.head(), Ok(Some(2)));
     let config = fixture.get(CONFIG).await;
     source(&config, &edited);
+    assert_eq!(
+        fixture.get("/api/v1/rules").await["fallback"]["source"]["content_sha256"],
+        sha256(&edited)
+    );
 
     let (body, _) = download_export(fixture.request(Method::GET, EXPORT), "honk-r2.dae").await;
     assert!(body.starts_with("# listener secrets omitted\n"));
@@ -751,6 +755,10 @@ async fn import_export_and_activate_record_revisions() {
     assert_eq!(detail["parent"], 2);
     assert_eq!(detail["restored_from"], 1);
     assert_eq!(list["revisions"][0]["restored_from"], 1);
+    assert_eq!(
+        fixture.get("/api/v1/rules").await["fallback"]["source"]["content_sha256"],
+        main["content_sha256"]
+    );
     assert_eq!(
         list["revisions"][1].get("restored_from"),
         Some(&Value::Null)

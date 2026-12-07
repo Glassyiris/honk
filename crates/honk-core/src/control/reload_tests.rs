@@ -1534,8 +1534,8 @@ async fn test_cp_with_backend(backend: MockEbpfBackend, nfqueue: bool) -> Contro
 #[cfg(feature = "native-api")]
 fn source_update(content: &str) -> crate::configuration::SourceUpdate {
     let path = std::path::PathBuf::from("/private/config.dae");
-    crate::configuration::SourceUpdate {
-        sources: vec![honk_config::parser::SourceSnapshot {
+    crate::configuration::SourceUpdate::new(
+        vec![honk_config::parser::SourceSnapshot {
             source: honk_config::diagnostic::DiagnosticSources::new(Some(path.clone())).root(),
             path,
             content: Arc::from(content),
@@ -1543,9 +1543,9 @@ fn source_update(content: &str) -> crate::configuration::SourceUpdate {
             contains_api_secret: false,
             loaded_at: std::time::SystemTime::now(),
         }],
-        dependencies: Vec::new(),
-        geo_sources: None,
-    }
+        Vec::new(),
+        None,
+    )
 }
 
 #[cfg(feature = "native-api")]

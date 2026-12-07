@@ -988,11 +988,11 @@ fn load_operator_config_captured(
     let config = admit_operator_config(loaded.config, source, diagnostics)?;
     Ok((
         config,
-        Some(configuration::SourceUpdate {
-            sources: loaded.sources,
-            dependencies: Vec::new(),
-            geo_sources: None,
-        }),
+        Some(configuration::SourceUpdate::new(
+            loaded.sources,
+            Vec::new(),
+            None,
+        )),
     ))
 }
 

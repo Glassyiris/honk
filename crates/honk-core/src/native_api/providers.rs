@@ -52,6 +52,28 @@ pub(crate) struct Provider {
     status: &'static str,
     last_error: Option<ProviderError>,
     download: Option<Value>,
+    source: Option<ProviderSource>,
+}
+
+#[derive(Clone, serde::Serialize)]
+struct ProviderSource {
+    #[serde(flatten)]
+    declaration: super::config::DeclarationSource,
+    ua_span: Option<honk_config::parser::source_edit::SourceSpan>,
+}
+
+impl ProviderSource {
+    fn from_ordinal(
+        accepted: &crate::configuration::Accepted,
+        ordinal: usize,
+        row: &Subscription,
+    ) -> Option<Self> {
+        let loc = accepted.subscription_location(ordinal, row)?;
+        Some(Self {
+            declaration: accepted.declaration(loc.declaration),
+            ua_span: loc.ua_span,
+        })
+    }
 }
 
 impl std::fmt::Debug for Provider {
@@ -114,6 +136,7 @@ impl Provider {
             status: "ok",
             last_error: None,
             download: None,
+            source: None,
         }
     }
 
@@ -124,6 +147,7 @@ impl Provider {
         group_id: impl Fn(&str) -> Option<String>,
     ) -> Self {
         Self {
+            source: None,
             id: subscription.id.to_string(),
             name: subscription.name.clone(),
             kind: "subscription",
@@ -198,15 +222,7 @@ impl Provider {
         }
     }
 
-    fn mask_listener_secrets(
-        mut self,
-        config: &honk_config::Config,
-        sources: Option<&super::config::ConfigService>,
-    ) -> Self {
-        let secrets = match sources {
-            Some(sources) => sources.secrets_with(config),
-            None => super::secrets::ListenerSecrets::from_config(config),
-        };
+    fn mask_listener_secrets(mut self, secrets: &super::secrets::ListenerSecrets) -> Self {
         for value in std::iter::once(&mut self.name)
             .chain(self.url_redacted.iter_mut())
             .chain(self.user_agent.iter_mut())
@@ -230,6 +246,9 @@ impl Provider {
         size_of::<Self>()
             + self.id.capacity()
             + self.name.capacity()
+            + self.source.as_ref().map_or(0, |s| {
+                s.declaration.source_id.capacity() + s.declaration.content_sha256.capacity()
+            })
             + self.url_redacted.as_ref().map_or(0, String::capacity)
             + self.user_agent.as_ref().map_or(0, String::capacity)
             + self
@@ -390,26 +409,36 @@ pub(super) async fn list(
             id,
         );
     }
-    let (config, identity, supervisor) = {
-        let config = state.config.read().await;
-        (
-            Arc::clone(&config),
-            state.observation.core.catalog.snapshot(),
-            service.supervisor.read().clone(),
-        )
-    };
-    let mut estimate = config
-        .subscriptions
-        .iter()
-        .fold(0usize, |bytes, subscription| {
-            bytes
-                .saturating_add(size_of::<Provider>() + 256)
-                .saturating_add(subscription.name.len())
-                .saturating_add(subscription.url.len())
-                .saturating_add(
-                    crate::subscription::effective_subscription_user_agent(subscription).len(),
-                )
-        });
+    let config = state.config.read().await;
+    let identity = state.observation.core.catalog.snapshot();
+    let supervisor = service.supervisor.read().clone();
+    let sources = &state.observation.configuration;
+    let secrets = sources.secrets_with(&config);
+    let authority = sources.sources.accepted.read();
+    let accepted = authority.as_ref();
+    let mut estimate =
+        config
+            .subscriptions
+            .iter()
+            .enumerate()
+            .fold(0usize, |bytes, (ordinal, subscription)| {
+                let extra = accepted
+                    .and_then(|a| {
+                        a.subscription_location(ordinal, subscription).map(|s| {
+                            let i = s.declaration.source_index;
+                            a.ids[&a.update.sources[i].path].len() + a.hashes[i].len()
+                        })
+                    })
+                    .unwrap_or(0);
+                bytes
+                    .saturating_add(extra)
+                    .saturating_add(size_of::<Provider>() + 256)
+                    .saturating_add(subscription.name.len())
+                    .saturating_add(subscription.url.len())
+                    .saturating_add(
+                        crate::subscription::effective_subscription_user_agent(subscription).len(),
+                    )
+            });
     if estimate >= MAX_SNAPSHOT_BYTES {
         return Err(snapshot_unavailable(id));
     }
@@ -427,7 +456,7 @@ pub(super) async fn list(
         size_of::<Snapshot>() + state.observation.core.instance_id.len() + inline.retained_bytes();
     let mut rows = Vec::with_capacity(config.subscriptions.len() + 1);
     rows.push(inline);
-    for subscription in &config.subscriptions {
+    for (ordinal, subscription) in config.subscriptions.iter().enumerate() {
         let load = supervisor
             .as_ref()
             .map(|owner| owner.observation(subscription))
@@ -439,8 +468,9 @@ pub(super) async fn list(
             }
         }
         let group_id = |name: &str| identity.groups.get(name).cloned();
-        let row = Provider::observed(subscription, load, counts[&subscription.id], group_id)
-            .mask_listener_secrets(&config, Some(&state.observation.configuration));
+        let mut row = Provider::observed(subscription, load, counts[&subscription.id], group_id)
+            .mask_listener_secrets(&secrets);
+        row.source = accepted.and_then(|a| ProviderSource::from_ordinal(a, ordinal, subscription));
         bytes += row.retained_bytes();
         if bytes > MAX_SNAPSHOT_BYTES {
             return Err(snapshot_unavailable(id));
@@ -495,7 +525,11 @@ pub(super) fn provider_value(
     sources: Option<&super::config::ConfigService>,
     group_id: impl Fn(&str) -> Option<String>,
 ) -> Option<Value> {
-    let subscription = config.subscriptions.iter().find(|s| s.id == provider_id)?;
+    let (ordinal, subscription) = config
+        .subscriptions
+        .iter()
+        .enumerate()
+        .find(|(_, s)| s.id == provider_id)?;
     let load = supervisor
         .map(|s| s.observation(subscription))
         .unwrap_or_default();
@@ -504,11 +538,16 @@ pub(super) fn provider_value(
         .iter()
         .filter(|node| node.subscription_id == Some(provider_id))
         .count();
-    serde_json::to_value(
-        Provider::observed(subscription, load, count, group_id)
-            .mask_listener_secrets(config, sources),
-    )
-    .ok()
+    let secrets = sources.map_or_else(
+        || super::secrets::ListenerSecrets::from_config(config),
+        |s| s.secrets_with(config),
+    );
+    let mut row =
+        Provider::observed(subscription, load, count, group_id).mask_listener_secrets(&secrets);
+    row.source = sources.and_then(|s| {
+        ProviderSource::from_ordinal(s.sources.accepted.read().as_ref()?, ordinal, subscription)
+    });
+    serde_json::to_value(row).ok()
 }
 
 pub(super) async fn refresh(
@@ -574,7 +613,7 @@ pub(super) async fn refresh(
             let group_id =
                 |name: &str| super::geodata::group_id(&state.observation.core.catalog, name);
             let display = Provider::observed(&subscription, ProviderLoad::default(), 0, group_id)
-                .mask_listener_secrets(&config, Some(&state.observation.configuration));
+                .mask_listener_secrets(&state.observation.configuration.secrets_with(&config));
             Ok((subscription, supervisor, display))
         }
         .await;

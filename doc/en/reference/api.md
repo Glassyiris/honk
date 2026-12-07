@@ -58,6 +58,7 @@ Source administration needs a captured `.dae` startup. Writes also need `config_
 | POST | `/api/v1/routing/trace` | Generation-pinned simulation with `resolve: "none"`. |
 | GET | `/api/v1/rules` | Generation-scoped rule dictionary and byte counts, including the fallback row. |
 | GET | `/api/v1/dns/rules` | Running generation's DNS request and response rules, each list ending with its fallback. |
+| GET | `/api/v1/x-honk/dns/upstreams` | Effective DNS upstreams and their sources in one generation; no URI paths, credentials or queries. |
 | GET | `/api/v1/logs` | Sanitized structured-log SSE, separate from Clash logs and native events. |
 | GET, PATCH | `/api/v1/runtime/settings` | Read or update recorder settings and available persistent geodata and subscription settings. |
 | GET, PUT | `/api/v1/x-honk/runtime/mode` | Read or atomically publish the mode and optional typed Global target. |
@@ -1101,6 +1102,8 @@ A trace is `{mode,instance_id,generation_id,observed_at,evaluations,dns}`. Each 
 The fallback entry's `expression` is its source statement, such as `fallback: proxy`, or `fallback: <outbound>` when none is retained. Trace evaluations use `fallback: <outbound>`. If `/rules` or the trace cannot pin the router within its deadline, that request returns `503 snapshot_unavailable` with `Retry-After`.
 
 Rule IDs use the same generation-scoped identity as the trace and captured userspace flow evidence. Where accepted parser spans exist, source locations contain opaque `source_id`, one-based `line` and `column`, and `file` matching that source's entry-relative `path`. Otherwise source is null.
+
+Rules, groups, DNS upstreams and subscription providers carry a nullable `source` with `source_id`, `content_sha256` and the full statement `span`. Lines and UTF-8 byte columns start at 1; the end is exclusive. Provider `ua_span` identifies the local UA value, or is null when inherited or absent. Legacy subscription wrappers point only to their header. An implicit fallback has no source. `fallback_anchor` (DNS: `request_fallback_anchor`, `response_fallback_anchor`) instead identifies the applicable block (`section_span`) and a zero-width `insert_at` before its closing brace, or is null when there is no such block. Use only with the matching source hash.
 
 An editor must use that source ID and its content permission, and must never derive a filesystem path from the display label. Edit rules through source PUT, not PATCH `/rules`.
 

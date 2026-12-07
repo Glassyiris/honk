@@ -61,6 +61,7 @@ listener 預設關閉，需要在設定裡明確啟用 [`experimental.native_api
 | POST | `/api/v1/routing/trace` | 固定目前 generation 的離線路由模擬，只支援 `resolve=none`。 |
 | GET | `/api/v1/rules` | 讀取目前 generation 的規則字典、來源位置及位元組計數，含 fallback 列。 |
 | GET | `/api/v1/dns/rules` | 回傳目前 generation 的 DNS 請求規則與回應規則，每個清單以 fallback 結尾。 |
+| GET | `/api/v1/x-honk/dns/upstreams` | 同一代生效的 DNS 上游與來源；不傳回 URI 路徑、憑證或查詢參數。 |
 | GET | `/api/v1/providers`、`/api/v1/providers/{id}` | 回傳實際訂閱 owner 的狀態；讀取時不抓取。 |
 | POST | `/api/v1/providers/{id}/refresh` | 明確重新整理訂閱，並等待實際的執行時發布操作。 |
 | POST | `/api/v1/providers` | 用 `{name,kind:"subscription",url}` 建立尚未抓取的主檔案訂閱，可選 `update_interval`、`user_agent`、`route`、`cache`。 |
@@ -1020,6 +1021,8 @@ DNS 查詢、快取與日誌的完整 JSON 回應上限都是 262144 位元組�
 沒有保留來源文字時，用 `fallback: <outbound>`。路由模擬的求值結果也用 `fallback: <outbound>`。兩者在 deadline 內無法固定路由器時，回傳 `503 snapshot_unavailable`，帶 `Retry-After`。
 
 規則 ID 與使用者態擷取證據共用同一個 generation 範圍內的身分。有已接受的解析器來源位置時，給出不透明的 `source_id`、從 1 開始的 `line` 與依位元組計的 `column`。`file` 與該來源相對入口目錄的 `path` 一致；否則 `source` 為 null。
+
+規則、群組、DNS 上游與訂閱提供者的 `source` 可為空，否則包含 `source_id`、`content_sha256` 與完整陳述式的 `span`。行號與 UTF-8 位元組欄位從 1 開始，範圍不含終點。訂閱的 `ua_span` 指向本機宣告的 UA 值；繼承或未設定時為 `null`。舊訂閱包裝區塊只標示宣告標頭。隱含回退的 `source` 為 `null`；`fallback_anchor`（DNS 為 `request_fallback_anchor`、`response_fallback_anchor`）指出對應區塊 `section_span` 和右大括號前的零寬插入點 `insert_at`。沒有區塊時錨點為 `null`。僅對雜湊相符的來源位元組使用這些座標。
 
 歷史 flow 不會從目前字典重建；核心 final 的來源仍然可能是 unknown。編輯時請用來源 ID 與對應的內容權限，不要從顯示標籤推導檔案系統路徑。
 

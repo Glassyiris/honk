@@ -69,11 +69,7 @@ fn source_and_management_admission_agree_when_the_receiver_is_closed() {
     let (_directory, _entry, loaded) = source_tree();
     let owner = crate::native_api::observation::NativeObservation::new(&loaded.config);
     let service = &owner.configuration;
-    let update = SourceUpdate {
-        sources: loaded.sources,
-        dependencies: vec![],
-        geo_sources: None,
-    };
+    let update = SourceUpdate::new(loaded.sources, Vec::new(), None);
     service
         .sources
         .accept(service.sources.prepare_accept(&update), 0);
@@ -94,11 +90,7 @@ fn source_and_management_admission_agree_when_the_receiver_is_closed() {
 fn candidate_secret_refusals_precede_listener_settings_changes() {
     let (directory, entry, loaded) = source_tree();
     let owner = crate::native_api::observation::NativeObservation::new(&loaded.config);
-    let update = SourceUpdate {
-        sources: loaded.sources.clone(),
-        dependencies: vec![],
-        geo_sources: None,
-    };
+    let update = SourceUpdate::new(loaded.sources.clone(), Vec::new(), None);
     owner
         .configuration
         .sources

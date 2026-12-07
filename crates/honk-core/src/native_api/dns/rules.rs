@@ -50,6 +50,8 @@ pub(super) struct DnsRuleList {
     generation_id: String,
     request: Vec<DnsRule>,
     response: Vec<DnsRule>,
+    request_fallback_anchor: Option<Value>,
+    response_fallback_anchor: Option<Value>,
 }
 
 /// A wire `action` and its `upstream`.
@@ -90,6 +92,14 @@ fn list(state: &NativeState, routing: &DnsRouting, generation: u64) -> DnsRuleLi
     let response = &routing.response;
     DnsRuleList {
         generation_id: format!("{}:{generation}", state.instance_id),
+        request_fallback_anchor: state
+            .observation
+            .configuration
+            .fallback_anchor(|i| i.dns_request.fallback_anchor),
+        response_fallback_anchor: state
+            .observation
+            .configuration
+            .fallback_anchor(|i| i.dns_response.fallback_anchor),
         request: entries(
             state,
             generation,

@@ -102,9 +102,13 @@ async fn managed_provider_stays_unfetched_until_explicit_refresh_and_deletes_its
         "nodes",
     )
     .await;
+    let mut expected = provider.clone();
+    expected["source"]["content_sha256"] = json!(sha256(
+        &std::fs::read_to_string(fixture.path("main.dae")).unwrap()
+    ));
     assert_eq!(
         fixture.get(&path).await,
-        provider,
+        expected,
         "an unrelated node write must not restore the deferred provider cache"
     );
     let snapshot = fixture.get(CONFIG).await;
@@ -120,9 +124,10 @@ async fn managed_provider_stays_unfetched_until_explicit_refresh_and_deletes_its
     );
     let operation = accepted(fixture.replace(main, &text).send().await.unwrap()).await;
     assert_eq!(fixture.terminal(&operation).await["status"], "succeeded");
+    expected["source"]["content_sha256"] = json!(sha256(&text));
     assert_eq!(
         fixture.get(&path).await,
-        provider,
+        expected,
         "raw source writes must preserve owner-backed initial deferral"
     );
     reload(&fixture).await;
@@ -131,7 +136,7 @@ async fn managed_provider_stays_unfetched_until_explicit_refresh_and_deletes_its
             .await
             .is_err()
     );
-    assert_eq!(fixture.get(&path).await, provider);
+    assert_eq!(fixture.get(&path).await, expected);
     let operation = accepted(
         fixture
             .request(Method::POST, &format!("{path}/refresh"))
@@ -364,6 +369,28 @@ async fn managed_provider_options_are_advertised_validated_and_written() {
         provider["id"].as_str().unwrap()
     );
     let main = std::fs::read_to_string(fixture.path("main.dae")).unwrap();
+    let detail = fixture
+        .get(&format!("{PROVIDERS}/{}", provider["id"].as_str().unwrap()))
+        .await;
+    let list = fixture.get(PROVIDERS).await;
+    let listed = list["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == provider["id"])
+        .unwrap();
+    assert_eq!(detail["source"], listed["source"]);
+    assert_eq!(detail["source"]["content_sha256"], sha256(&main));
+    let ua = &detail["source"]["ua_span"];
+    let line = main
+        .lines()
+        .nth(ua["start_line"].as_u64().unwrap() as usize - 1)
+        .unwrap();
+    assert_eq!(
+        &line[ua["start_column"].as_u64().unwrap() as usize - 1
+            ..ua["end_column"].as_u64().unwrap() as usize - 1],
+        "'clash.meta'"
+    );
     assert!(
         main.contains(
             "    optioned: 'https://example.test/sub' {\n        ua: 'clash.meta'\n        interval: 3600s\n    }\n"

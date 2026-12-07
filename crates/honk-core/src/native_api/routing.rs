@@ -127,23 +127,24 @@ impl TraceInput {
 #[derive(Clone, Debug, Serialize)]
 pub(crate) struct RuleSource {
     file: String,
-    source_id: String,
+    #[serde(flatten)]
+    declaration: super::config::DeclarationSource,
     line: usize,
     column: usize,
 }
 
 /// Split an accepted rule location into its public source and its expression.
 pub(crate) fn located(
-    (source_id, file, location): super::config::LocatedRule,
+    (declaration, file, expression): super::config::LocatedRule,
 ) -> (RuleSource, String) {
     (
         RuleSource {
             file,
-            source_id,
-            line: location.location.span.start_line,
-            column: location.location.span.start_column,
+            line: declaration.span.start_line,
+            column: declaration.span.start_column,
+            declaration,
         },
-        location.expression,
+        expression,
     )
 }
 
@@ -177,6 +178,7 @@ pub(crate) struct RuleList {
     pub(crate) generation_id: String,
     pub(crate) rules: Vec<RoutingRule>,
     pub(crate) fallback: RuleFallback,
+    fallback_anchor: Option<Value>,
 }
 
 #[derive(Debug, Serialize)]
@@ -223,7 +225,7 @@ async fn evaluate_current(
                 .observation
                 .configuration
                 .rule_source(Some(source_index))
-                .map(|(_, _, source)| source.expression)
+                .map(|(_, _, expression)| expression)
                 .filter(|expression| !expression.is_empty())
                 .unwrap_or_else(|| {
                     router.configured_rule_expression(&compiled.conditions, &configured.condition)
@@ -329,6 +331,10 @@ pub(super) async fn rules(
             }
         }
         result.fallback.source = result.rules.last().and_then(|rule| rule.source.clone());
+        result.fallback_anchor = state
+            .observation
+            .configuration
+            .fallback_anchor(|i| i.routing.fallback_anchor);
         Ok::<_, ApiError>((result, generation, slot_count))
     })
     .await
@@ -392,6 +398,7 @@ fn dictionary(
     Ok(RuleList {
         generation_id: format!("{instance}:{generation}"),
         rules,
+        fallback_anchor: None,
         fallback: RuleFallback {
             outbound: router.fallback().outbound.clone(),
             source: None,
