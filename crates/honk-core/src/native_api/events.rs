@@ -30,6 +30,8 @@ use super::{ApiError, ErrorCode, error, timestamp, types::RequestId};
 use crate::observe::MAX_SAFE_UINT;
 
 pub(super) mod http;
+mod socket;
+pub(crate) use socket::SocketErrorEmitter;
 
 pub(super) const MAX_EVENTS: usize = 512;
 pub(super) const MAX_CLIENTS: usize = 16;
@@ -50,17 +52,19 @@ enum Kind {
     FlowGap,
     OperationUpdated,
     GenerationChanged,
+    SocketError,
     Log,
 }
 
 /// The kinds an event subscriber may filter on.
-const KINDS: [Kind; 6] = [
+const KINDS: [Kind; 7] = [
     Kind::StreamReady,
     Kind::RuntimeUpdated,
     Kind::FlowUpdated,
     Kind::FlowGap,
     Kind::OperationUpdated,
     Kind::GenerationChanged,
+    Kind::SocketError,
 ];
 
 pub(super) fn kind_names() -> [&'static str; KINDS.len()] {
@@ -76,6 +80,7 @@ impl Kind {
             Self::FlowGap => "flow.gap",
             Self::OperationUpdated => "operation.updated",
             Self::GenerationChanged => "generation.changed",
+            Self::SocketError => "x-honk.socket_error",
             Self::Log => "log",
         }
     }
@@ -436,6 +441,10 @@ impl EventHub {
         self.epoch.load(Ordering::Acquire)
     }
 
+    fn has_active_recording(&self) -> bool {
+        !self.capture_epoch().is_multiple_of(2)
+    }
+
     pub(crate) fn shutdown(&self) {
         let mut state = self.state.lock();
         if !self.epoch.load(Ordering::Acquire).is_multiple_of(2) {
@@ -481,6 +490,17 @@ impl EventHub {
         });
         let object = payload.as_object_mut()?;
         match kind {
+            Kind::SocketError if flow_id.is_none() => {
+                let ip: std::net::IpAddr = data.get("dialed_ip")?.as_str()?.parse().ok()?;
+                let reason = data.get("os_error")?.as_str()?;
+                let _: honk_outbound::socket_error::SocketOsError =
+                    serde::Deserialize::deserialize(serde::de::value::StrDeserializer::<
+                        serde::de::value::Error,
+                    >::new(reason))
+                    .ok()?;
+                object.insert("dialed_ip".into(), json!(ip.to_canonical()));
+                object.insert("os_error".into(), json!(reason));
+            }
             Kind::RuntimeUpdated if flow_id.is_none() => {
                 object.insert("href".into(), json!("/api/v1/runtime"));
             }

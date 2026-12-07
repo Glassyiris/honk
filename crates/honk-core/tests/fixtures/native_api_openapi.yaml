@@ -328,6 +328,7 @@ paths:
                           - flow.gap
                           - operation.updated
                           - generation.changed
+                          - x-honk.socket_error
                         retention_seconds: 60
                         max_buffered_events: 4096
                         max_clients: 16
@@ -5299,6 +5300,7 @@ paths:
                 flow.gap: '#/components/schemas/FlowGapEvent'
                 operation.updated: '#/components/schemas/OperationUpdatedEvent'
                 generation.changed: '#/components/schemas/GenerationChangedEvent'
+                x-honk.socket_error: '#/components/schemas/HonkSocketErrorEvent'
         '400':
           $ref: '#/components/responses/BadRequest'
         '401':
@@ -14317,6 +14319,7 @@ components:
         - flow.gap
         - operation.updated
         - generation.changed
+        - x-honk.socket_error
     LogLevel:
       type: string
       enum:
@@ -14552,6 +14555,21 @@ components:
               - previous_generation_id
           - required:
               - generation_id
+    HonkSocketErrorEvent:
+      type: object
+      additionalProperties: false
+      description: Throttled first-hop OS evidence, independent of flow and log recording. No replay is promised while event recording is off. Clients classify addresses and provide platform permission guidance.
+      required: [instance_id, observed_at, dialed_ip, os_error]
+      properties:
+        instance_id:
+          type: string
+          minLength: 1
+        observed_at:
+          $ref: '#/components/schemas/Timestamp'
+        dialed_ip:
+          $ref: '#/components/schemas/HonkSocketError/properties/dialed_ip'
+        os_error:
+          $ref: '#/components/schemas/HonkSocketError/properties/os_error'
     RuntimeUpdatedEvent:
       type: object
       description: Coalesced invalidation of the runtime snapshot. Also sent when an entry is added to, changed in, or cleared from runtime degradations.

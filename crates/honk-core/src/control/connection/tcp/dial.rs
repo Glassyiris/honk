@@ -182,6 +182,10 @@ impl ControlPlaneHandle {
                                 )))
                             })
                     };
+                    #[cfg(feature = "native-api")]
+                    if let Err(e) = &result {
+                        ctx.stats.report_socket_error(e.as_ref());
+                    }
                     let elapsed = start.elapsed();
                     let mut score = score.lock();
                     let reporter = score.1.clone();

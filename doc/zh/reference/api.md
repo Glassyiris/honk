@@ -567,6 +567,8 @@ Last-Event-ID: <previous-opaque-cursor>
 
 发布的事件有 `stream.ready`、`runtime.updated`、`flow.updated`、`flow.gap`、`generation.changed`，以及反映实际操作状态变化的 `operation.updated`。操作 store 不依赖有没有可写的 `.dae` 来源。generation 事件只来自已接受的发布，不来自收到 reload 请求这个动作。
 
+`x-honk.socket_error` 事件报告 `instance_id`、`observed_at`、`dialed_ip` 和 `os_error`，无需开启流或日志记录。每个引擎在任意 10 秒内最多发送 8 条，同一 IP 和错误的组合最多一条。普通事件订阅即可接收；没有订阅且事件记录关闭时不保证回放。地址分类和系统权限提示由客户端决定。
+
 事件里只有有界的安全 ID 和状态，不含报文正文或原始配置。flow 和 event 记录只存在内存里，不是持久化日志。
 
 每个事件的 JSON 数据都含 `instance_id` 和 UTC 的 `observed_at`：

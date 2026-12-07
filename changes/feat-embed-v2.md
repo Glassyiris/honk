@@ -11,3 +11,4 @@ Fixed
 - Revision metadata distinguishes the previous head from the historical revision selected for restoration.
 - The native API can create a group with explicit members in the writable main configuration and return its committed settings.
 - Native probe and download failures can identify the IP the engine actually contacted and whether the OS denied access or reported the network or host unreachable.
+- Ordinary event subscribers receive throttled first-hop socket failures even with flow and log recording off.

@@ -193,6 +193,57 @@ pub(super) async fn next_event(
 }
 
 #[tokio::test]
+async fn socket_errors_reach_plain_sse_with_auto_or_disabled_flow_recording() {
+    let peer: std::net::IpAddr = "192.0.2.1".parse().unwrap();
+    let fact = honk_outbound::socket_error::PhysicalSocketError {
+        dialed_ip: peer,
+        os_error: honk_outbound::socket_error::SocketOsError::HostUnreachable,
+    };
+    let auto = TestApp::new(|c| c.experimental.native_api.record_flows = true).await;
+    let off = TestApp::new(|c| c.experimental.native_api.record_flows = true).await;
+    let settings = "/api/v1/runtime/settings";
+    let response = off
+        .client
+        .patch(off.url(settings))
+        .bearer_auth(SECRET)
+        .json(&json!({"record_flows": "off"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    for (app, mode) in [(&auto, "auto"), (&off, "off")] {
+        let mut stream = app.get("/api/v1/events").send().await.unwrap();
+        let mut pending = String::new();
+        let (kind, _, ready) = next_event(&mut stream, &mut pending).await;
+        assert_eq!(kind, "stream.ready");
+        let state = response_json(app.get(settings).send().await.unwrap()).await;
+        assert_eq!(state["recording"]["flows"]["mode"], mode);
+        assert_eq!(state["recording"]["flows"]["active"], false);
+        app.control
+            .runtime_registry()
+            .read()
+            .wireguard_socket_errors()
+            .report(fact);
+        let data = timeout(IO_TIMEOUT, async {
+            loop {
+                let (kind, _, data) = next_event(&mut stream, &mut pending).await;
+                if kind == "x-honk.socket_error" {
+                    break data;
+                }
+            }
+        })
+        .await
+        .expect("socket error missing from the unfiltered stream");
+        assert_eq!(data["instance_id"], ready["instance_id"]);
+        assert_eq!(data["dialed_ip"], "192.0.2.1");
+        assert_eq!(data["os_error"], "host_unreachable");
+        assert_eq!(data.as_object().unwrap().len(), 4);
+    }
+    auto.shutdown().await;
+    off.shutdown().await;
+}
+
+#[tokio::test]
 async fn native_events_replay_actual_commits_after_ready_and_reject_changed_filters() {
     let app = TestApp::new(|_| {}).await;
     let path = "/api/v1/events?kinds=generation.changed";

@@ -11,6 +11,7 @@ use crate::observe::{Observation, Owner, catalog::Catalog, flows::FlowStore};
 pub(crate) struct NativeObservation {
     pub(crate) core: Arc<Observation>,
     pub(crate) events: Arc<EventHub>,
+    pub(crate) socket_errors: Arc<super::events::SocketErrorEmitter>,
     pub(crate) node_pages: NodePages,
     pub(crate) telemetry: super::telemetry::Telemetry,
     pub(crate) configuration: Arc<super::config::ConfigService>,
@@ -45,6 +46,17 @@ impl NativeObservation {
             control.degradations_handle(),
             profile,
         ));
+        let emitter = Arc::clone(&native.socket_errors);
+        control
+            .runtime_registry()
+            .read()
+            .wireguard_socket_errors()
+            .install(move |fact| emitter.report(fact));
+        control
+            .stats_handle()
+            .socket_errors
+            .set(Arc::downgrade(&native.socket_errors))
+            .expect("native observation attached once");
         control
             .attach_observation(
                 Arc::clone(&native.core),
@@ -107,6 +119,7 @@ impl NativeObservation {
         ));
         let owner = Self {
             core,
+            socket_errors: Arc::new(super::events::SocketErrorEmitter::new(Arc::clone(&events))),
             events,
             node_pages: NodePages::default(),
             telemetry: super::telemetry::Telemetry::new(

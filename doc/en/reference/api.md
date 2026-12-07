@@ -599,6 +599,8 @@ Age, filter, instance and recording-reset checks still apply. Compare delivery a
 
 Published events are `stream.ready`, `runtime.updated`, `flow.updated`, `flow.gap`, `generation.changed` and `operation.updated`. Operation events reflect actual admitted work, not only reloads. Generation events originate at accepted publication, not request receipt.
 
+The `x-honk.socket_error` event reports `instance_id`, `observed_at`, `dialed_ip`, and `os_error` without enabling flow or log recording. Each engine emits at most eight events in any ten seconds, and at most one per distinct IP and error in that period. A normal event subscription is sufficient. Without a subscriber while event recording is off, replay is not guaranteed. Clients classify addresses and decide whether to offer OS permission guidance.
+
 Events contain bounded safe IDs and state, not packet bodies or raw configuration. Flow and event retention is memory-only, not a durable log.
 
 Every event's JSON data contains `instance_id` and UTC `observed_at`:

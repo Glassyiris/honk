@@ -1048,6 +1048,9 @@ pub struct StatsManager {
     xdp: parking_lot::RwLock<Option<Arc<xdp::Diagnostics>>>,
     #[cfg(feature = "native-api")]
     counter_since: std::time::SystemTime,
+    #[cfg(feature = "native-api")]
+    pub(crate) socket_errors:
+        std::sync::OnceLock<std::sync::Weak<crate::native_api::events::SocketErrorEmitter>>,
     /// Warm-reason attribution bits per node id, pruned at snapshot time to
     /// nodes that still hold warm resources.
     warm_marks: DashMap<uuid::Uuid, AtomicU8>,
@@ -1125,7 +1128,26 @@ impl StatsManager {
             xdp: parking_lot::RwLock::new(None),
             #[cfg(feature = "native-api")]
             counter_since: std::time::SystemTime::now(),
+            #[cfg(feature = "native-api")]
+            socket_errors: Default::default(),
             warm_marks: DashMap::new(),
+        }
+    }
+
+    #[cfg(feature = "native-api")]
+    pub(crate) fn report_socket_error(&self, error: &(dyn std::error::Error + 'static)) {
+        if let Some(fact) = honk_outbound::socket_error::PhysicalSocketError::extract(error) {
+            self.report_physical_failure(fact);
+        }
+    }
+
+    #[cfg(feature = "native-api")]
+    pub(crate) fn report_physical_failure(
+        &self,
+        fact: honk_outbound::socket_error::PhysicalSocketError,
+    ) {
+        if let Some(emitter) = self.socket_errors.get().and_then(std::sync::Weak::upgrade) {
+            emitter.report(fact);
         }
     }
 
