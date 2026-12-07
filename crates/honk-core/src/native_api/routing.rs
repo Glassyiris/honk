@@ -140,8 +140,8 @@ pub(crate) fn located(
         RuleSource {
             file,
             source_id,
-            line: location.line,
-            column: location.column,
+            line: location.location.span.start_line,
+            column: location.location.span.start_column,
         },
         location.expression,
     )

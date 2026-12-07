@@ -134,9 +134,23 @@ fn raw_fields<'d, 'a>(
     Ok((raw, hosts))
 }
 
+pub(super) enum IndexedDns<'a> {
+    Upstream(&'a crate::dns::DnsUpstream, super::lexer::Span),
+    Section(bool, super::lexer::Span),
+    Rule(bool, Option<usize>, super::lexer::Span, &'a str),
+}
+
 pub(super) fn parse_section(
     section: &[Segment<'_, '_>],
     diagnostics: &mut ParserDiagnostics<'_>,
+) -> Result<DnsConfig, super::ParseFailure> {
+    parse_section_indexed(section, diagnostics, |_| {})
+}
+
+pub(super) fn parse_section_indexed(
+    section: &[Segment<'_, '_>],
+    diagnostics: &mut ParserDiagnostics<'_>,
+    mut visit: impl FnMut(IndexedDns<'_>),
 ) -> Result<DnsConfig, super::ParseFailure> {
     let mut lines = Vec::new();
     let mut dns_subs = Vec::new();
@@ -251,7 +265,10 @@ pub(super) fn parse_section(
                     cfg.upstream.clear();
                     saw_upstream = true;
                 }
-                cfg.upstream.extend(parse_dns_upstreams(&sub, diagnostics));
+                parse_dns_upstreams(&sub, diagnostics, |upstream, span| {
+                    visit(IndexedDns::Upstream(&upstream, span));
+                    cfg.upstream.push(upstream);
+                });
             }
             "routing" => {
                 let mut blocks = Vec::new();
@@ -272,7 +289,23 @@ pub(super) fn parse_section(
                     );
                 }
                 for block in blocks {
-                    parse_dns_routing(&block, &mut cfg.routing, diagnostics, &mut |_, _, _| {});
+                    visit(IndexedDns::Section(
+                        block.header() == "response",
+                        block.span(),
+                    ));
+                    parse_dns_routing(
+                        &block,
+                        &mut cfg.routing,
+                        diagnostics,
+                        &mut |response, ordinal, line| {
+                            visit(IndexedDns::Rule(
+                                response,
+                                ordinal,
+                                line.span,
+                                line.trim().raw(),
+                            ));
+                        },
+                    );
                 }
             }
             "fixed_domain_ttl" => {
@@ -295,8 +328,8 @@ pub(super) fn upstream_detour_separator(rest: Text<'_, '_>) -> Option<(usize, us
 fn parse_dns_upstreams(
     section: &Segment<'_, '_>,
     diagnostics: &mut ParserDiagnostics<'_>,
-) -> Vec<crate::dns::DnsUpstream> {
-    let mut upstreams = Vec::new();
+    mut keep: impl FnMut(crate::dns::DnsUpstream, super::lexer::Span),
+) {
     for (index, line) in
         read::child_statements(section, diagnostics, super::cursor::BodySyntax::Statements)
             .into_iter()
@@ -343,15 +376,17 @@ fn parse_dns_upstreams(
         let (protocol, address) = parse_upstream_uri(uri);
         let (address, explicit_sni) = extract_tls_server_name(address);
         let tls_server_name = explicit_sni.or_else(|| sni_from_upstream_address(&address));
-        upstreams.push(crate::dns::DnsUpstream {
-            name: name.unquote().raw().to_owned(),
-            address,
-            protocol,
-            tls_server_name,
-            outbound,
-        });
+        keep(
+            crate::dns::DnsUpstream {
+                name: name.unquote().raw().to_owned(),
+                address,
+                protocol,
+                tls_server_name,
+                outbound,
+            },
+            line.span,
+        );
     }
-    upstreams
 }
 
 fn parse_upstream_uri(uri: &str) -> (crate::types::DnsProtocol, String) {
@@ -511,43 +546,6 @@ fn legacy_comment_has_unquoted_slash(comment: Text<'_, '_>) -> bool {
         }
     }
     false
-}
-
-/// Parse `dns { routing { … } }` blocks in `parse_section` order and report the
-/// statement of each kept rule and fallback: whether it is a response rule, its
-/// index in that list or `None` for the fallback, and its text.
-pub(super) fn parse_routing_indexed(
-    section: &[Segment<'_, '_>],
-    diagnostics: &mut ParserDiagnostics<'_>,
-    mut location: impl FnMut(bool, Option<usize>, Text<'_, '_>),
-) {
-    let mut routing = crate::dns::DnsRouting::default();
-    for root in section {
-        let mut subs = Vec::new();
-        children(
-            root,
-            &["upstream", "routing", "fixed_domain_ttl"],
-            &mut Vec::new(),
-            &mut subs,
-            diagnostics,
-        );
-        for sub in subs
-            .iter()
-            .filter(|sub| read::block_header(sub).unwrap().raw() == "routing")
-        {
-            let mut blocks = Vec::new();
-            children(
-                sub,
-                &["request", "response"],
-                &mut Vec::new(),
-                &mut blocks,
-                diagnostics,
-            );
-            for block in blocks {
-                parse_dns_routing(&block, &mut routing, diagnostics, &mut location);
-            }
-        }
-    }
 }
 
 fn parse_dns_routing(

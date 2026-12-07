@@ -52,8 +52,7 @@ pub(crate) struct Accepted {
     pub(crate) revision: String,
     config_key: String,
     pub(crate) generation: u64,
-    pub(crate) group_sources: HashMap<String, usize>,
-    pub(crate) rule_sources: honk_config::parser::source_edit::RuleSourceIndex,
+    pub(crate) index: Arc<honk_config::parser::source_edit::SourceIndex>,
     pub(crate) accepted_at: SystemTime,
 }
 
@@ -122,8 +121,7 @@ impl AcceptedSources {
                 accepted: None,
             };
         }
-        let Ok((group_sources, rule_sources)) =
-            honk_config::parser::source_edit::source_indices(&update.sources)
+        let Ok(index) = honk_config::parser::source_edit::SourceIndex::build(&update.sources)
         else {
             return PreparedAcceptance {
                 expected,
@@ -182,8 +180,7 @@ impl AcceptedSources {
                 revision,
                 config_key,
                 generation: 0,
-                group_sources,
-                rule_sources,
+                index: Arc::new(index),
                 accepted_at: SystemTime::now(),
             }),
         }

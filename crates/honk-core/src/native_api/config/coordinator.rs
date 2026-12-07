@@ -524,10 +524,12 @@ impl Worker {
         if accepted.revision != patch.revision {
             return Err(changed());
         }
-        let index = *accepted
-            .group_sources
+        let index = accepted
+            .index
+            .groups
             .get(&patch.name)
-            .ok_or_else(not_found)?;
+            .ok_or_else(not_found)?
+            .source_index;
         if let Some(reason) = self.service.source_refusal(&accepted, index) {
             return Err(super::super::groups::read_only().with_reason(reason));
         }

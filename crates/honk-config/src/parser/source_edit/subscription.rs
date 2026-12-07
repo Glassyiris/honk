@@ -132,9 +132,10 @@ fn subscription_range(
         &sections,
         assets,
         &mut diagnostics,
-        |existing, span| {
-            if matches(existing) {
-                if let Some(span) = span {
+        |existing, spans| {
+            if matches(&existing) {
+                if spans.removable {
+                    let span = spans.declaration;
                     ambiguous |= target.replace(span.start..span.end).is_some();
                 } else {
                     ambiguous = true;

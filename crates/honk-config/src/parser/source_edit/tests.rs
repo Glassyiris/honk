@@ -733,7 +733,10 @@ fn exact_group_edit_preserves_crlf_comments_includes_and_last_winners() {
         &mut Vec::new(),
     )
     .unwrap();
-    assert_eq!(source_indices(&loaded.sources).unwrap().0["G"], 1);
+    assert_eq!(
+        SourceIndex::build(&loaded.sources).unwrap().groups["G"].source_index,
+        1
+    );
     let edited = edit_group_source(
         &loaded.sources[1],
         "G",
@@ -1068,13 +1071,13 @@ fn routing_positions_follow_parser_ordinals_across_includes() {
         &mut Vec::new(),
     )
     .unwrap();
-    let index = source_indices(&loaded.sources).unwrap().1;
+    let index = SourceIndex::build(&loaded.sources).unwrap().routing;
     assert_eq!(index.rules.len(), loaded.config.routing.rules.len());
     fn summary(loc: &RuleSourceLocation) -> (usize, usize, usize, &str) {
         (
-            loc.source_index,
-            loc.line,
-            loc.column,
+            loc.location.source_index,
+            loc.location.span.start_line,
+            loc.location.span.start_column,
             loc.expression.as_str(),
         )
     }
@@ -1150,4 +1153,117 @@ fn append_group_preserves_source_and_literal_member_filters() {
         assert!(src.append_group_source(name, &fields, &members).is_err());
     }
     assert!(src.append_group_source("Empty", &fields, &[]).is_err());
+}
+
+fn slice_span(text: &str, span: SourceSpan) -> &str {
+    let offset = |line: usize, column: usize| {
+        text.split_inclusive('\n')
+            .take(line - 1)
+            .map(str::len)
+            .sum::<usize>()
+            + column
+            - 1
+    };
+    &text[offset(span.start_line, span.start_column)..offset(span.end_line, span.end_column)]
+}
+
+#[test]
+fn implicit_fallback_anchors_are_zero_width_at_the_winning_close() {
+    let first = "include { 'extra.dae' }\r\nrouting { domain(\r\n '中文.test'\r\n ) -> direct }\r\ndns { routing { request { fallback: asis } } }";
+    let second = "group { 中文 {} } routing {}\r\ndns { routing { response {} request { fallback: reject } } }";
+    let loaded = parse_dae_sources(
+        &[
+            ("main.dae".into(), Arc::from(first)),
+            ("extra.dae".into(), Arc::from(second)),
+        ],
+        SourceLimits::DEFAULT,
+        &mut Vec::new(),
+    )
+    .unwrap();
+    let index = SourceIndex::build(&loaded.sources).unwrap();
+    assert_eq!(
+        slice_span(first, index.routing.rules[0].location.span),
+        "domain(\r\n '中文.test'\r\n ) -> direct"
+    );
+    for (list, section) in [
+        (&index.routing, "routing {}"),
+        (&index.dns_response, "response {}"),
+    ] {
+        assert!(list.fallback.is_none());
+        let anchor = list.fallback_anchor.unwrap();
+        assert_eq!(anchor.source_index, 1);
+        assert_eq!(slice_span(second, anchor.section_span), section);
+        assert_eq!(slice_span(second, anchor.insert_at), "");
+        assert_eq!(
+            anchor.insert_at.start_column + 1,
+            anchor.section_span.end_column
+        );
+    }
+    assert!(index.dns_request.fallback_anchor.is_none());
+    let fallback = index.dns_request.fallback.unwrap().location;
+    assert_eq!(fallback.source_index, 1);
+    assert_eq!(slice_span(second, fallback.span), "fallback: reject");
+    assert!(
+        SourceIndex::build(&managed_source("global {}").sources)
+            .unwrap()
+            .routing
+            .fallback_anchor
+            .is_none()
+    );
+}
+
+#[test]
+fn upstream_and_subscription_positions_follow_semantic_declarations() {
+    let first = "include { 'child.dae' }\r\nassets { subscription { ua: 'inherited' } }\r\ndns { upstream { r: 'udp://192.0.2.1' } }\r\ngroup { G {} }\r\nsubscription {\r\n dup: 'https://first.test'\r\n a: b: {\r\n child: 'http://two.test'( legacy ua )\r\n }\r\n}";
+    let second = "group { G { policy: selector } }\r\ndns { upstream { r: 'https://user:password@dns.test:8443/private?q=secret' -> direct } }\r\nsubscription { dup: 'https://second.test' {\r\n ua: old\r\n ua: '中文 agent'\r\n} }";
+    let loaded = parse_dae_sources(
+        &[
+            ("main.dae".into(), Arc::from(first)),
+            ("child.dae".into(), Arc::from(second)),
+        ],
+        SourceLimits::DEFAULT,
+        &mut Vec::new(),
+    )
+    .unwrap();
+    let index = SourceIndex::build(&loaded.sources).unwrap();
+    let group = index.groups["G"];
+    assert_eq!(group.source_index, 1);
+    assert_eq!(slice_span(second, group.span), "G { policy: selector }");
+    let (location, display) = &index.upstreams["r"];
+    assert_eq!(location.source_index, 1);
+    assert_eq!(
+        slice_span(second, location.span),
+        "r: 'https://user:password@dns.test:8443/private?q=secret' -> direct"
+    );
+    assert_eq!(
+        serde_json::json!(display),
+        serde_json::json!({"scheme":"https","host":"dns.test","port":8443,"path_present":true})
+    );
+    let rows = index
+        .subscriptions
+        .iter()
+        .map(|row| {
+            let text = &loaded.sources[row.declaration.source_index].content;
+            (
+                slice_span(text, row.declaration.span),
+                row.ua_span.map(|span| slice_span(text, span)),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        rows,
+        [
+            ("dup: 'https://first.test'", None),
+            ("a: b:", None),
+            ("child: 'http://two.test'( legacy ua )", Some(" legacy ua ")),
+            (
+                "dup: 'https://second.test' {\r\n ua: old\r\n ua: '中文 agent'\r\n}",
+                Some("'中文 agent'")
+            )
+        ]
+    );
+    assert_eq!(
+        loaded.config.subscriptions[0].user_agent.as_deref(),
+        Some("inherited")
+    );
 }

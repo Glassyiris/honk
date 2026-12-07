@@ -449,10 +449,9 @@ impl ConfigService {
                 .read()
                 .as_ref()
                 .is_some_and(|accepted| {
-                    accepted
-                        .group_sources
-                        .get(name)
-                        .is_some_and(|index| self.source_writable(accepted, *index))
+                    accepted.index.groups.get(name).is_some_and(|location| {
+                        self.source_writable(accepted, location.source_index)
+                    })
                 })
     }
 
@@ -471,8 +470,8 @@ impl ConfigService {
 
     pub(crate) fn rule_source(&self, index: Option<usize>) -> Option<LocatedRule> {
         self.located_rule(|sources| match index {
-            Some(index) => sources.rules.get(index),
-            None => sources.fallback.as_ref(),
+            Some(index) => sources.routing.rules.get(index),
+            None => sources.routing.fallback.as_ref(),
         })
     }
 
@@ -498,20 +497,20 @@ impl ConfigService {
     fn located_rule(
         &self,
         pick: impl FnOnce(
-            &honk_config::parser::source_edit::RuleSourceIndex,
+            &honk_config::parser::source_edit::SourceIndex,
         ) -> Option<&honk_config::parser::source_edit::RuleSourceLocation>,
     ) -> Option<LocatedRule> {
         let guard = self.sources.accepted.read();
         let accepted = guard.as_ref()?;
-        let location = pick(&accepted.rule_sources)?;
-        let source = &accepted.update.sources[location.source_index];
+        let location = pick(&accepted.index)?;
+        let source = &accepted.update.sources[location.location.source_index];
         let secrets = self.secrets(Some(accepted));
         let mut location = location.clone();
         location.expression = secrets.mask(&location.expression).0;
         Some((
             accepted.ids[&source.path].clone(),
             secrets
-                .mask(&source_path(accepted, location.source_index).to_string_lossy())
+                .mask(&source_path(accepted, location.location.source_index).to_string_lossy())
                 .0,
             location,
         ))

@@ -316,9 +316,9 @@ impl<'a> GroupRename<'a> {
                         std::slice::from_ref(&root),
                         &AssetsConfig::default(),
                         &mut diagnostics,
-                        |_, span| {
-                            if let Some(span) = span {
-                                entries.push(span.start);
+                        |_, spans| {
+                            if spans.removable {
+                                entries.push(spans.declaration.start);
                             }
                         },
                     )

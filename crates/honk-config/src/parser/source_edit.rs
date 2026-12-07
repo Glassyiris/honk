@@ -1,19 +1,22 @@
 //! Exact source edits use the same structural cursor and scalar spans as admission.
 
-use std::collections::HashMap;
-use std::ops::{Deref, DerefMut, Range};
+use std::ops::Range;
 
 use super::cursor::{BodySyntax, Document, Segment};
 use super::lexer::{Source, Span};
 use super::read::{self, Text};
-use super::routing::IndexedRoute;
 use super::sources::SourceSnapshot;
 use crate::diagnostic::Severity;
 
 mod group_rename;
+mod index;
 mod subscription;
 
 pub use group_rename::{GroupRename, RenamedSource};
+pub use index::{
+    RuleSourceList, RuleSourceLocation, SectionAnchor, SourceIndex, SourceLocation, SourceSpan,
+    SubscriptionLocation, UpstreamDisplay,
+};
 pub use subscription::{
     SubscriptionEdit, SubscriptionOptions, append_subscription_source, edit_subscription_source,
     remove_subscription_source,
@@ -148,23 +151,6 @@ impl Splices {
         output.push_str(suffix);
         Ok(output)
     }
-}
-
-fn group_source_indices(documents: &[Document<'_>]) -> HashMap<String, usize> {
-    documents
-        .iter()
-        .enumerate()
-        .flat_map(|(index, document)| {
-            document
-                .sections()
-                .filter(|root| root.header() == "group")
-                .filter_map(|root| root.body_with(BodySyntax::Declarations))
-                .flatten()
-                .filter_map(move |group| {
-                    read::block_header(&group).map(|name| (name.raw().to_owned(), index))
-                })
-        })
-        .collect()
 }
 
 /// An exact predicate, never a caller-supplied dae expression.
@@ -778,133 +764,6 @@ fn listener_blocks<'d, 'a>(
             matches!(name, "native_api" | "clash_api").then_some((name, block))
         })
         .collect()
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RuleSourceLocation {
-    pub source_index: usize,
-    pub line: usize,
-    pub column: usize,
-    /// Comment-free condition display, or the whole fallback statement.
-    pub expression: String,
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct RuleSourceList {
-    pub rules: Vec<RuleSourceLocation>,
-    pub fallback: Option<RuleSourceLocation>,
-}
-
-impl RuleSourceList {
-    fn record(&mut self, ordinal: Option<usize>, location: RuleSourceLocation) {
-        match ordinal {
-            Some(ordinal) => {
-                debug_assert_eq!(self.rules.len(), ordinal);
-                self.rules.push(location);
-            }
-            None => self.fallback = Some(location),
-        }
-    }
-}
-
-/// One DNS rule list; `expression` holds the whole statement as written,
-/// including its action.
-pub type DnsRuleSources = RuleSourceList;
-
-#[derive(Debug, Clone, Default)]
-pub struct RuleSourceIndex {
-    pub routing: RuleSourceList,
-    pub dns_request: DnsRuleSources,
-    pub dns_response: DnsRuleSources,
-}
-
-impl Deref for RuleSourceIndex {
-    type Target = RuleSourceList;
-
-    fn deref(&self) -> &Self::Target {
-        &self.routing
-    }
-}
-
-impl DerefMut for RuleSourceIndex {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.routing
-    }
-}
-
-/// Index the runtime's last group declarations and the real rule parser's
-/// ordinals from accepted source bytes, never display strings or file labels.
-pub fn source_indices(
-    sources: &[SourceSnapshot],
-) -> Result<(HashMap<String, usize>, RuleSourceIndex), SourceEditError> {
-    let mut notices = Vec::new();
-    let documents = sources
-        .iter()
-        .map(|source| {
-            Document::parse_attempt(
-                Source::new(&source.content, source.source.clone()),
-                &mut notices,
-                false,
-            )
-            .map_err(|_| SourceEditError::default())
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let groups = group_source_indices(&documents);
-    let sections = documents
-        .iter()
-        .flat_map(Document::sections)
-        .filter(|section| section.header() == "routing")
-        .collect::<Vec<_>>();
-    let mut result = RuleSourceIndex::default();
-    let Some(source) = sources.first() else {
-        return Ok((groups, result));
-    };
-    let mut diagnostics =
-        super::diagnostics::ParserDiagnostics::new(&mut notices, source.source.clone());
-    let location_of = |span: Span, expression: String| {
-        let source_index = sources
-            .iter()
-            .position(|source| source.source.index() == span.source)?;
-        let (line, column) = documents[source_index].source().location(span.start);
-        Some(RuleSourceLocation {
-            source_index,
-            line,
-            column,
-            expression,
-        })
-    };
-    super::routing::parse_section_indexed(&sections, &mut diagnostics, |route| {
-        let (statement, expression, ordinal) = match route {
-            IndexedRoute::Rule {
-                ordinal,
-                statement,
-                condition,
-                ..
-            } => (statement, condition, Some(ordinal)),
-            IndexedRoute::Fallback { statement, .. } => (statement, statement, None),
-        };
-        if let Some(location) = location_of(statement.span, expression.display()) {
-            result.routing.record(ordinal, location);
-        }
-    })
-    .map_err(|_| SourceEditError::default())?;
-    let dns = documents
-        .iter()
-        .flat_map(Document::sections)
-        .filter(|section| section.header() == "dns")
-        .collect::<Vec<_>>();
-    super::dns::parse_routing_indexed(&dns, &mut diagnostics, |response, index, line| {
-        let Some(location) = location_of(line.span, line.trim().raw().to_owned()) else {
-            return;
-        };
-        let list = if response {
-            &mut result.dns_response
-        } else {
-            &mut result.dns_request
-        };
-        list.record(index, location);
-    });
-    Ok((groups, result))
 }
 
 #[cfg(test)]
