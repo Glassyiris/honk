@@ -43,7 +43,7 @@ pub(crate) use supervisor::{
     validate_subscription_ids,
 };
 #[cfg(feature = "native-api")]
-pub(crate) use supervisor::{ProviderLoad, RefreshRefusal, RefreshReport};
+pub(crate) use supervisor::{ProviderLoad, RefreshRefusal, RefreshReport, RefreshState};
 
 /// Bounds what a hostile or broken origin can make honk buffer before parsing.
 const MAX_SUBSCRIPTION_BYTES: usize = 8 * 1024 * 1024;

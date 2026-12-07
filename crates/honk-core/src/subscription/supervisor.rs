@@ -30,6 +30,23 @@ pub(crate) struct SubscriptionMergeReply {
     pub(crate) rejection: Option<&'static str>,
 }
 
+#[cfg(feature = "native-api")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RefreshState {
+    Automatic,
+    Manual(uuid::Uuid),
+}
+
+#[cfg(feature = "native-api")]
+impl RefreshState {
+    pub(crate) fn operation_id(self) -> Option<uuid::Uuid> {
+        match self {
+            Self::Automatic => None,
+            Self::Manual(id) => Some(id),
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct ProviderLoad {
     pub(crate) updated_at: Option<SystemTime>,
@@ -41,6 +58,8 @@ pub(crate) struct ProviderLoad {
     pub(crate) rejection: Option<&'static str>,
     /// Classified fetch diagnostics associated with the current load error, when available.
     pub(crate) fetch: Option<FetchFailure>,
+    #[cfg(feature = "native-api")]
+    pub(crate) refresh: Option<RefreshState>,
 }
 
 /// Why the supervisor refused an explicit provider refresh.
@@ -50,7 +69,7 @@ pub(crate) enum RefreshRefusal {
     /// No supervised worker owns the provider.
     NotRefreshable,
     /// A refresh is in flight or the provider's worker spec is changing.
-    Busy,
+    Busy(Option<uuid::Uuid>),
     /// The refresh queue is full or the supervisor has stopped.
     Unavailable,
 }
@@ -59,7 +78,8 @@ pub(crate) enum RefreshRefusal {
 /// reports progress without depending on the API that asked for it.
 #[cfg(feature = "native-api")]
 pub(crate) trait RefreshReport: Send + Sync {
-    fn accept(&self);
+    fn operation_id(&self) -> uuid::Uuid;
+    fn accept(&self, provider: uuid::Uuid);
     fn running(&self);
     fn reject(self: Box<Self>, refusal: RefreshRefusal);
     fn finish(
@@ -71,7 +91,7 @@ pub(crate) trait RefreshReport: Send + Sync {
 }
 
 struct ObservedProvider {
-    subscription: Subscription,
+    authorized: AuthorizedSubscription,
     load: ProviderLoad,
 }
 
@@ -367,18 +387,56 @@ impl SupervisorState {
         if self.flights.contains_key(&id) {
             return;
         }
-        self.flights.insert(
-            id,
-            Flight {
-                authorized: provider.authorized.clone(),
-                userinfo: SubscriptionUserinfo::default(),
-                format: None,
-                failure: None,
-                #[cfg(feature = "native-api")]
-                operation: None,
-            },
-        );
+        self.enqueue(Flight {
+            authorized: provider.authorized.clone(),
+            userinfo: SubscriptionUserinfo::default(),
+            format: None,
+            failure: None,
+            #[cfg(feature = "native-api")]
+            operation: None,
+        });
+    }
+
+    fn enqueue(&mut self, flight: Flight) {
+        let id = flight.authorized.subscription.id;
         self.pending.push_back(id);
+        let entry = self.flights.entry(id).insert_entry(flight);
+        #[cfg(feature = "native-api")]
+        {
+            let flight = entry.get();
+            let state = flight
+                .operation
+                .as_ref()
+                .map_or(RefreshState::Automatic, |op| {
+                    RefreshState::Manual(op.operation_id())
+                });
+            Self::mark_refresh(&self.observations, &flight.authorized, Some(state));
+            if let Some(op) = &flight.operation {
+                op.accept(id);
+            }
+        }
+        #[cfg(not(feature = "native-api"))]
+        let _ = entry;
+    }
+
+    #[cfg(feature = "native-api")]
+    fn mark_refresh(
+        observations: &Observations,
+        authorized: &AuthorizedSubscription,
+        refresh: Option<RefreshState>,
+    ) {
+        if let Some(row) = observations.write().get_mut(&authorized.subscription.id)
+            && row.authorized.revision == authorized.revision
+        {
+            row.load.refresh = refresh;
+        }
+    }
+
+    fn take_flight(&mut self, id: uuid::Uuid) -> Option<Flight> {
+        let flight = self.flights.remove(&id)?;
+        #[cfg(feature = "native-api")]
+        Self::mark_refresh(&self.observations, &flight.authorized, None);
+        Some(flight)
     }
 
     fn start_pending(&mut self, limit: usize) {
@@ -390,7 +448,7 @@ impl SupervisorState {
             let automatic = flight.automatic();
             if automatic && !(self.auto_schedule_active && self.auto_update.load(Ordering::Acquire))
             {
-                self.flights.remove(&id);
+                self.take_flight(id);
                 continue;
             }
             #[cfg(feature = "native-api")]
@@ -440,14 +498,14 @@ impl SupervisorState {
             observations.retain(|id, _| self.providers.contains_key(id));
             for (id, provider) in &self.providers {
                 let authorized = &provider.authorized;
-                let keep = observations.get(id).is_some_and(|old| {
-                    same_worker_spec(&old.subscription, &authorized.subscription)
-                });
+                let keep = observations
+                    .get(id)
+                    .is_some_and(|old| old.authorized.revision == authorized.revision);
                 if !keep {
                     observations.insert(
                         *id,
                         ObservedProvider {
-                            subscription: authorized.subscription.clone(),
+                            authorized: authorized.clone(),
                             load: ProviderLoad::default(),
                         },
                     );
@@ -473,7 +531,7 @@ impl SupervisorState {
     }
 
     fn finish(&mut self, id: uuid::Uuid, result: Result<SubscriptionMergeReply, &'static str>) {
-        let Some(flight) = self.flights.remove(&id) else {
+        let Some(flight) = self.take_flight(id) else {
             return;
         };
         let current = self
@@ -541,6 +599,8 @@ impl SupervisorState {
                         .then_some("publication_degraded"),
                     rejection: None,
                     fetch: None,
+                    #[cfg(feature = "native-api")]
+                    refresh: None,
                 };
                 &fallback
             }
@@ -635,33 +695,34 @@ impl SupervisorState {
             return;
         };
         if !same_worker_spec(&provider.authorized.subscription, &subscription) {
-            operation.reject(RefreshRefusal::Busy);
+            operation.reject(RefreshRefusal::Busy(None));
             return;
         }
-        if self.flights.contains_key(&id) {
-            operation.reject(RefreshRefusal::Busy);
+        if let Some(flight) = self.flights.get(&id) {
+            let operation_id = flight
+                .operation
+                .as_ref()
+                .filter(|_| flight.authorized.revision == provider.authorized.revision)
+                .map(|op| op.operation_id());
+            operation.reject(RefreshRefusal::Busy(operation_id));
             return;
         }
         if self.pending.len() >= MAX_REFRESH_QUEUE {
             operation.reject(RefreshRefusal::Unavailable);
             return;
         }
-        operation.accept();
         if matches!(provider.schedule, ProviderSchedule::Deferred) {
             provider.schedule = ProviderSchedule::RefreshEligible(None);
             provider.reset_deadline(Instant::now());
         }
-        self.flights.insert(
-            id,
-            Flight {
-                authorized: provider.authorized.clone(),
-                userinfo: SubscriptionUserinfo::default(),
-                format: None,
-                failure: None,
-                operation: Some(operation),
-            },
-        );
-        self.pending.push_back(id);
+        let authorized = provider.authorized.clone();
+        self.enqueue(Flight {
+            authorized,
+            userinfo: SubscriptionUserinfo::default(),
+            format: None,
+            failure: None,
+            operation: Some(operation),
+        });
     }
 
     #[cfg(feature = "native-api")]
@@ -686,14 +747,16 @@ impl SupervisorState {
             }
             return;
         }
-        self.pending.retain(|id| {
+        let mut pending = std::mem::take(&mut self.pending);
+        pending.retain(|id| {
             if self.flights[id].automatic() {
-                self.flights.remove(id);
+                self.take_flight(*id);
                 false
             } else {
                 true
             }
         });
+        self.pending = pending;
         // A published merge can be waiting on the very plane parking us. It does not dial.
         while self
             .fetch_ids
@@ -782,6 +845,7 @@ impl SupervisorState {
         self.pending.clear();
         #[cfg(feature = "native-api")]
         for (_, flight) in self.flights.drain() {
+            Self::mark_refresh(&self.observations, &flight.authorized, None);
             if let Some(operation) = flight.operation {
                 operation.finish(
                     &flight.authorized.subscription,
@@ -983,7 +1047,7 @@ impl SubscriptionSupervisorHandle {
         self.observations
             .read()
             .get(&subscription.id)
-            .filter(|observed| same_worker_spec(&observed.subscription, subscription))
+            .filter(|observed| same_worker_spec(&observed.authorized.subscription, subscription))
             .map(|observed| observed.load.clone())
             .unwrap_or_default()
     }

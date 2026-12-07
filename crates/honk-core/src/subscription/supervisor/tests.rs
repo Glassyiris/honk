@@ -552,6 +552,8 @@ async fn shutdown_joins_fetches_and_keeps_the_accepted_load() {
         error: Some("cache_load_failed"),
         rejection: None,
         fetch: None,
+        #[cfg(feature = "native-api")]
+        refresh: Some(RefreshState::Automatic),
     };
     state.start_pending(MAX_ACTIVE_FETCHES);
     let mut sockets = Vec::new();
@@ -686,7 +688,7 @@ async fn shutdown_cancels_periodic_and_explicit_fetches_without_losing_replay() 
     state.reconcile(vec![periodic, explicit.clone(), queued.clone()]);
     for id in [explicit.subscription.id, queued.subscription.id] {
         state.pending.retain(|pending| *pending != id);
-        state.flights.remove(&id);
+        state.take_flight(id);
     }
     let instance = uuid::Uuid::new_v4().to_string();
     let operations = Arc::new(OperationStore::new(
@@ -1157,6 +1159,8 @@ async fn startup_fetch_replaces_the_providers_own_nodes() {
         error: Some("publication_rejected"),
         rejection: Some("duplicate-node-id"),
         fetch: None,
+        #[cfg(feature = "native-api")]
+        refresh: None,
     };
 
     state.prepare_startup(&mut config, Vec::new()).await;

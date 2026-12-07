@@ -2871,6 +2871,9 @@ paths:
         operation ownership, retention and idempotency rules. Replaying an accepted
         Idempotency-Key returns its original operation before checking for an in-flight
         refresh; a distinct refresh for the same provider returns 409 state_conflict.
+        When the active refresh is manual and belongs to the same worker revision,
+        the conflict includes its operation_id in details; automatic refreshes and
+        revision changes do not expose an operation ID.
         A full bounded queue returns 503 temporarily_unavailable with Retry-After.
         A successful provider_refresh operation returns the refreshed Provider in result;
         failure uses SafeError and leaves the last successfully loaded nodes intact.
@@ -10320,6 +10323,8 @@ components:
         - format
         - user_agent
         - update_interval
+        - refreshing
+        - refresh_operation_id
         - node_count
         - updated_at
         - expires_at
@@ -10356,6 +10361,13 @@ components:
           type: [integer, 'null']
           minimum: 0
           description: Configured subscription update interval in seconds. Zero disables periodic updates; null for inline nodes.
+        refreshing:
+          type: boolean
+          description: A refresh is queued, fetching, or awaiting publication for this provider. False for inline nodes.
+        refresh_operation_id:
+          type: [string, 'null']
+          format: uuid
+          description: Active manual refresh operation; null for automatic refresh or when idle.
         node_count:
           $ref: '#/components/schemas/SafeUInt'
         updated_at:
@@ -14534,6 +14546,10 @@ components:
         resource_id:
           type: string
           minLength: 1
+        target_id:
+          type: string
+          format: uuid
+          description: Provider ID for a provider_refresh. Omitted for other operations; resource_id still identifies the operation.
         status:
           type: string
           enum:

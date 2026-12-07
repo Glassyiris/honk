@@ -121,6 +121,28 @@ async fn repeated_resume_preserves_refresh_and_retry_deadlines() {
 }
 
 #[tokio::test]
+async fn cancelling_queued_automatic_refresh_clears_observed_state() {
+    let feed = Feed::new().await;
+    let provider = feed.provider(0);
+    let id = provider.subscription.id;
+    let mut state = state();
+    let (tx, _rx) = mpsc::channel(1);
+    state.reconcile(vec![provider.clone()]);
+    let observed = |s: &SupervisorState| s.observations.read()[&id].load.refresh;
+    assert_eq!(observed(&state), Some(RefreshState::Automatic));
+    state.set_active(false, &tx).await;
+    assert_eq!(observed(&state), None);
+    state.set_active(true, &tx).await;
+    assert_eq!(observed(&state), Some(RefreshState::Automatic));
+    state.auto_update.store(false, Ordering::Release);
+    state.start_pending(1);
+    assert_eq!(observed(&state), None);
+    state.reconcile(Vec::new());
+    assert!(!state.observations.read().contains_key(&id));
+    state.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn interrupted_uncached_first_fetch_resumes_even_at_zero_interval() {
     let feed = Feed::new().await;
     let mut state = state();

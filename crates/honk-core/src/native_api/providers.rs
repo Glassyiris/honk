@@ -29,7 +29,7 @@ use crate::subscription::FetchFailure;
 use crate::{
     control::ReloadOutcome,
     subscription::{
-        ProviderLoad, RefreshRefusal, RefreshReport, SubscriptionMergeReply,
+        ProviderLoad, RefreshRefusal, RefreshReport, RefreshState, SubscriptionMergeReply,
         SubscriptionSupervisorHandle,
     },
 };
@@ -43,6 +43,8 @@ pub(crate) struct Provider {
     format: Option<&'static str>,
     user_agent: Option<String>,
     update_interval: Option<u64>,
+    refreshing: bool,
+    refresh_operation_id: Option<String>,
     node_count: usize,
     updated_at: Option<String>,
     expires_at: Option<String>,
@@ -103,6 +105,8 @@ impl Provider {
             format: None,
             user_agent: None,
             update_interval: None,
+            refreshing: false,
+            refresh_operation_id: None,
             node_count,
             updated_at: None,
             expires_at: None,
@@ -131,6 +135,11 @@ impl Provider {
                 crate::subscription::effective_subscription_user_agent(subscription).to_owned(),
             ),
             update_interval: Some(subscription.update_interval),
+            refreshing: load.refresh.is_some(),
+            refresh_operation_id: load
+                .refresh
+                .and_then(RefreshState::operation_id)
+                .map(|id| id.to_string()),
             node_count,
             updated_at: load.updated_at.map(timestamp),
             expires_at: load
@@ -219,6 +228,10 @@ impl Provider {
             + self.name.capacity()
             + self.url_redacted.as_ref().map_or(0, String::capacity)
             + self.user_agent.as_ref().map_or(0, String::capacity)
+            + self
+                .refresh_operation_id
+                .as_ref()
+                .map_or(0, String::capacity)
             + self.updated_at.as_ref().map_or(0, String::capacity)
             + self.expires_at.as_ref().map_or(0, String::capacity)
             + self.traffic.as_ref().map_or(0, |traffic| {
@@ -381,7 +394,7 @@ pub(super) async fn list(
             service.supervisor.read().clone(),
         )
     };
-    if config
+    let mut estimate = config
         .subscriptions
         .iter()
         .fold(0usize, |bytes, subscription| {
@@ -392,9 +405,8 @@ pub(super) async fn list(
                 .saturating_add(
                     crate::subscription::effective_subscription_user_agent(subscription).len(),
                 )
-        })
-        >= MAX_SNAPSHOT_BYTES
-    {
+        });
+    if estimate >= MAX_SNAPSHOT_BYTES {
         return Err(snapshot_unavailable(id));
     }
     let mut counts: HashMap<_, usize> = config.subscriptions.iter().map(|s| (s.id, 0)).collect();
@@ -416,6 +428,12 @@ pub(super) async fn list(
             .as_ref()
             .map(|owner| owner.observation(subscription))
             .unwrap_or_default();
+        if matches!(load.refresh, Some(RefreshState::Manual(_))) {
+            estimate = estimate.saturating_add(uuid::fmt::Hyphenated::LENGTH);
+            if estimate >= MAX_SNAPSHOT_BYTES {
+                return Err(snapshot_unavailable(id));
+            }
+        }
         let group_id = |name: &str| identity.groups.get(name).cloned();
         let row = Provider::observed(subscription, load, counts[&subscription.id], group_id)
             .mask_listener_secrets(&config, Some(&state.observation.configuration));
@@ -589,8 +607,12 @@ pub(crate) struct RefreshOperation {
 }
 
 impl RefreshReport for RefreshOperation {
-    fn accept(&self) {
-        self.operations.accept(&self.reservation.id);
+    fn operation_id(&self) -> Uuid {
+        Uuid::parse_str(&self.reservation.id).expect("generated operation UUID")
+    }
+    fn accept(&self, provider: Uuid) {
+        self.operations
+            .accept_with_target(&self.reservation.id, Some(provider));
     }
     fn running(&self) {
         self.operations.running(&self.reservation.id);
@@ -644,7 +666,7 @@ impl From<RefreshRefusal> for ApiError {
     fn from(refusal: RefreshRefusal) -> Self {
         match refusal {
             RefreshRefusal::NotRefreshable => not_refreshable(),
-            RefreshRefusal::Busy => busy(),
+            RefreshRefusal::Busy(operation_id) => busy(operation_id),
             RefreshRefusal::Unavailable => unavailable(),
         }
     }
@@ -659,13 +681,17 @@ fn unavailable() -> ApiError {
     )
     .with_retry_after(1)
 }
-fn busy() -> ApiError {
-    ApiError::new(
+fn busy(operation_id: Option<Uuid>) -> ApiError {
+    let error = ApiError::new(
         StatusCode::CONFLICT,
         ErrorCode::StateConflict,
         "A refresh for this provider is already in flight.",
         None,
-    )
+    );
+    match operation_id {
+        Some(id) => error.with_details(json!({"operation_id": id})),
+        None => error,
+    }
 }
 fn not_refreshable() -> ApiError {
     ApiError::new(

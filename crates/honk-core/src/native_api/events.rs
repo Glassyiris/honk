@@ -511,6 +511,9 @@ impl EventHub {
                 }
                 object.insert("resource_id".into(), json!(id));
                 object.insert("status".into(), json!(status));
+                if let Some(target) = data.get("target_id") {
+                    object.insert("target_id".into(), json!(identifier(target.as_str()?)?));
+                }
                 object.insert("href".into(), json!(format!("/api/v1/operations/{id}")));
             }
             Kind::GenerationChanged if flow_id.is_none() => {

@@ -42,7 +42,13 @@ async fn provider_get_is_safe_pure_and_counts_accepted_provenance_not_display_na
     };
     let fixture = Fixture::start(config, None, Some(OLD), &mut origin).await;
     let inline = fixture.get("/api/v1/providers/inline").await;
-    for key in ["format", "user_agent", "update_interval"] {
+    assert_eq!(inline["refreshing"], false);
+    for key in [
+        "format",
+        "user_agent",
+        "update_interval",
+        "refresh_operation_id",
+    ] {
         assert_eq!(inline.get(key), Some(&Value::Null));
     }
     for _ in 0..3 {
@@ -145,9 +151,29 @@ async fn refresh_replays_before_busy_and_success_waits_for_real_runtime_publicat
     let mut config = Config::default();
     config.subscriptions.push(subscription.clone());
     let mut fixture = Fixture::start(config, None, Some(OLD), &mut origin).await;
+    use futures::StreamExt as _;
+    let request = Request::builder()
+        .uri("/api/v1/events?kinds=operation.updated")
+        .header("accept", "text/event-stream")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let mut events = crate::native_api::events::http::serve(
+        &fixture.state,
+        request,
+        &RequestId("refresh".into()),
+    )
+    .await
+    .unwrap()
+    .into_body()
+    .into_data_stream();
+    events.next().await.unwrap().unwrap();
     let accepted = fixture.refresh(subscription.id, "same").await;
     assert_eq!(accepted.status(), StatusCode::ACCEPTED);
     let accepted: Value = accepted.json().await.unwrap();
+    let path = format!("/api/v1/providers/{}", subscription.id);
+    let active = fixture.get(&path).await;
+    assert_eq!(active["refreshing"], true);
+    assert_eq!(active["refresh_operation_id"], accepted["operation_id"]);
     let socket = origin.next().await;
     let invalid = fixture
         .client
@@ -169,9 +195,13 @@ async fn refresh_replays_before_busy_and_success_waits_for_real_runtime_publicat
         .await
         .unwrap();
     assert_eq!(replay["operation_id"], accepted["operation_id"]);
+    let conflict = fixture.refresh(subscription.id, "different").await;
+    assert_eq!(conflict.status(), StatusCode::CONFLICT);
+    let conflict = conflict.json::<Value>().await.unwrap();
+    assert_eq!(conflict["error"]["code"], "state_conflict");
     assert_eq!(
-        fixture.refresh(subscription.id, "different").await.status(),
-        StatusCode::CONFLICT
+        conflict["error"]["details"],
+        json!({"operation_id":accepted["operation_id"]})
     );
     // Keep all 32 operation slots occupied; malformed or missing resources still win.
     let operations = &fixture.state.observation.operations;
@@ -234,6 +264,10 @@ async fn refresh_replays_before_busy_and_success_waits_for_real_runtime_publicat
     respond(socket, NEW).await;
     let command = timeout(WAIT, fixture.merges.recv()).await.unwrap().unwrap();
     assert_eq!(
+        fixture.get(&path).await["refresh_operation_id"],
+        accepted["operation_id"]
+    );
+    assert_eq!(
         fixture.get(accepted["href"].as_str().unwrap()).await["status"],
         "running"
     );
@@ -252,6 +286,29 @@ async fn refresh_replays_before_busy_and_success_waits_for_real_runtime_publicat
     assert_eq!(terminal["status"], "succeeded");
     assert_eq!(terminal["result"]["node_count"], 1);
     assert_eq!(terminal["result"]["update_interval"], 0);
+    for provider in [&terminal["result"], &fixture.get(&path).await] {
+        assert_eq!(provider["refreshing"], false);
+        assert_eq!(provider.get("refresh_operation_id"), Some(&Value::Null));
+    }
+    for status in ["queued", "running", "succeeded"] {
+        let frame = timeout(WAIT, events.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let data: Value = serde_json::from_str(
+            std::str::from_utf8(&frame)
+                .unwrap()
+                .lines()
+                .find_map(|s| s.strip_prefix("data: "))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(data["resource_id"], accepted["operation_id"]);
+        assert_eq!(data["target_id"], subscription.id.to_string());
+        assert_eq!(data["status"], status);
+    }
+    drop(events);
     assert_eq!(terminal["result"]["url_redacted"], subscription.url);
     assert_eq!(terminal["result"]["name"], subscription.name);
     assert!(
@@ -348,15 +405,16 @@ async fn cache_load_is_stale_until_ack_and_startup_or_periodic_fetch_shares_api_
         .get(&format!("/api/v1/providers/{}", subscription.id))
         .await;
     assert_eq!(cached["status"], "stale");
+    assert_eq!(cached["refreshing"], true);
+    assert_eq!(cached.get("refresh_operation_id"), Some(&Value::Null));
     assert_eq!(cached["format"], "uri");
     assert_eq!(cached["node_count"], 1);
     assert!(cached["updated_at"].is_string());
+    let conflict = fixture.refresh(subscription.id, "startup-busy").await;
+    assert_eq!(conflict.status(), StatusCode::CONFLICT);
     assert_eq!(
-        fixture
-            .refresh(subscription.id, "startup-busy")
-            .await
-            .status(),
-        StatusCode::CONFLICT
+        conflict.json::<Value>().await.unwrap()["error"].get("details"),
+        Some(&Value::Null)
     );
     respond(socket, NEW).await;
     fixture.publish().await;
@@ -500,6 +558,18 @@ async fn same_uuid_replacement_cannot_publish_old_fetch_or_borrow_new_authorizat
     let mut replacement = fixture.state.config.read().await.as_ref().clone();
     replacement.subscriptions[0].url = replacement_origin.subscription().url;
     fixture.reload(replacement).await;
+    let conflict = fixture.refresh(subscription.id, "new-spec").await;
+    assert_eq!(conflict.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        conflict.json::<Value>().await.unwrap()["error"].get("details"),
+        Some(&Value::Null)
+    );
+    assert_eq!(
+        fixture
+            .get(&format!("/api/v1/providers/{}", subscription.id))
+            .await["refreshing"],
+        false
+    );
     respond(socket, NEW).await;
     fixture.publish().await;
     assert_eq!(fixture.terminal(&accepted).await["status"], "failed");
@@ -900,7 +970,7 @@ async fn degraded_refresh_reports_userspace_commit_without_a_kernel_generation()
         display_user_agent: None,
         display_download: None,
     });
-    operation.accept();
+    operation.accept(subscription.id);
     operation.running();
     operation.finish(
         &subscription,
@@ -986,6 +1056,10 @@ async fn refresh_publishes_configured_xhttp_transport_in_node_catalog() {
 fn retained_bytes_charge_the_owned_route_and_error_json() {
     let bare = Provider::inline(0);
     let mut owned = bare.clone();
+    let operation = Uuid::new_v4().to_string();
+    let capacity = operation.capacity();
+    owned.refresh_operation_id = Some(operation);
+    assert_eq!(owned.retained_bytes(), bare.retained_bytes() + capacity);
     owned.user_agent = Some("u".repeat(80));
     owned.download = Some(json!({"route": "group", "group_id": "g".repeat(64)}));
     owned.last_error = Some(ProviderError {

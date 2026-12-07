@@ -120,7 +120,7 @@ impl SupervisorState {
                 result = self.fetches.join_next_with_id() => match result {
                     Some(Ok((task, completion))) => {
                         self.fetch_ids.remove(&task);
-                        self.flights.remove(&completion.authorized.subscription.id);
+                        self.take_flight(completion.authorized.subscription.id);
                         received += 1;
                         let FetchCompletion {
                             authorized,
@@ -154,7 +154,7 @@ impl SupervisorState {
                     }
                     Some(Err(error)) => {
                         if let Some(id) = self.fetch_ids.remove(&error.id()) {
-                            self.flights.remove(&id);
+                            self.take_flight(id);
                             requires_network.remove(&id);
                             self.fail_startup_load(id, "fetch_failed", None);
                         }
@@ -236,6 +236,8 @@ impl SupervisorState {
             error: None,
             rejection: None,
             fetch: None,
+            #[cfg(feature = "native-api")]
+            refresh: load.refresh,
         };
         Some(count)
     }

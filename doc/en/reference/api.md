@@ -605,7 +605,7 @@ Every event's JSON data contains `instance_id` and UTC `observed_at`:
 | `runtime.updated` | `href` |
 | `flow.updated` | `resource_id`, safe integer `revision`, `href` |
 | `flow.gap` | Nullable `resource_id`, `reason` (`buffer_overflow`, `evicted` or `recording_changed`), nullable decimal-string `dropped_records` |
-| `operation.updated` | `resource_id`, `status` (`queued`, `running`, `succeeded` or `failed`), `href` |
+| `operation.updated` | Operation `resource_id`, `status` (`queued`, `running`, `succeeded` or `failed`), `href`; provider refreshes also name the provider in `target_id` |
 | `generation.changed` | `previous_generation_id`, `generation_id` |
 
 `flow.updated` is an invalidation hint: fetch its `href` for the latest retained revision. Each live client queue keeps only the newest pending hint for a given flow, appended at its new sequence position. Revisions may jump, but delivered cursors remain ordered.
@@ -1167,6 +1167,8 @@ A refresh operation that fails on a rejected publication carries the same `detai
 `POST /providers/{id}/refresh` takes an empty body and optional `Idempotency-Key`, returning a 202 operation. Success requires actual revision-authorized runtime publication, not just fetch or cache write. Disconnecting HTTP does not cancel admitted work.
 
 A distinct concurrent refresh for the same provider returns 409, while retained same-key replay returns the original operation first. Disabled providers, or a runtime without a subscription owner (`can_refresh: false`), return `404 capability_not_supported`. Stopped or capacity-limited owners return 503.
+
+`refreshing` stays true while a refresh is queued, fetching, or awaiting publication. `refresh_operation_id` identifies a manual refresh; it is null for automatic refreshes and idle providers. The `inline` provider is always idle. A 409 conflict includes `details.operation_id` only for a manual refresh of the same provider revision. An existing list cursor still reads its frozen snapshot.
 
 The virtual `inline` provider is not refreshable or deletable. It groups static non-builtin nodes, whose `provider_id` is `inline`. Builtins retain null provider ownership.
 

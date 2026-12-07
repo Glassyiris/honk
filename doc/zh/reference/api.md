@@ -573,7 +573,7 @@ Last-Event-ID: <previous-opaque-cursor>
 | `runtime.updated` | `href` |
 | `flow.updated` | `resource_id`、安全整数 `revision`、`href` |
 | `flow.gap` | 可空的 `resource_id`、`reason`（`buffer_overflow`、`evicted` 或 `recording_changed`）、可空的十进制字符串 `dropped_records` |
-| `operation.updated` | `resource_id`、`status`（`queued`、`running`、`succeeded` 或 `failed`）、`href` |
+| `operation.updated` | 操作的 `resource_id`、`status`（`queued`、`running`、`succeeded` 或 `failed`）和 `href`；订阅刷新另用 `target_id` 标识订阅 |
 | `generation.changed` | `previous_generation_id`、`generation_id` |
 
 `flow.updated` 是一条失效通知：要用它的 `href` 去读最新的保留修订。每个客户端的实时队列只留同一流还没发出的最新通知，并按新事件的序号追加到队尾。修订号可以跳，但发送游标保持有序。
@@ -1066,6 +1066,8 @@ action 是 `upstream` 或 `requery` 时，`upstream` 是引擎实际使用的小
 因发布被拒而失败的 refresh 操作带同样的 `details.diagnostic_code`；拉取方面的 `stage`、`node` 和 `group_id` 只出现在 provider 的 `last_error` 里。列表的 `limit` 默认 100，范围 1–1000；快照上限是 8 份、30 秒、4 MiB，容量不足时返回 `503 snapshot_unavailable`，带 `Retry-After`。游标无法识别时同样返回 `410 snapshot_expired`；可识别但过滤器或 `limit` 不同的游标返回 `400 invalid_request`。
 
 订阅已启用、且 supervisor 正在运行时，才能向 refresh endpoint 发 POST。订阅已禁用，或没有挂接 supervisor（`can_refresh: false`）时，返回 `404 capability_not_supported`。同一个 provider 上不同的并发 refresh 返回 409；保留的幂等重放先于冲突检查。
+
+刷新在排队、下载或等待发布时，`refreshing` 均为 `true`。手动刷新的 `refresh_operation_id` 是操作 ID，自动刷新或空闲时为 `null`。`inline` 始终空闲。只有同一订阅修订正在手动刷新时，`409` 才包含 `details.operation_id`。已有游标仍读取原快照。
 
 `POST /providers/{id}/refresh` 要求空请求体，可以带 `Idempotency-Key`，返回 202 操作响应。
 
