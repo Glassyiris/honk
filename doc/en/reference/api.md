@@ -1137,6 +1137,8 @@ A page is `{providers,next_cursor}`. A provider has `id`, `name`, `kind` (`inlin
 
 Subscription rows include the last accepted `format` (`clash`, `sing_box`, `sip008`, `uri` or `records`, null until known) and the effective request `user_agent`, with listener-secret masking. Both fields are null for `inline`.
 
+`update_interval` is the configured subscription interval in seconds: `0` disables periodic updates; `inline` returns `null`.
+
 A list that cannot fit returns `503 snapshot_unavailable` with `Retry-After`. An unrecognised provider cursor returns `410 snapshot_expired`. A recognised cursor sent with different filters or a different `limit` returns `400 invalid_request`.
 
 Provider IDs match accepted `Node.provider_id` values. Subscriptions return their configured names and full URLs in `url_redacted`. The field name remains for compatibility.

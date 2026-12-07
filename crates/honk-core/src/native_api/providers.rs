@@ -42,6 +42,7 @@ pub(crate) struct Provider {
     url_redacted: Option<String>,
     format: Option<&'static str>,
     user_agent: Option<String>,
+    update_interval: Option<u64>,
     node_count: usize,
     updated_at: Option<String>,
     expires_at: Option<String>,
@@ -101,6 +102,7 @@ impl Provider {
             url_redacted: None,
             format: None,
             user_agent: None,
+            update_interval: None,
             node_count,
             updated_at: None,
             expires_at: None,
@@ -128,6 +130,7 @@ impl Provider {
             user_agent: Some(
                 crate::subscription::effective_subscription_user_agent(subscription).to_owned(),
             ),
+            update_interval: Some(subscription.update_interval),
             node_count,
             updated_at: load.updated_at.map(timestamp),
             expires_at: load

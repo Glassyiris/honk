@@ -10237,6 +10237,7 @@ components:
         - url_redacted
         - format
         - user_agent
+        - update_interval
         - node_count
         - updated_at
         - expires_at
@@ -10269,6 +10270,10 @@ components:
         user_agent:
           type: [string, 'null']
           description: Effective subscription User-Agent with listener secrets masked. Null for inline nodes.
+        update_interval:
+          type: [integer, 'null']
+          minimum: 0
+          description: Configured subscription update interval in seconds. Zero disables periodic updates; null for inline nodes.
         node_count:
           $ref: '#/components/schemas/SafeUInt'
         updated_at:

@@ -42,7 +42,7 @@ async fn provider_get_is_safe_pure_and_counts_accepted_provenance_not_display_na
     };
     let fixture = Fixture::start(config, None, Some(OLD), &mut origin).await;
     let inline = fixture.get("/api/v1/providers/inline").await;
-    for key in ["format", "user_agent"] {
+    for key in ["format", "user_agent", "update_interval"] {
         assert_eq!(inline.get(key), Some(&Value::Null));
     }
     for _ in 0..3 {
@@ -51,6 +51,7 @@ async fn provider_get_is_safe_pure_and_counts_accepted_provenance_not_display_na
             .get(&format!("/api/v1/providers/{}", subscription.id))
             .await;
         assert_eq!(detail["node_count"], 1);
+        assert_eq!(detail["update_interval"], 0);
         assert_eq!(detail["format"], "uri");
         assert_eq!(
             detail["user_agent"],
@@ -250,6 +251,7 @@ async fn refresh_replays_before_busy_and_success_waits_for_real_runtime_publicat
     let terminal = fixture.terminal(&accepted).await;
     assert_eq!(terminal["status"], "succeeded");
     assert_eq!(terminal["result"]["node_count"], 1);
+    assert_eq!(terminal["result"]["update_interval"], 0);
     assert_eq!(terminal["result"]["url_redacted"], subscription.url);
     assert_eq!(terminal["result"]["name"], subscription.name);
     assert!(

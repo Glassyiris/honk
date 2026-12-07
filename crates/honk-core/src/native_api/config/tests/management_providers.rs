@@ -342,7 +342,7 @@ async fn managed_provider_options_are_advertised_validated_and_written() {
             .unwrap()
             .contains("optioned")
     );
-    created(
+    let provider = created(
         fixture
             .request(Method::POST, PROVIDERS)
             .json(&json!({
@@ -358,6 +358,11 @@ async fn managed_provider_options_are_advertised_validated_and_written() {
         "providers",
     )
     .await;
+    assert_eq!(provider["update_interval"], 3600);
+    let path = format!(
+        "/api/v1/x-honk/providers/{}",
+        provider["id"].as_str().unwrap()
+    );
     let main = std::fs::read_to_string(fixture.path("main.dae")).unwrap();
     assert!(
         main.contains(
@@ -365,6 +370,14 @@ async fn managed_provider_options_are_advertised_validated_and_written() {
         ),
         "{main}"
     );
+    let updated = ok(fixture
+        .request(Method::PATCH, &path)
+        .json(&json!({"update_interval": 0}))
+        .send()
+        .await
+        .unwrap())
+    .await;
+    assert_eq!(updated["provider"]["update_interval"], 0);
     fixture.shutdown().await;
 }
 

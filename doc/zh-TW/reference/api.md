@@ -1045,6 +1045,8 @@ action 是 `upstream` 或 `requery` 時，`upstream` 是引擎實際使用的小
 
 訂閱列的 `format` 是上次接受的內容格式（`clash`、`sing_box`、`sip008`、`uri` 或 `records`），尚未識別時為 `null`。`user_agent` 是實際請求使用的 UA，顯示時遮蔽監聽密鑰。`inline` 的這兩個欄位皆為 `null`。
 
+`update_interval` 是設定的訂閱更新間隔，單位為秒。`0` 表示不定期更新，`inline` 回傳 `null`。
+
 訂閱物件帶的是設定中的名稱，`url_redacted` 回傳完整 URL；欄位名是為了相容用戶端才保留的。GET 與成功操作的結果使用同一種表示。
 
 `traffic` 與 `expires_at` 來自 provider 的 `subscription-userinfo` 回應 header；沒有這個 header 時為 null。設定名稱如果和舊的 `provider-<id>` 標籤相同，那只是一般名稱，不當 ID 別名。從未載入、正在等待載入，或已停用又沒有快取時，狀態為 `stale`，節點數為零，時間與錯誤都是 null。
