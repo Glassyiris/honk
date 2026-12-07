@@ -176,13 +176,17 @@ impl Provider {
                     .fetch
                     .as_ref()
                     .map(|failure| {
-                        json!({
+                        let mut details = json!({
                             "stage": failure.stage,
                             "node": failure.via.as_ref().map(|via| &via.node),
                             "group_id": failure.via.as_ref()
                                 .and_then(|via| via.group.as_deref())
                                 .and_then(&group_id),
-                        })
+                        });
+                        if let Some(fact) = failure.socket_error {
+                            details["socket_error"] = json!(fact);
+                        }
+                        details
                     })
                     .or_else(|| rejection_details(load.rejection)),
             }),
@@ -655,7 +659,10 @@ impl RefreshReport for RefreshOperation {
                     code,
                     error_message(code)
                         .unwrap_or("Provider refresh did not complete successfully."),
-                    None,
+                    load.fetch.as_ref().and_then(|f| {
+                        f.socket_error
+                            .map(|fact| json!({"stage": f.stage, "socket_error": fact}))
+                    }),
                 );
             }
         }

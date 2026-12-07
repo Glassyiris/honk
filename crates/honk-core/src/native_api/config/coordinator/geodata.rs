@@ -45,6 +45,20 @@ struct PreparedGeodata {
     assets: Vec<InstalledAsset>,
 }
 
+struct UpdateFailure {
+    details: Value,
+    socket_error: Option<honk_outbound::socket_error::PhysicalSocketError>,
+}
+
+impl From<Value> for UpdateFailure {
+    fn from(details: Value) -> Self {
+        Self {
+            details,
+            socket_error: None,
+        }
+    }
+}
+
 fn failure(
     stage: &'static str,
     writes: impl IntoIterator<Item = impl std::borrow::Borrow<AssetWrite>>,
@@ -93,7 +107,13 @@ impl Worker {
                     self.reloaded(id);
                 }
             }
-            Err(details) => {
+            Err(UpdateFailure {
+                mut details,
+                socket_error,
+            }) => {
+                if let Some(fact) = socket_error {
+                    details["socket_error"] = json!(fact);
+                }
                 let checksum = plan.sources.is_some()
                     && details["stage"]
                         .as_str()
@@ -107,10 +127,13 @@ impl Worker {
                     tracing::warn!(%details, "geodata update failed");
                 }
                 if let Some(sources) = &plan.sources {
-                    sources.record(Err(details["stage"]
-                        .as_str()
-                        .unwrap_or("activation_failed")
-                        .to_owned()));
+                    sources.record(Err((
+                        details["stage"]
+                            .as_str()
+                            .unwrap_or("activation_failed")
+                            .to_owned(),
+                        socket_error,
+                    )));
                 }
                 if activated {
                     self.failed(
@@ -138,7 +161,7 @@ impl Worker {
         plan: &GeoUpdatePlan,
         cancel: watch::Sender<bool>,
         activated: &mut bool,
-    ) -> Result<geodata::GeoData, Value> {
+    ) -> Result<geodata::GeoData, UpdateFailure> {
         let writes = unwritten(&plan.assets);
         let active = self.active.read().await.clone();
         let accepted = self
@@ -156,7 +179,7 @@ impl Worker {
                 .0
                 != plan.assets
         {
-            return Err(failure("revision_conflict", &writes));
+            return Err(failure("revision_conflict", &writes).into());
         }
         let mut downloads = Vec::with_capacity(plan.assets.len());
         let mut fetched = Vec::with_capacity(plan.assets.len());
@@ -178,10 +201,10 @@ impl Worker {
             let result = tokio::select! {
                 biased;
                 _ = stopping.wait_for(|stopped| *stopped) => {
-                    return Err(failure("coordinator_stopped", &writes));
+                    return Err(failure("coordinator_stopped", &writes).into());
                 }
                 _ = cancelled.wait_for(|cancel| *cancel) => {
-                    return Err(failure("download_cancelled", &writes));
+                    return Err(failure("download_cancelled", &writes).into());
                 }
                 result = geodata::fetch(
                     asset.kind,
@@ -197,7 +220,10 @@ impl Worker {
                 if let Some(status) = error.status {
                     details["http_status"] = json!(status);
                 }
-                details
+                UpdateFailure {
+                    details,
+                    socket_error: error.socket_error,
+                }
             })?;
             downloads.push(DownloadedAsset {
                 original: asset.clone(),
@@ -290,7 +316,7 @@ impl Worker {
                 prepared.iter().map(|asset| &asset.receipt),
             );
             details["committed"] = json!(true);
-            return Err(details);
+            return Err(details.into());
         }
         if let Some(sources) = &plan.sources {
             let replaced = plan

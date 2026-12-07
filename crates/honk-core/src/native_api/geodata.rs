@@ -475,14 +475,14 @@ pub(super) async fn schedule(state: Arc<NativeState>, mut stop: watch::Receiver<
                         if queue(&state, reservation).await {
                             sources.postpone();
                         } else {
-                            sources.record(Err("update_unavailable".into()));
+                            sources.record(Err(("update_unavailable".into(), None)));
                         }
                     }
                     Err(error) => {
                         if error.into_response().status() == StatusCode::CONFLICT {
                             sources.postpone();
                         } else {
-                            sources.record(Err("update_unavailable".into()));
+                            sources.record(Err(("update_unavailable".into(), None)));
                         }
                     }
                 }
@@ -505,11 +505,26 @@ fn unsupported() -> ApiError {
 pub(crate) struct Failure {
     pub(crate) code: &'static str,
     pub(crate) status: Option<u16>,
+    pub(crate) socket_error: Option<honk_outbound::socket_error::PhysicalSocketError>,
 }
 
 impl From<&'static str> for Failure {
     fn from(code: &'static str) -> Self {
-        Self { code, status: None }
+        Self {
+            code,
+            status: None,
+            socket_error: None,
+        }
+    }
+}
+
+impl From<crate::marked_http::Error> for Failure {
+    fn from(error: crate::marked_http::Error) -> Self {
+        Self {
+            code: error.stage,
+            status: None,
+            socket_error: error.socket_error(),
+        }
     }
 }
 
@@ -577,7 +592,7 @@ pub(crate) async fn fetch(
                 Err(error) => {
                     last = Failure {
                         code: "checksum_unavailable",
-                        status: error.status,
+                        ..error
                     };
                     continue;
                 }
@@ -659,8 +674,8 @@ async fn exchange(
             .await
             .map(|(reply, group, _)| (reply, group))
             .map_err(|failed| match failed {
-                Failed::Route(_) => "group_unavailable",
-                Failed::Stage(stage, _) => stage,
+                Failed::Route(_) => Failure::from("group_unavailable"),
+                Failed::Stage(error, _) => Failure::from(error),
             })?,
     };
     match reply.status {
@@ -668,6 +683,7 @@ async fn exchange(
         status => Err(Failure {
             code: download_route::status_stage(status),
             status: Some(status.as_u16()),
+            socket_error: None,
         }),
     }
 }

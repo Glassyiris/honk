@@ -818,11 +818,48 @@ fn failed_fetch(config: &Config, fetch: Option<FetchFailure>) -> Value {
     .unwrap()
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn download_through_environment_proxy_reports_only_its_physical_ip() {
+    const CHILD: &str = "HONK_PROVIDER_SOCKET_ERROR_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "native_api::providers::tests::download_through_environment_proxy_reports_only_its_physical_ip", "--nocapture"])
+            .env(CHILD, "1").env("HTTP_PROXY", "http://255.255.255.255:43219")
+            .env_remove("http_proxy").env_remove("NO_PROXY").env_remove("no_proxy").output().unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    let subscription = Subscription {
+        name: "provider".into(),
+        url: "http://origin.invalid/secret-token".into(),
+        download_detour: "direct".into(),
+        ..Default::default()
+    };
+    let err = crate::subscription::SubscriptionManager::new()
+        .unwrap()
+        .fetch(&subscription)
+        .await
+        .unwrap_err();
+    let fetch = crate::subscription::failure_stage(&err).unwrap();
+    let row = failed_fetch(&Config::default(), Some(fetch));
+    assert_eq!(
+        row["last_error"]["details"],
+        json!({"stage":"connection_failed","node":null,"group_id":null,"socket_error":{"dialed_ip":"255.255.255.255","os_error":"network_unreachable"}})
+    );
+}
+
 #[test]
 fn a_failed_fetch_names_its_stage_node_and_group_without_changing_the_code() {
     let config = Config::default();
     let through = |node: &str, group: Option<&str>| FetchFailure {
         stage: "connection_failed",
+        socket_error: None,
         via: Some(Via {
             node: node.into(),
             group: group.map(str::to_owned),
@@ -844,6 +881,7 @@ fn a_failed_fetch_names_its_stage_node_and_group_without_changing_the_code() {
     }
     let direct = FetchFailure {
         stage: "download_timeout",
+        socket_error: None,
         via: None,
     };
     assert_eq!(
@@ -852,6 +890,7 @@ fn a_failed_fetch_names_its_stage_node_and_group_without_changing_the_code() {
     );
     let parse = FetchFailure {
         stage: "parse_failed",
+        socket_error: None,
         via: None,
     };
     assert_eq!(
@@ -871,6 +910,7 @@ fn a_failed_fetch_masks_listener_values_in_the_node_name() {
     config.experimental.native_api.secret = "native-listener-token".into();
     let fetch = FetchFailure {
         stage: "connection_failed",
+        socket_error: None,
         via: Some(Via {
             node: "node-native-listener-token".into(),
             group: None,

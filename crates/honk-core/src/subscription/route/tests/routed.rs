@@ -442,9 +442,15 @@ async fn a_refused_score_admission_leaves_no_usable_node() {
 fn a_failed_download_settles_as_failure_not_cancellation() {
     use crate::download_route::settlement;
     use honk_outbound::group::ScoreOutcome;
-    assert_eq!(settlement(&Err("connection_failed")), ScoreOutcome::Other);
-    assert_eq!(settlement(&Err("tls_failed")), ScoreOutcome::Other);
-    assert_eq!(settlement(&Err("download_timeout")), ScoreOutcome::Timeout);
+    assert_eq!(
+        settlement(&Err("connection_failed".into())),
+        ScoreOutcome::Other
+    );
+    assert_eq!(settlement(&Err("tls_failed".into())), ScoreOutcome::Other);
+    assert_eq!(
+        settlement(&Err("download_timeout".into())),
+        ScoreOutcome::Timeout
+    );
 }
 
 /// A forced group's host is never looked up through the system resolver when

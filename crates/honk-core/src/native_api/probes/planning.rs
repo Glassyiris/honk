@@ -243,6 +243,7 @@ fn plan(
                     latency_ms: None,
                     health_updated: false,
                     error: Some(unavailable.unwrap_or("not_started")),
+                    socket_error: None,
                     observed_at: timestamp(SystemTime::now()),
                 });
                 if let Some(node) = leaf.filter(|_| unavailable.is_none()) {

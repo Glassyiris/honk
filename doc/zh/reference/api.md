@@ -890,6 +890,8 @@ HTTP 用配置里的检查 URL，不跟随重定向。DNS 执行真实的 UDP �
 
 对 `direct`、`block` 节点做 `tcp_connect`、以[链式节点](./nodes.md#链式节点)为目标做 `tcp_connect`，或对不支持 UDP 的节点做 UDP 探测，会在这项测量开始之前返回 `422 unsupported_value`。对组做 `tcp_connect` 探测时，其他成员照常测量；链式节点成员结果行的 `state` 为 `unavailable`，`error` 为 `no_node_address`，因为链式节点没有自己的服务端地址。
 
+探测结果行包含 `socket_error`，通常为 `null`。若错误为 `probe_failed`，该字段可能包含 `dialed_ip`（实际首跳的规范 IP 地址）和 `os_error`（`permission_denied`、`network_unreachable` 或 `host_unreachable`）。订阅和地理数据下载失败时，错误详情也可包含同一对象。使用环境代理时记录的是代理 IP；该诊断不含 URL 主机名、端口或原始系统错误文本。
+
 原生接口的链式 HTTP 探测（`cold` 和 `warm`）及带长度帧的 TCP DNS 探测，每次测量都新建受清理守卫管理的私有链运行时和各实体跳的私有运行时。它们共用该代和进程的拨号额度，以及 VLESS 载体额度。探测不借用业务会话，也不会向业务池写入会话。准备时用任务捕获的 DNS 代分别固定探测目标 IP 和实体入口服务器 IP。后续跳的服务器域名仍交给前一跳解析。
 
 上传或分离下载服务器的 hosts 别名按[别名目标的节点域名规则](./dns.md#节点服务器域名)解析。即使检查 URL 使用相同域名，也仍按探测目的地的 DNS 策略解析，两者不共用别名结果。如果目的地没有所请求 IP 地址族的地址，探测不会查询上传或下载服务器的域名。

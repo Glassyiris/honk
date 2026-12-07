@@ -817,6 +817,7 @@ async fn shutdown_preserves_a_completed_http_failure() {
         Some(FetchFailure {
             stage: "http_status_rejected",
             via: None,
+            socket_error: None,
         })
     );
 }

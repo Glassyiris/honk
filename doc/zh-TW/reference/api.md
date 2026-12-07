@@ -884,6 +884,8 @@ HTTP 使用設定中的檢查 URL，不跟隨重新導向。DNS 執行真實的 
 
 對 `direct`、`block` 節點做 `tcp_connect`、以[鏈式節點](./nodes.md#鏈式節點)為目標做 `tcp_connect`，或對不支援 UDP 的節點做 UDP 探測，會在這項測量開始之前回傳 `422 unsupported_value`。對群組做 `tcp_connect` 探測時，其他成員照常測量；鏈式節點成員結果列的 `state` 為 `unavailable`，`error` 為 `no_node_address`，因為鏈式節點沒有自己的伺服器位址。
 
+探測結果列包含 `socket_error`，通常為 `null`。若錯誤為 `probe_failed`，此欄位可能包含 `dialed_ip`（實際第一跳的正規 IP 位址）和 `os_error`（`permission_denied`、`network_unreachable` 或 `host_unreachable`）。訂閱與地理資料下載失敗時，錯誤詳細資料也可包含相同物件。使用環境代理伺服器時記錄的是代理伺服器的 IP；此診斷不含 URL 主機名稱、連接埠或原始系統錯誤訊息。
+
 原生介面的鏈式 HTTP 探測（`cold` 和 `warm`）及採用長度訊框的 TCP DNS 探測，每次測量都會建立由清理守衛管理的私有鏈執行環境和各實體跳的私有執行環境。它們共用當代與行程的撥號額度，以及 VLESS 載體額度。探測不借用業務工作階段，也不會將工作階段放入業務連線池。準備時會用任務擷取的 DNS 世代分別固定探測目標 IP 和實體入口伺服器 IP。後續跳的伺服器網域名稱仍由前一跳解析。
 
 上傳或分流下載伺服器的 hosts 別名會依[別名目標的節點網域規則](./dns.md#節點伺服器網域)解析。即使檢查 URL 使用相同網域，仍依探測目的地的 DNS 原則解析，兩者不共用別名結果。如果目的地沒有所要求 IP 位址族的位址，探測不會查詢上傳或下載伺服器的網域。

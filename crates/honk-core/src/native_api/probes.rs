@@ -13,6 +13,7 @@ use honk_outbound::{
     },
     group::{GroupManager, GroupMember, SelectionNetwork},
     runtime::OutboundRuntimeRegistry,
+    socket_error::PhysicalSocketError,
 };
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -187,6 +188,7 @@ struct ResultRow {
     latency_ms: Option<f64>,
     health_updated: bool,
     error: Option<&'static str>,
+    socket_error: Option<PhysicalSocketError>,
     observed_at: String,
 }
 struct Job {

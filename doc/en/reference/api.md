@@ -955,6 +955,8 @@ Whoever can write the configuration or control subscription content decides thos
 
 A node-targeted `tcp_connect` probe of `direct`, `block`, or a [proxy chain](./nodes.md#proxy-chains) returns `422 unsupported_value` before measuring. A UDP probe of a node without UDP returns the same error. A group's `tcp_connect` probe still measures its other members. A chain member has `state` `unavailable` and `error` `no_node_address` because the chain has no server endpoint of its own.
 
+Probe rows include `socket_error`, normally `null`. On `probe_failed` it may contain `dialed_ip` (the canonical first-hop IP) and `os_error` (`permission_denied`, `network_unreachable`, or `host_unreachable`). Provider and geodata download failures include the same object in error details when known. An environment proxy is the physical peer when used; the URL host, port and raw OS message are not part of this diagnostic.
+
 Native HTTP and framed TCP DNS probes of a chain use private runtimes for both the chain and its physical hops. They share the generation and process dial limits and applicable VLESS carrier budget, without borrowing or populating live sessions. The captured DNS configuration pins the entry server address separately from the configured probe destination. Later hop hostnames are passed to the preceding proxy. The operation joins private runtime cleanup, including after cancellation or expiry.
 
 A hosts alias for an upload or split-download peer follows [the alias target's node-host policy](./dns.md#node-server-hosts). A check URL with the same hostname still uses the probe destination's DNS policy; the two lookups do not share an alias result. If the destination has no address in the requested IP family, the probe does not look up either physical peer.

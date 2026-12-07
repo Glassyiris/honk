@@ -7898,6 +7898,9 @@ components:
           type:
             - object
             - 'null'
+          properties:
+            socket_error:
+              $ref: '#/components/schemas/HonkSocketError'
       description: Safe structured error; never raw engine output.
     ApiError:
       allOf:
@@ -11812,6 +11815,7 @@ components:
         - latency_ms
         - health_updated
         - error
+        - socket_error
         - observed_at
       properties:
         member_id:
@@ -11855,6 +11859,11 @@ components:
           type:
             - string
             - 'null'
+        socket_error:
+          description: Physical first-hop socket failure when known; null otherwise.
+          oneOf:
+            - type: 'null'
+            - $ref: '#/components/schemas/HonkSocketError'
         observed_at:
           $ref: '#/components/schemas/Timestamp'
       allOf:
@@ -13344,6 +13353,16 @@ components:
       type: string
       description: '`*` or a comma-separated list of entity tags, strong or weak (W/ prefix), as RFC 9110 §8.8.3 and §13.1.1 define. An entity tag contains no space, tab or inner double quote. Empty list elements are ignored, as §5.6.1.2 requires of recipients.'
       pattern: ^(\*|((W/)?"[!#-~\u0080-\u00ff]*")?([ \t]*,[ \t]*((W/)?"[!#-~\u0080-\u00ff]*")?)*)$
+    HonkSocketError:
+      type: object
+      additionalProperties: false
+      required: [dialed_ip, os_error]
+      properties:
+        dialed_ip:
+          $ref: '#/components/schemas/IpAddress'
+        os_error:
+          type: string
+          enum: [permission_denied, network_unreachable, host_unreachable]
     IpAddress:
       description: An IPv4 or IPv6 address. Validators must enforce the ipv4 and ipv6 formats; without format assertion, either branch accepts any string.
       anyOf:

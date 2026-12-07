@@ -30,6 +30,7 @@ async fn a_failed_routed_download_names_the_node_and_group() {
         failure_stage(&error),
         Some(FetchFailure {
             stage: "connection_failed",
+            socket_error: None,
             via: Some(Via {
                 node: "tunnel".into(),
                 group: Some("proxy".into()),
@@ -63,6 +64,7 @@ async fn a_failed_direct_download_names_no_node() {
         failure_stage(&error),
         Some(FetchFailure {
             stage: "connection_failed",
+            socket_error: None,
             via: None,
         })
     );
@@ -102,7 +104,11 @@ async fn a_rejected_status_is_staged_with_the_node_it_went_through() {
             assert!(error.to_string().contains(&status[..3]), "{error}");
             assert_eq!(
                 failure_stage(&error),
-                Some(FetchFailure { stage, via }),
+                Some(FetchFailure {
+                    stage,
+                    via,
+                    socket_error: None
+                }),
                 "{status} via {detour:?} {rules}"
             );
         }
@@ -134,6 +140,7 @@ async fn a_direct_connection_refusal_is_staged_and_an_invalid_url_is_not() {
         failure_stage(&error),
         Some(FetchFailure {
             stage: "connection_failed",
+            socket_error: None,
             via: None,
         })
     );
@@ -195,6 +202,7 @@ async fn an_unusable_body_is_a_parse_failure_not_a_download_failure() {
             failure_stage(&error),
             Some(FetchFailure {
                 stage: "parse_failed",
+                socket_error: None,
                 via: None,
             }),
             "{error:#}"
@@ -237,6 +245,7 @@ async fn the_supervisor_records_where_a_fetch_failed() {
         load.fetch,
         Some(FetchFailure {
             stage: "connection_failed",
+            socket_error: None,
             via: Some(Via {
                 node: "tunnel".into(),
                 group: Some("proxy".into()),

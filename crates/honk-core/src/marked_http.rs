@@ -38,6 +38,12 @@ impl Error {
         }
     }
 
+    pub(crate) fn socket_error(&self) -> Option<honk_outbound::socket_error::PhysicalSocketError> {
+        self.source
+            .as_ref()
+            .and_then(|e| honk_outbound::socket_error::PhysicalSocketError::extract(e.as_ref()))
+    }
+
     fn timeout() -> Self {
         Self::caused(
             "download_timeout",

@@ -116,6 +116,7 @@ pub(super) async fn execute(
             row.latency_ms = sample.map(|sample| sample.latency.as_secs_f64() * 1000.0);
             row.warmth = warmth;
             row.error = error;
+            row.socket_error = outcome.socket_error;
             row.observed_at = timestamp(observed_at);
         }
     }
@@ -150,6 +151,7 @@ pub(super) struct AttemptOutcome {
     pub(super) sample: Option<ProbeMeasurement>,
     pub(super) completed: bool,
     pub(super) error: Option<&'static str>,
+    socket_error: Option<PhysicalSocketError>,
     pub(super) observed_at: SystemTime,
     pub(super) cleanup: Result<(), honk_outbound::runtime::RuntimeCleanupError>,
 }
@@ -164,6 +166,7 @@ impl AttemptOutcome {
                 sample: Some(sample),
                 completed: true,
                 error: None,
+                socket_error: None,
                 observed_at: sample.observed_at,
                 cleanup: Ok(()),
             },
@@ -188,6 +191,9 @@ impl AttemptOutcome {
                     sample: None,
                     completed: reason == "probe_failed",
                     error: Some(reason),
+                    socket_error: (reason == "probe_failed")
+                        .then(|| PhysicalSocketError::extract(error.as_ref()))
+                        .flatten(),
                     observed_at: SystemTime::now(),
                     cleanup: Ok(()),
                 }
@@ -199,6 +205,7 @@ impl AttemptOutcome {
             sample: None,
             completed: false,
             error: Some("local_refusal"),
+            socket_error: None,
             observed_at: SystemTime::now(),
             cleanup: Ok(()),
         }
@@ -347,6 +354,7 @@ mod tests {
             let outcome = AttemptOutcome::completed(Err(error), Instant::now(), &receiver);
             assert!(!outcome.completed);
             assert_eq!(outcome.error, Some("local_refusal"));
+            assert_eq!(outcome.socket_error, None);
         }
     }
 

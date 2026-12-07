@@ -33,6 +33,7 @@ pub(crate) struct DownloadFailed {
     subscription: String,
     stage: &'static str,
     via: Option<Via>,
+    socket_error: Option<honk_outbound::socket_error::PhysicalSocketError>,
     status: Option<http::StatusCode>,
     /// The io error behind a direct failure. Only its own text is kept: the
     /// error types around a request name its URL, which carries the token.
@@ -45,6 +46,7 @@ impl DownloadFailed {
             subscription: subscription.name.clone(),
             stage,
             via,
+            socket_error: None,
             status: None,
             cause: None,
         }
@@ -76,6 +78,7 @@ impl std::fmt::Display for DownloadFailed {
             via,
             status,
             cause,
+            ..
         } = self;
         match *stage {
             "asset_too_large" => {
@@ -118,6 +121,7 @@ impl std::error::Error for DownloadFailed {}
 pub(crate) struct FetchFailure {
     pub(crate) stage: &'static str,
     pub(crate) via: Option<Via>,
+    pub(crate) socket_error: Option<honk_outbound::socket_error::PhysicalSocketError>,
 }
 
 /// The stage a failed fetch stopped at: a download stage, or `parse_failed`
@@ -129,6 +133,7 @@ pub(crate) fn failure_stage(error: &anyhow::Error) -> Option<FetchFailure> {
         return Some(FetchFailure {
             stage: failed.stage,
             via: failed.via.clone(),
+            socket_error: failed.socket_error,
         });
     }
     error
@@ -136,6 +141,7 @@ pub(crate) fn failure_stage(error: &anyhow::Error) -> Option<FetchFailure> {
         .map(|_| FetchFailure {
             stage: "parse_failed",
             via: None,
+            socket_error: None,
         })
 }
 
@@ -182,13 +188,18 @@ impl Hop<'_> {
                             marked_http::read(response, wants_body, deadline.into(), max_bytes)
                                 .await
                                 .map(|reply| (reply, None))
-                                .map_err(|error| {
-                                    DownloadFailed::new(subscription, error.stage, None)
+                                .map_err(|error| DownloadFailed {
+                                    socket_error: error.socket_error(),
+                                    ..DownloadFailed::new(subscription, error.stage, None)
                                 })
                         }
                         Err(error) => match direct_stage(&error) {
                             Some((stage, cause)) => Err(DownloadFailed {
                                 cause,
+                                socket_error:
+                                    honk_outbound::socket_error::PhysicalSocketError::extract(
+                                        error.as_ref(),
+                                    ),
                                 ..DownloadFailed::new(subscription, stage, None)
                             }),
                             None => return Err(error),
@@ -217,9 +228,10 @@ impl Hop<'_> {
                     .await;
                 match fetched {
                     Ok((reply, _, via)) => Ok((reply, via)),
-                    Err(Failed::Stage(stage, via)) => {
-                        Err(DownloadFailed::new(subscription, stage, via))
-                    }
+                    Err(Failed::Stage(error, via)) => Err(DownloadFailed {
+                        socket_error: error.socket_error(),
+                        ..DownloadFailed::new(subscription, error.stage, via)
+                    }),
                     Err(Failed::Route(error)) => {
                         return Err(match error.downcast_ref::<NoUsableNode>() {
                             Some(unusable) => anyhow::Error::new(RouteUnavailable {
