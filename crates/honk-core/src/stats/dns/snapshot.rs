@@ -1,10 +1,12 @@
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[cfg_attr(
-    all(not(test), not(feature = "dns-bench"), not(feature = "clash-api")),
-    expect(
-        dead_code,
-        reason = "DNS statistics are exposed only with the Clash API"
-    )
+    not(any(
+        test,
+        feature = "dns-bench",
+        feature = "clash-api",
+        feature = "native-api"
+    )),
+    expect(dead_code, reason = "DNS statistics need an API or benchmark consumer")
 )]
 pub(crate) struct DnsStatsSnapshot {
     pub(crate) cache_hit: u64,
@@ -39,7 +41,7 @@ pub(crate) struct DnsStatsSnapshot {
 }
 
 impl DnsStatsSnapshot {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "native-api"))]
     pub(crate) const fn delta(self, earlier: Self) -> Self {
         Self {
             cache_hit: self.cache_hit.saturating_sub(earlier.cache_hit),

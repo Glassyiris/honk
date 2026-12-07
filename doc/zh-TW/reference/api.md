@@ -817,8 +817,9 @@ JSON 轉義會讓修訂比原始檔本身更大。單一修訂的 JSON 超過 16
 | `provider_edit` | `available` |
 | `runtime_usage` | `available, retention_days` |
 | `runtime_mode` | `available, writable` |
+| `dns_stats` | `available` |
 
-已放行的探索回應在 `links.x-honk` 列出這 8 個連結。以下路徑皆相對於 `/api/v1/x-honk`。
+已放行的探索回應在 `links.x-honk` 列出這些連結。以下路徑皆相對於 `/api/v1/x-honk`。
 
 - `GET /config/export?kind=portable`（預設）合併已接受的來源，移除監聽密鑰宣告並遮蔽受保護的副本。省略密鑰宣告時，檔案以 `# listener secrets omitted` 開頭。`kind=archive` 在檔案模式保留來源宣告，在 DB 模式還原已儲存且生效的監聽密鑰。封存檔含有生效或曾被覆寫的監聽密鑰時，需要有效的 Bearer 憑證或密碼工作階段，匿名 loopback 會收到 `403 permission_denied`。兩種格式都回傳 `text/plain; charset=utf-8`、依實際回應位元組計算的強 ETag 及 `Cache-Control: no-store`。`Content-Disposition` 附件名稱在 DB 修訂已記錄時是 `honk-r<n>.dae`，其餘情況為 `honk.dae`。
 - `POST /config/import` 用於資料庫模式，要求可寫。它接受嚴格 JSON `{"replace":bool}`，必須帶 `Idempotency-Key`。它會重新讀取 `-c` 來源樹，透過 reload 操作記錄成 origin 為 `import` 的新修訂。因為啟動過程總會記錄修訂 1，這裡必須提交 `replace:true`，其他請求回傳 `409 state_conflict`。憑證副本在刪除後還有殘留時回傳 `422 unsupported_value`。來源樹必須保持入口路徑、listener secret、`native_api` 設定與 `data_dir` 不變，否則回傳 403。
@@ -826,6 +827,7 @@ JSON 轉義會讓修訂比原始檔本身更大。單一修訂的 JSON 超過 16
 - `GET /config/revisions/{number}` 在該修訂的中繼資料中增加 `files:[{path,parent,sha256,content}]`。檔案的 `parent` 是父檔案從 0 開始的索引，主檔案為 `null`。回應會遮蔽監聽密鑰。`PATCH` 接受 `{"name":"備份"}` 或 `{"name":null}`。名稱長 1–128 個字元，不含控制字元。成功後回傳更新的中繼資料，修訂編號與 head 維持原值。
 - `POST /config/revisions/{n}/activate` 用於資料庫模式，要求可寫。它接受空內容或 `{}`，`Idempotency-Key` 可選。它會驗證並啟用修訂 `n`，再記錄成 origin 為 `activate` 的新修訂。`store.recorded` 為 true 時，啟用目前修訂不會產生變更。未知的 `n` 回傳 `404 resource_not_found`。
 - `PATCH /providers/{provider_id}` 編輯主檔案的 HTTP(S) 訂閱。請至少提交 `name`、`user_agent`、`route`、`update_interval`（秒）或 `cache` 中的一項。`user_agent:null` 還原設定的預設值；`route:null` 移除下載路由覆寫，恢復繼承 `assets.route`。抓取身分變更時可能更換 provider ID，並清空節點或從快取還原。請以 `200 {provider,nodes_cleared}` 回應中的 `provider.id` 與 `nodes_cleared` 為準。重新命名會保留其他來源中 `subtag(...)` 參照的原文。
+- `GET /dns/stats` 回傳 `{counter_since,observed_at,counters}`。這 27 個十進位字串統計目前原生 API 執行個體建立以來整個行程的 DNS 事件，不依賴 DNS 日誌，重新載入設定不會歸零。
 - `GET /runtime/usage` 讀取狀態資料庫保留 90 天的 UTC 每小時流量。`granularity` 為 `hour` 或 `day`（預設）。按日查詢時，依每小時區間起點在 `tz_offset_minutes`（−840 至 840，預設 0）下的日期，加總整個區間。每筆含 `bucket_start`、`date`（依小時查詢時為 `null`），以及十進位字串 `upload_bytes`、`download_bytes`。用量儲存服務無法使用時回傳 `404 capability_not_supported`。未啟動 `NativeServer` 的嵌入端需定時呼叫 `sample_usage_now()`，關閉時等候 `flush_usage()` 完成。
 - `GET /nodes/{node_id}/share-link` 為可無損表示的單跳代理節點回傳 `{link}`。內建節點、鏈式節點或明文 Trojan 等無法無損還原的設定回傳 `422 unsupported_value`。顯示名稱會遮蔽監聽密鑰。若連結仍含受保護的監聽密鑰，回傳 `403 permission_denied`。
 - `GET` 與 `PUT /runtime/mode` 讀寫目前模式與目標。[模式與資料面生命週期](#連線關閉模式與資料面生命週期)
@@ -1725,7 +1727,7 @@ B = { businessStarts, sources: { cold, periodic, recovery }, trialStarts,
 
 ### DNS 欄位
 
-全部 `dns` 欄位都是行程生命週期 `u64` 事件計數器，由使用中與退役 generation 共用，reload 不會歸零。各欄位獨立取樣，單次快照不保證跨計數器一致。這些總數由 Clash `/stats` 暴露，原生 DNS 診斷或歷史 API 不提供。
+全部 `dns` 欄位都是行程生命週期 `u64` 事件計數器，由使用中與退役 generation 共用，reload 不會歸零。各欄位獨立取樣，單次快照不保證跨計數器一致。Clash `/stats` 提供行程總數；原生 `GET /api/v1/x-honk/dns/stats` 提供目前執行個體建立以來的增量。
 
 | 欄位 | 說明 |
 | --- | --- |

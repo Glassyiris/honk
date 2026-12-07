@@ -882,6 +882,7 @@ The coordinator awaits blocking SQLite promotion before finishing the operation,
 | `provider_edit` | `available` |
 | `runtime_usage` | `available, retention_days` |
 | `runtime_mode` | `available, writable` |
+| `dns_stats` | `available` |
 
 Admitted discovery lists these links under `links.x-honk`. All paths here are relative to `/api/v1/x-honk`.
 
@@ -891,6 +892,7 @@ Admitted discovery lists these links under `links.x-honk`. All paths here are re
 - `GET /config/revisions/{number}` adds `files:[{path,parent,sha256,content}]` to that revision's metadata. `parent` in a file is the zero-based index of its parent file, or null for the main file. Listener secrets are masked in the response. `PATCH` accepts `{"name":"backup"}` or `{"name":null}`. A name is 1–128 characters without control characters. Success returns the updated metadata and keeps the same revision and head.
 - `POST /config/revisions/{n}/activate` (db mode, writable) takes an empty body or `{}` and an optional `Idempotency-Key`. It validates revision `n`, activates it and records it as a new revision with origin `activate`. Activating the active revision is a no-op unless `store.recorded` is false. An unknown `n` returns `404 resource_not_found`.
 - `PATCH /providers/{provider_id}` edits a main-source HTTP(S) subscription. Send at least one of `name`, `user_agent`, `route`, `update_interval` (seconds) or `cache`. `user_agent:null` restores the configured default; `route:null` removes the download override and inherits `assets.route`. A change in fetch identity can change the provider ID and clear or restore cached nodes. Use `provider.id` and `nodes_cleared` from the `200 {provider,nodes_cleared}` response. Renaming leaves `subtag(...)` references as written.
+- `GET /dns/stats` returns `{counter_since,observed_at,counters}`. The 27 decimal-string counters measure process-wide DNS events since this native API instance was created, independently of DNS log recording. A configuration reload does not reset them.
 - `GET /runtime/usage` reads the state db's 90-day hourly UTC byte totals. `granularity` is `hour` or `day` (default). Daily totals group whole UTC hours by their start in `tz_offset_minutes` (−840 to 840, default 0). Each bucket has `bucket_start`, `date` (null for hours), and decimal-string `upload_bytes` and `download_bytes`. Without usage storage the route returns `404 capability_not_supported`. Embedders without `NativeServer` drive `sample_usage_now()` on their timer and await `flush_usage()` at shutdown.
 - `GET /nodes/{node_id}/share-link` returns `{link}` for a single-hop proxy node whose settings the link can reproduce. Builtins, chains and lossy encodings such as plaintext Trojan return `422 unsupported_value`. Display names mask listener secrets. A link that still contains a protected listener secret returns `403 permission_denied`.
 - `GET` and `PUT /runtime/mode` read and publish the active mode and target. [Mode and datapath lifecycle](#connection-closing-mode-and-datapath-lifecycle)
@@ -1868,7 +1870,7 @@ B = { businessStarts, sources: { cold, periodic, recovery }, trialStarts,
 
 ### DNS fields
 
-All `dns` fields are process-lifetime `u64` event counters shared across active and retired generations. A reload does not reset them. Fields are sampled independently, so one snapshot does not imply cross-counter coherence. These totals are exposed by Clash `/stats`, not the native DNS diagnostic or history APIs.
+All `dns` fields are process-lifetime `u64` event counters shared across active and retired generations. A reload does not reset them. Fields are sampled independently, so one snapshot does not imply cross-counter coherence. Clash `/stats` exposes process totals; native `GET /api/v1/x-honk/dns/stats` reports instance-relative deltas.
 
 | Field | Meaning |
 | --- | --- |

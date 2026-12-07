@@ -823,8 +823,9 @@ JSON 转义会让修订比源文件本身更大。单个修订的 JSON 超过 16
 | `provider_edit` | `available` |
 | `runtime_usage` | `available, retention_days` |
 | `runtime_mode` | `available, writable` |
+| `dns_stats` | `available` |
 
-已放行的发现响应在 `links.x-honk` 列出这 8 个链接。以下路径均相对于 `/api/v1/x-honk`。
+已放行的发现响应在 `links.x-honk` 列出这些链接。以下路径均相对于 `/api/v1/x-honk`。
 
 - `GET /config/export?kind=portable`（默认）内联合并已接受的源，移除监听密钥声明并遮蔽受保护的副本。省略密钥声明时，文件以 `# listener secrets omitted` 开头。`kind=archive` 在文件模式保留源声明，在 DB 模式恢复生效的已存监听密钥。归档含生效或曾被覆盖的监听密钥时，需要有效的 Bearer 凭据或密码会话，匿名 loopback 返回 `403 permission_denied`。两种格式均返回 `text/plain; charset=utf-8`、按实际响应字节计算的强 ETag 和 `Cache-Control: no-store`。`Content-Disposition` 附件名在 DB 修订已记录时是 `honk-r<n>.dae`，其他情况是 `honk.dae`。
 - `POST /config/import` 用于数据库模式，要求可写。它接受严格 JSON `{"replace":bool}`，必须带 `Idempotency-Key`。它会重新读取 `-c` 源树，通过 reload 操作记录成 origin 为 `import` 的新修订。因为启动过程总会记录修订 1，这里必须提交 `replace:true`，其他请求返回 `409 state_conflict`。凭据副本在删除后还有残留时返回 `422 unsupported_value`。源树必须保持入口路径、listener secret、`native_api` 设置和 `data_dir` 不变，否则返回 403。
@@ -832,6 +833,7 @@ JSON 转义会让修订比源文件本身更大。单个修订的 JSON 超过 16
 - `GET /config/revisions/{number}` 在该修订的元数据上增加 `files:[{path,parent,sha256,content}]`。文件的 `parent` 是父文件从 0 开始的索引，主文件为 `null`。响应遮蔽监听密钥。`PATCH` 接受 `{"name":"备份"}` 或 `{"name":null}`。名称长 1–128 个字符，不含控制字符。成功返回更新后的元数据，修订号与 head 保持不变。
 - `POST /config/revisions/{n}/activate` 用于数据库模式，要求可写。它接受空正文或 `{}`，`Idempotency-Key` 可选。它会校验并激活修订 `n`，再记录成 origin 为 `activate` 的新修订。`store.recorded` 为 true 时，激活当前修订不会产生变更。未知的 `n` 返回 `404 resource_not_found`。
 - `PATCH /providers/{provider_id}` 编辑主源 HTTP(S) 订阅，至少提交 `name`、`user_agent`、`route`、`update_interval`（秒）或 `cache` 中的一项。`user_agent:null` 恢复配置的默认值；`route:null` 移除下载路由覆盖，恢复继承 `assets.route`。拉取身份改变可能更换 provider ID，并清空节点或从缓存恢复。以 `200 {provider,nodes_cleared}` 响应中的 `provider.id` 和 `nodes_cleared` 为准。改名保留其他源中的 `subtag(...)` 引用原文。
+- `GET /dns/stats` 返回 `{counter_since,observed_at,counters}`。这 27 个十进制字符串统计当前原生 API 实例创建以来整个进程的 DNS 事件，不依赖 DNS 日志，配置重载不清零。
 - `GET /runtime/usage` 读取状态数据库保留 90 天的 UTC 小时流量桶。`granularity` 为 `hour` 或 `day`（默认）。按日查询时，按小时桶起点在 `tz_offset_minutes`（−840 至 840，默认 0）下的日期归并整桶。每项含 `bucket_start`、`date`（按小时时为 `null`），以及十进制字符串 `upload_bytes`、`download_bytes`。无可用存储时返回 `404 capability_not_supported`。未启动 `NativeServer` 的嵌入端需定时调用 `sample_usage_now()`，关闭时等待 `flush_usage()` 完成。
 - `GET /nodes/{node_id}/share-link` 为可无损表示的单跳代理节点返回 `{link}`。内置节点、链式节点或明文 Trojan 等无法无损往返的配置返回 `422 unsupported_value`。显示名会遮蔽监听密钥。若链接仍包含受保护的监听密钥，返回 `403 permission_denied`。
 - `GET` 和 `PUT /runtime/mode` 读写当前模式及目标。[模式与数据面生命周期](#连接关闭模式与数据面生命周期)
@@ -1749,7 +1751,7 @@ B = { businessStarts, sources: { cold, periodic, recovery }, trialStarts,
 
 ### DNS 字段
 
-全部 `dns` 字段均为进程生命周期 `u64` 事件计数器，由活跃与退役 generation 共用，reload 不清零。各字段独立采样，单次快照不保证跨计数器一致性。这些总数由 Clash `/stats` 暴露，原生 DNS 诊断或历史 API 不提供。
+全部 `dns` 字段均为进程生命周期 `u64` 事件计数器，由活跃与退役 generation 共用，reload 不清零。各字段独立采样，单次快照不保证跨计数器一致性。Clash `/stats` 提供进程总数；原生 `GET /api/v1/x-honk/dns/stats` 提供当前实例创建以来的增量。
 
 | 字段 | 含义 |
 | --- | --- |

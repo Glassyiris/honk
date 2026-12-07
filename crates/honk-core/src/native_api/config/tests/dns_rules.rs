@@ -196,3 +196,54 @@ async fn dns_rules_without_dns_routing_list_only_default_fallbacks() {
     );
     fixture.shutdown().await;
 }
+
+#[tokio::test]
+async fn dns_stats_exclude_prior_process_events_and_survive_reload() {
+    use crate::stats::{DnsStatEvent, record_dns_event};
+    const PATH: &str = "/api/v1/x-honk/dns/stats";
+    if crate::test_support::run_exact_in_child(
+        "HONK_DNS_STATS_CHILD",
+        "native_api::config::tests::dns_rules::dns_stats_exclude_prior_process_events_and_survive_reload",
+    ) {
+        return;
+    }
+    record_dns_event(DnsStatEvent::CacheHit);
+    let fixture = Fixture::new(Access::Admin, false).await;
+    let initial = fixture.get(PATH).await;
+    let since = &initial["counter_since"];
+    {
+        let state = fixture.state.upgrade().unwrap();
+        assert!(state.dns_counter_since > state.stats.counter_since());
+        assert_eq!(
+            since,
+            &json!(crate::observe::timestamp(state.dns_counter_since))
+        );
+    }
+    let counters = initial["counters"].as_object().unwrap();
+    assert_eq!(counters["cache_hit"], "0");
+    assert_eq!(counters.len(), 27);
+    assert!(!counters.contains_key("singleflight_key_saturation"));
+    assert!(!counters.contains_key("singleflight_waiter_saturation"));
+    for value in counters.values() {
+        let digits = value.as_str().unwrap();
+        assert_eq!(digits, digits.parse::<u64>().unwrap().to_string());
+    }
+    record_dns_event(DnsStatEvent::CacheHit);
+    std::fs::write(
+        fixture.path("editable.dae"),
+        "routing { dip(192.0.2.1) -> block }",
+    )
+    .unwrap();
+    reload(&fixture).await;
+    let after = fixture.get(PATH).await;
+    assert_eq!(after["counter_since"], *since);
+    assert_eq!(after["counters"]["cache_hit"], "1");
+    assert!(after["observed_at"].as_str().unwrap() >= since.as_str().unwrap());
+    let bad = fixture
+        .request(Method::GET, &format!("{PATH}?reset=true"))
+        .send()
+        .await
+        .unwrap();
+    error(bad, StatusCode::BAD_REQUEST, "invalid_request").await;
+    fixture.shutdown().await;
+}

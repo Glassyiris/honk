@@ -103,6 +103,7 @@ async fn discovery_withholds_detail_from_callers_without_a_credential() {
             "config_revision": "/api/v1/x-honk/config/revisions/{number}",
             "node_share_link": "/api/v1/x-honk/nodes/{node_id}/share-link",
             "provider_edit": "/api/v1/x-honk/providers/{provider_id}",
+            "dns_stats": "/api/v1/x-honk/dns/stats",
             "runtime_usage": "/api/v1/x-honk/runtime/usage",
             "runtime_mode": "/api/v1/x-honk/runtime/mode",
         })
@@ -120,6 +121,15 @@ async fn discovery_withholds_detail_from_callers_without_a_credential() {
             assert!(resources["x-honk"][key]["available"].is_boolean(), "{key}");
         }
     }
+    assert_eq!(resources["x-honk"]["dns_stats"]["available"], true);
+    let dns = response_json(
+        app.get(full["links"]["x-honk"]["dns_stats"].as_str().unwrap())
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert!(dns["counters"]["cache_hit"].is_string());
     assert_eq!(
         resources["x-honk"]["node_share_link"],
         serde_json::json!({"available": true})

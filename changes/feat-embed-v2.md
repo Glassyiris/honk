@@ -4,3 +4,4 @@ Fixed
 - The native provider API accepts a per-subscription download route on creation or edit; clearing it restores the configured default.
 - Resuming an embedded tunnel preserves subscription refresh and retry deadlines. Memory snapshots work without a sampler, and traffic history keeps its measured interval across counter resets.
 - Native provider responses report the configured subscription update interval, including zero for manual updates.
+- The native API reports DNS event counts since the current API instance started, even without DNS log recording.
