@@ -83,6 +83,23 @@ async fn bare_tcp_replies_and_accounts_final_bytes() {
     .await
     .unwrap();
     let _peer = peer.unwrap();
+    engine.sample_traffic_now().await.unwrap();
+    let sampled = ok(
+        &engine.api_router(),
+        Method::GET,
+        "/api/v1/x-honk/runtime/usage",
+        None,
+    )
+    .await;
+    let connections = |usage: &Value| {
+        usage["buckets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["connections"].as_str().unwrap().parse::<u64>().unwrap())
+            .sum::<u64>()
+    };
+    assert_eq!(connections(&sampled), 1);
     engine.sample_usage_now().await.unwrap();
     engine.stop_tunnel().await.unwrap();
     engine.flush_usage().await.unwrap();
@@ -93,6 +110,7 @@ async fn bare_tcp_replies_and_accounts_final_bytes() {
         None,
     )
     .await;
+    assert_eq!(connections(&usage), 1);
     assert!(
         usage["buckets"]
             .as_array()

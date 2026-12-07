@@ -829,6 +829,7 @@ JSON 轉義會讓修訂比原始檔本身更大。單一修訂的 JSON 超過 16
 - `PATCH /providers/{provider_id}` 編輯主檔案的 HTTP(S) 訂閱。請至少提交 `name`、`user_agent`、`route`、`update_interval`（秒）或 `cache` 中的一項。`user_agent:null` 還原設定的預設值；`route:null` 移除下載路由覆寫，恢復繼承 `assets.route`。抓取身分變更時可能更換 provider ID，並清空節點或從快取還原。請以 `200 {provider,nodes_cleared}` 回應中的 `provider.id` 與 `nodes_cleared` 為準。重新命名會保留其他來源中 `subtag(...)` 參照的原文。
 - `GET /dns/stats` 回傳 `{counter_since,observed_at,counters}`。這 27 個十進位字串統計目前原生 API 執行個體建立以來整個行程的 DNS 事件，不依賴 DNS 日誌，重新載入設定不會歸零。
 - `GET /runtime/usage` 讀取狀態資料庫保留 90 天的 UTC 每小時流量。`granularity` 為 `hour` 或 `day`（預設）。按日查詢時，依每小時區間起點在 `tz_offset_minutes`（−840 至 840，預設 0）下的日期，加總整個區間。每筆含 `bucket_start`、`date`（依小時查詢時為 `null`），以及十進位字串 `upload_bytes`、`download_bytes`。用量儲存服務無法使用時回傳 `404 capability_not_supported`。未啟動 `NativeServer` 的嵌入端需定時呼叫 `sample_usage_now()`，關閉時等候 `flush_usage()` 完成。
+  `connections` 以十進位字串表示使用者態出站連線的登錄次數，包含零位元組連線。計數依取樣時刻歸入 UTC 小時區間，而非依連線的確切起始時間。升級到 v5 前的舊區間以 `0` 相容，不代表當時確實沒有連線。
 - `GET /nodes/{node_id}/share-link` 為可無損表示的單跳代理節點回傳 `{link}`。內建節點、鏈式節點或明文 Trojan 等無法無損還原的設定回傳 `422 unsupported_value`。顯示名稱會遮蔽監聽密鑰。若連結仍含受保護的監聽密鑰，回傳 `403 permission_denied`。
 - `GET` 與 `PUT /runtime/mode` 讀寫目前模式與目標。[模式與資料面生命週期](#連線關閉模式與資料面生命週期)
 

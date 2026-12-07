@@ -65,7 +65,15 @@ struct PendingWrite {
 pub(crate) type DnsRow = (String, u64, Vec<u8>);
 
 #[cfg(feature = "native-api")]
-pub(crate) type UsageHours = std::collections::BTreeMap<i64, (u64, u64)>;
+#[derive(Debug, Default, Copy, Clone, PartialEq, Eq)]
+pub(crate) struct UsageTotals {
+    pub(crate) upload_bytes: u64,
+    pub(crate) download_bytes: u64,
+    pub(crate) connections: u64,
+}
+
+#[cfg(feature = "native-api")]
+pub(crate) type UsageHours = std::collections::BTreeMap<i64, UsageTotals>;
 
 #[cfg(feature = "native-api")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -285,12 +293,18 @@ impl Writer {
     fn write_usage(&mut self, rows: &UsageHours, cutoff: i64) -> Result<(), CacheDbError> {
         let transaction = self.connection.transaction()?;
         {
-            let mut insert = transaction.prepare("INSERT INTO traffic_usage_hourly (bucket_start, upload_bytes, download_bytes)
-                VALUES (?1, ?2, ?3) ON CONFLICT(bucket_start) DO UPDATE SET
+            let mut insert = transaction.prepare("INSERT INTO traffic_usage_hourly (bucket_start, upload_bytes, download_bytes, connection_count)
+                VALUES (?1, ?2, ?3, ?4) ON CONFLICT(bucket_start) DO UPDATE SET
                 upload_bytes = min(upload_bytes, 9223372036854775807 - excluded.upload_bytes) + excluded.upload_bytes,
-                download_bytes = min(download_bytes, 9223372036854775807 - excluded.download_bytes) + excluded.download_bytes")?;
-            for (&hour, &(up, down)) in rows {
-                insert.execute(params![hour, unix(up), unix(down)])?;
+                download_bytes = min(download_bytes, 9223372036854775807 - excluded.download_bytes) + excluded.download_bytes,
+                connection_count = min(connection_count, 9223372036854775807 - excluded.connection_count) + excluded.connection_count")?;
+            for (&hour, row) in rows {
+                insert.execute(params![
+                    hour,
+                    unix(row.upload_bytes),
+                    unix(row.download_bytes),
+                    unix(row.connections)
+                ])?;
             }
         }
         transaction.execute(
@@ -740,7 +754,7 @@ impl CacheDb {
     ) -> Result<UsageHours, CacheDbError> {
         let conn = self.conn.lock().map_err(|_| CacheDbError::Closed)?;
         let mut statement = conn.prepare(
-            "SELECT bucket_start, upload_bytes, download_bytes FROM traffic_usage_hourly
+            "SELECT bucket_start, upload_bytes, download_bytes, connection_count FROM traffic_usage_hourly
             WHERE bucket_start BETWEEN ?1 AND ?2 ORDER BY bucket_start",
         )?;
         let rows = statement.query_map([cutoff, through], |row| {
@@ -749,7 +763,14 @@ impl CacheDb {
                 u64::try_from(value)
                     .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(column, value))
             };
-            Ok((row.get(0)?, (count(1)?, count(2)?)))
+            Ok((
+                row.get(0)?,
+                UsageTotals {
+                    upload_bytes: count(1)?,
+                    download_bytes: count(2)?,
+                    connections: count(3)?,
+                },
+            ))
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }

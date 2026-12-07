@@ -252,6 +252,7 @@ impl NativeState {
             usage::Usage::new(
                 db,
                 stats.traffic_totals(),
+                stats.connection_totals(),
                 chrono::Utc::now().timestamp(),
                 Instant::now(),
             )
@@ -311,8 +312,28 @@ impl NativeState {
     /// Update the visible counters, process-local history and process CPU without sampling storage.
     /// An embedder without the HTTP listener has no sampler tick, so this is its only CPU sample.
     pub fn sample_traffic_now(&self) {
-        let (now, _) = self.capture_traffic();
-        self.sample_cpu(now);
+        self.sample_visible_traffic();
+    }
+
+    fn sample_visible_traffic(&self) -> TrafficBaseline {
+        let sample = self.capture_traffic();
+        self.sample_cpu(sample.0);
+        sample
+    }
+
+    #[cfg(all(feature = "embedded", packet_datapath))]
+    pub(crate) async fn sample_embedded_traffic_now(&self) {
+        let (at, bytes) = self.sample_visible_traffic();
+        if let Some(usage) = &self.usage {
+            usage
+                .record_unflushed(
+                    bytes,
+                    self.stats.connection_totals(),
+                    chrono::Utc::now().timestamp(),
+                    at,
+                )
+                .await;
+        }
     }
 
     /// Process CPU since the previous sample; unknown until two samples exist.
@@ -382,6 +403,7 @@ impl NativeState {
             usage
                 .sample(
                     self.stats.traffic_totals(),
+                    self.stats.connection_totals(),
                     chrono::Utc::now().timestamp(),
                     at,
                 )
@@ -397,6 +419,7 @@ impl NativeState {
             usage
                 .flush(
                     self.stats.traffic_totals(),
+                    self.stats.connection_totals(),
                     chrono::Utc::now().timestamp(),
                     at,
                 )

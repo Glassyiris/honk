@@ -835,6 +835,7 @@ JSON 转义会让修订比源文件本身更大。单个修订的 JSON 超过 16
 - `PATCH /providers/{provider_id}` 编辑主源 HTTP(S) 订阅，至少提交 `name`、`user_agent`、`route`、`update_interval`（秒）或 `cache` 中的一项。`user_agent:null` 恢复配置的默认值；`route:null` 移除下载路由覆盖，恢复继承 `assets.route`。拉取身份改变可能更换 provider ID，并清空节点或从缓存恢复。以 `200 {provider,nodes_cleared}` 响应中的 `provider.id` 和 `nodes_cleared` 为准。改名保留其他源中的 `subtag(...)` 引用原文。
 - `GET /dns/stats` 返回 `{counter_since,observed_at,counters}`。这 27 个十进制字符串统计当前原生 API 实例创建以来整个进程的 DNS 事件，不依赖 DNS 日志，配置重载不清零。
 - `GET /runtime/usage` 读取状态数据库保留 90 天的 UTC 小时流量桶。`granularity` 为 `hour` 或 `day`（默认）。按日查询时，按小时桶起点在 `tz_offset_minutes`（−840 至 840，默认 0）下的日期归并整桶。每项含 `bucket_start`、`date`（按小时时为 `null`），以及十进制字符串 `upload_bytes`、`download_bytes`。无可用存储时返回 `404 capability_not_supported`。未启动 `NativeServer` 的嵌入端需定时调用 `sample_usage_now()`，关闭时等待 `flush_usage()` 完成。
+  `connections` 以十进制字符串表示用户态出站连接的登记次数，包括零字节连接，按采样时刻归入 UTC 小时桶，并非连接的精确开始时间。升级到 v5 前的旧桶以 `0` 兼容，不表示当时确实没有连接。
 - `GET /nodes/{node_id}/share-link` 为可无损表示的单跳代理节点返回 `{link}`。内置节点、链式节点或明文 Trojan 等无法无损往返的配置返回 `422 unsupported_value`。显示名会遮蔽监听密钥。若链接仍包含受保护的监听密钥，返回 `403 permission_denied`。
 - `GET` 和 `PUT /runtime/mode` 读写当前模式及目标。[模式与数据面生命周期](#连接关闭模式与数据面生命周期)
 

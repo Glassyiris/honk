@@ -7,3 +7,4 @@ Fixed
 - The native API reports DNS event counts since the current API instance started, even without DNS log recording.
 - Clients can conditionally restore a temporary native log level without overwriting a newer override or reactivated configuration.
 - Providers distinguish automatic and manual refreshes from idle state. Refresh events and conflicts identify the corresponding provider or manual operation.
+- Hourly and daily usage now include userspace connection counts, even when no bytes were transferred.

@@ -420,7 +420,7 @@ impl EmbeddedEngine {
             Mode::Live(l) => l.state.clone(),
             _ => anyhow::bail!("traffic is unavailable"),
         };
-        state.sample_traffic_now();
+        state.sample_embedded_traffic_now().await;
         Ok(())
     }
 

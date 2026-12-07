@@ -7775,12 +7775,15 @@ components:
           type: array
           items:
             type: object
-            required: [bucket_start, date, upload_bytes, download_bytes]
+            required: [bucket_start, date, upload_bytes, download_bytes, connections]
             properties:
               bucket_start: {$ref: '#/components/schemas/Timestamp'}
               date: {type: [string, 'null'], format: date}
               upload_bytes: {$ref: '#/components/schemas/UInt64'}
               download_bytes: {$ref: '#/components/schemas/UInt64'}
+              connections:
+                $ref: '#/components/schemas/UInt64'
+                description: Userspace outbound guards opened, including zero-byte connections, attributed to the sampling hour. Pre-v5 buckets start at zero without historical measurements.
     EmptyObject:
       type: object
       additionalProperties: false

@@ -1619,6 +1619,16 @@ impl StatsManager {
     }
 
     #[cfg(feature = "native-api")]
+    pub(crate) fn connection_totals(&self) -> Option<u64> {
+        self.trackers
+            .iter()
+            .flat_map(|trackers| trackers.iter())
+            .try_fold(0u64, |sum, tracker| {
+                sum.checked_add(tracker.total_connections.load(Ordering::Relaxed))
+            })
+    }
+
+    #[cfg(feature = "native-api")]
     pub(crate) fn counter_since(&self) -> std::time::SystemTime {
         self.counter_since
     }

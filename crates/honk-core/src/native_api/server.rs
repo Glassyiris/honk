@@ -41,7 +41,7 @@ async fn sample_loop(state: Arc<NativeState>, mut stop: watch::Receiver<bool>) {
                 let (now, totals) = state.capture_traffic();
                 reconcile_kernel_trace(&state, &mut trace_failing).await;
                 if let Some(usage) = &state.usage
-                    && let Err(error) = usage.sample(totals, chrono::Utc::now().timestamp(), now).await
+                    && let Err(error) = usage.sample(totals, state.stats.connection_totals(), chrono::Utc::now().timestamp(), now).await
                 {
                     crate::logging::warn_throttled!(%error, "traffic usage write deferred");
                 }
