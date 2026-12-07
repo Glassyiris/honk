@@ -465,7 +465,7 @@ mod tests {
         for bucket in [oldest - HOUR, oldest] {
             state
                 .strict()
-                .execute("INSERT INTO traffic_usage_hourly VALUES (?1,1,1)", [bucket])
+                .execute("INSERT INTO traffic_usage_hourly (bucket_start,upload_bytes,download_bytes) VALUES (?1,1,1)", [bucket])
                 .unwrap();
         }
         usage
