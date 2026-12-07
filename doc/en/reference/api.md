@@ -67,6 +67,7 @@ Source administration needs a captured `.dae` startup. Writes also need `config_
 | PATCH | `/api/v1/x-honk/providers/{provider_id}` | Edit a main-source HTTP(S) subscription. |
 | GET | `/api/v1/x-honk/runtime/usage` | Read 90 days of hourly or daily byte totals. |
 | GET | `/api/v1/x-honk/nodes/{node_id}/share-link` | Export a representable single-hop proxy node. |
+| POST | `/api/v1/x-honk/nodes/preview` | Preview newline-separated share links without importing them. |
 | GET | `/api/v1/datapath?detail=summary\|full` | Bounded backend-owned observations; default `summary`. |
 | GET | `/api/v1/events` | Bounded authenticated SSE invalidations with filter-bound resumable cursors. |
 | GET | `/api/v1/config`, `/api/v1/config/sources/{source_id}` | Authenticated accepted source metadata and content, with listener-secret values masked. |
@@ -885,6 +886,8 @@ The coordinator awaits blocking SQLite promotion before finishing the operation,
 | `config_revisions` | `available, can_activate, max_revisions` |
 | `config_revision` | `available, can_rename` |
 | `node_share_link` | `available` |
+| `node_link_preview` | `available`, `max_bytes`, `max_lines` |
+| `dns_upstreams` | `available` |
 | `provider_edit` | `available` |
 | `runtime_usage` | `available, retention_days` |
 | `runtime_mode` | `available, writable` |
@@ -902,6 +905,7 @@ Admitted discovery lists these links under `links.x-honk`. All paths here are re
 - `GET /runtime/usage` reads the state db's 90-day hourly UTC byte totals. `granularity` is `hour` or `day` (default). Daily totals group whole UTC hours by their start in `tz_offset_minutes` (−840 to 840, default 0). Each bucket has `bucket_start`, `date` (null for hours), and decimal-string `upload_bytes` and `download_bytes`. Without usage storage the route returns `404 capability_not_supported`. Embedders without `NativeServer` drive `sample_usage_now()` on their timer and await `flush_usage()` at shutdown.
   `connections` is a decimal-string count of userspace outbound guards opened, including zero-byte connections. Counts are assigned to the UTC hour of the sample, not the exact connection start. Pre-v5 buckets start at zero because no count was collected.
 - `GET /nodes/{node_id}/share-link` returns `{link}` for a single-hop proxy node whose settings the link can reproduce. Builtins, chains and lossy encodings such as plaintext Trojan return `422 unsupported_value`. Display names mask listener secrets. A link that still contains a protected listener secret returns `403 permission_denied`.
+- `POST /api/v1/x-honk/nodes/preview` accepts `{text}` (64 KiB of JSON, at most 1,024 physical lines). Blank lines are ignored. `importable` rows contain the original line number, safe name, protocol and warning codes; `skipped` rows contain line and error code. Counts include all nonblank lines; a legacy warning is not a rejection. At most 8 warnings per line and 128 per response are retained; `warnings_truncated` reports omissions. Unsafe names become `protocol-line`. Preview does no network or configuration writes and works in read-only, Standby and Recovery modes.
 - `GET` and `PUT /runtime/mode` read and publish the active mode and target. [Mode and datapath lifecycle](#connection-closing-mode-and-datapath-lifecycle)
 
 In file mode, import and the revision routes return `404 capability_not_supported`.

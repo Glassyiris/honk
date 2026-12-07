@@ -570,6 +570,16 @@ fn corrupt_head_recovers_without_reimport() {
         let r = e.api_router();
         assert_eq!(e.state().await, "recovery");
         let rows = ok(&r, Method::GET, REVS, None).await;
+        let preview_body = Some(json!({"text":"socks5://127.0.0.1:1234#edge"}));
+        let preview = ok(
+            &r,
+            Method::POST,
+            native_api::nodes_preview::PATH,
+            preview_body.clone(),
+        )
+        .await;
+        assert_eq!(preview["importable_count"], 1);
+        assert_eq!(rows, ok(&r, Method::GET, REVS, None).await);
         assert_eq!(rows["active"], 2);
         assert_eq!(rows["revisions"].as_array().unwrap().len(), 2);
         assert!(
@@ -600,6 +610,16 @@ fn corrupt_head_recovers_without_reimport() {
         )
         .await;
         assert_eq!(e.state().await, "standby");
+        assert_eq!(
+            ok(
+                &r,
+                Method::POST,
+                native_api::nodes_preview::PATH,
+                preview_body
+            )
+            .await,
+            preview
+        );
         assert_eq!(ok(&r, Method::GET, REVS, None).await["active"], 1);
         let (cfg, _peer) = pair(Protect::new());
         e.start_tunnel(cfg).await.unwrap();

@@ -17,6 +17,7 @@ mod hashed_asset;
 pub(crate) mod logs;
 mod management;
 mod mode;
+pub(crate) mod nodes_preview;
 pub(crate) mod observation;
 pub(crate) mod offline;
 pub(crate) mod operations;

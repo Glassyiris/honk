@@ -349,6 +349,26 @@ pub(super) fn routes() -> Router<Arc<NativeState>> {
             ),
         )
         .route(
+            super::nodes_preview::PATH,
+            resource(
+                post(
+                    |State(state): App, Extension(id): Id, request: Request| async move {
+                        let result = async {
+                            parse_query(request.uri(), &[], &id)?;
+                            let secrets = {
+                                let config = state.config.read().await;
+                                state.observation.configuration.secrets_with(&config)
+                            };
+                            super::nodes_preview::serve(request, &secrets).await
+                        }
+                        .await;
+                        respond(result, id)
+                    },
+                ),
+                &["POST"],
+            ),
+        )
+        .route(
             "/api/v1/x-honk/nodes/{node_id}/share-link",
             resource(
                 get(

@@ -176,6 +176,12 @@ async fn recovery(
                 .map_err(|_| unavailable())?,
         )
         .into_response()),
+        (Method::POST, native_api::nodes_preview::PATH) => {
+            let secrets =
+                native_api::secrets::ListenerSecrets::empty().with_all(&store.listener_secrets());
+            drop(life);
+            native_api::nodes_preview::serve(request, &secrets).await
+        }
         (Method::POST, "/api/v1/config/validate") => {
             native_api::config::recovery_validate(store, life.options.data_dir.clone(), request)
                 .await

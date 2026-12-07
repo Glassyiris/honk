@@ -51,6 +51,7 @@ listener 默认关闭，要在配置里显式启用 [`experimental.native_api`](
 | PATCH | `/api/v1/x-honk/providers/{provider_id}` | 编辑主源中的 HTTP(S) 订阅。 |
 | GET | `/api/v1/x-honk/runtime/usage` | 按小时或按日读取保留 90 天的流量字节数。 |
 | GET | `/api/v1/x-honk/nodes/{node_id}/share-link` | 导出可无损表示的单跳代理节点分享链接。 |
+| POST | `/api/v1/x-honk/nodes/preview` | 预览按行分隔的分享链接，不导入节点。 |
 | GET, PATCH | `/api/v1/runtime/settings` | 读取或更新记录器设置，以及可用的持久化 geodata 和订阅设置。 |
 | GET | `/api/v1/datapath?detail=summary\|full` | 有界的后端观测，默认 `summary`。 |
 | POST | `/api/v1/probes` | 对节点或组做有界的 TCP、HTTP、DNS 测量。 |
@@ -826,6 +827,8 @@ JSON 转义会让修订比源文件本身更大。单个修订的 JSON 超过 16
 | `config_revisions` | `available, can_activate, max_revisions` |
 | `config_revision` | `available, can_rename` |
 | `node_share_link` | `available` |
+| `node_link_preview` | `available`, `max_bytes`, `max_lines` |
+| `dns_upstreams` | `available` |
 | `provider_edit` | `available` |
 | `runtime_usage` | `available, retention_days` |
 | `runtime_mode` | `available, writable` |
@@ -843,6 +846,7 @@ JSON 转义会让修订比源文件本身更大。单个修订的 JSON 超过 16
 - `GET /runtime/usage` 读取状态数据库保留 90 天的 UTC 小时流量桶。`granularity` 为 `hour` 或 `day`（默认）。按日查询时，按小时桶起点在 `tz_offset_minutes`（−840 至 840，默认 0）下的日期归并整桶。每项含 `bucket_start`、`date`（按小时时为 `null`），以及十进制字符串 `upload_bytes`、`download_bytes`。无可用存储时返回 `404 capability_not_supported`。未启动 `NativeServer` 的嵌入端需定时调用 `sample_usage_now()`，关闭时等待 `flush_usage()` 完成。
   `connections` 以十进制字符串表示用户态出站连接的登记次数，包括零字节连接，按采样时刻归入 UTC 小时桶，并非连接的精确开始时间。升级到 v5 前的旧桶以 `0` 兼容，不表示当时确实没有连接。
 - `GET /nodes/{node_id}/share-link` 为可无损表示的单跳代理节点返回 `{link}`。内置节点、链式节点或明文 Trojan 等无法无损往返的配置返回 `422 unsupported_value`。显示名会遮蔽监听密钥。若链接仍包含受保护的监听密钥，返回 `403 permission_denied`。
+- `POST /api/v1/x-honk/nodes/preview` 接受 `{text}`（整个 JSON 最多 64 KiB，最多 1,024 个物理行）。空行不产生结果。`importable` 含原行号、安全名称、协议和警告代码；`skipped` 只含行号和错误代码。兼容性警告仍计入可导入行数。每行最多保留 8 个警告，每次最多 128 个；有省略时 `warnings_truncated` 为真。不安全的名称替换为“协议-行号”。预览不联网、不写配置，只读、Standby 和 Recovery 模式也可使用。
 - `GET` 和 `PUT /runtime/mode` 读写当前模式及目标。[模式与数据面生命周期](#连接关闭模式与数据面生命周期)
 
 文件模式下，import 和修订路由返回 `404 capability_not_supported`。

@@ -6776,6 +6776,39 @@ paths:
           $ref: '#/components/responses/TooLarge'
         '429':
           $ref: '#/components/responses/RateLimited'
+  /api/v1/x-honk/nodes/preview:
+    post:
+      operationId: previewHonkNodeLinks
+      tags: [Nodes]
+      summary: Parse share links without importing, connecting or changing configuration
+      x-permission: observe
+      security: [{bearerAuth: []}, {}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [text]
+              properties:
+                text: {type: string, description: Newline-separated share links. Blank lines count toward the 1024 physical-line limit but produce no row. The entire JSON body is limited to 65536 bytes.}
+      responses:
+        '200':
+          description: Safe names and fixed diagnostic codes only. Warnings never disqualify an otherwise valid link.
+          headers:
+            Cache-Control: {$ref: '#/components/headers/NoStore'}
+            X-Content-Type-Options: {$ref: '#/components/headers/NoSniff'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/HonkNodeLinkPreview'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+        '415': {$ref: '#/components/responses/UnsupportedMediaType'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '429': {$ref: '#/components/responses/RateLimited'}
   /api/v1/x-honk/nodes/{node_id}/share-link:
     parameters:
       - $ref: '#/components/parameters/NodeId'
@@ -7804,6 +7837,36 @@ components:
             content_sha256: {type: string, pattern: '^[0-9a-f]{64}$'}
             section_span: {$ref: '#/components/schemas/ConfigDiagnosticSpan'}
             insert_at: {$ref: '#/components/schemas/ConfigDiagnosticSpan', description: Zero-width insertion point before the closing brace.}
+    HonkNodeLinkPreview:
+      type: object
+      additionalProperties: false
+      required: [importable, skipped, importable_count, skipped_count, warnings_truncated]
+      properties:
+        importable_count: {type: integer, minimum: 0, maximum: 1024}
+        skipped_count: {type: integer, minimum: 0, maximum: 1024}
+        warnings_truncated: {type: boolean}
+        importable:
+          type: array
+          maxItems: 1024
+          items:
+            type: object
+            additionalProperties: false
+            required: [line, name, protocol, warnings]
+            properties:
+              line: {type: integer, minimum: 1, maximum: 1024}
+              name: {type: string, minLength: 1, maxLength: 128}
+              protocol: {type: string}
+              warnings: {type: array, maxItems: 8, items: {type: string}}
+        skipped:
+          type: array
+          maxItems: 1024
+          items:
+            type: object
+            additionalProperties: false
+            required: [line, code]
+            properties:
+              line: {type: integer, minimum: 1, maximum: 1024}
+              code: {type: string}
     HonkDnsUpstreams:
       type: object
       required: [generation_id, upstreams]
@@ -8043,6 +8106,7 @@ components:
                 - config_revisions
                 - config_revision
                 - node_share_link
+                - node_link_preview
                 - provider_edit
                 - dns_stats
                 - dns_upstreams
@@ -8059,6 +8123,8 @@ components:
                   const: /api/v1/x-honk/config/revisions/{number}
                 node_share_link:
                   const: /api/v1/x-honk/nodes/{node_id}/share-link
+                node_link_preview:
+                  const: /api/v1/x-honk/nodes/preview
                 provider_edit:
                   const: /api/v1/x-honk/providers/{provider_id}
                 dns_stats:
@@ -8347,6 +8413,7 @@ components:
                 - config_revisions
                 - config_revision
                 - node_share_link
+                - node_link_preview
                 - provider_edit
                 - dns_stats
                 - dns_upstreams
@@ -8377,6 +8444,13 @@ components:
                 node_share_link:
                   $ref: '#/components/schemas/AvailableResource'
                   description: The engine can export a share link for a representable node.
+                node_link_preview:
+                  type: object
+                  required: [available, max_bytes, max_lines]
+                  properties:
+                    available: {const: true}
+                    max_bytes: {const: 65536}
+                    max_lines: {const: 1024}
                 provider_edit:
                   $ref: '#/components/schemas/AvailableResource'
                 dns_stats:

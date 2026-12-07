@@ -12,7 +12,7 @@ use serde_json::Value;
 // Derived from api-standardize e6b0dbab5599689d965bc18a71be67c809d99d0f via
 // doona contract/api-standardize/openapi.yaml, with local extensions including
 // read_only_reason and geodata cron schedules.
-// Local fixture SHA-256: cd8663c48cc0b7bdb0a89076e09dfe0476372b2ff529bc7d156540a0c6d25fcb.
+// Local fixture SHA-256: ebab5ea8dd60f65f312f99da0fc00520daf4ef04ee5287759572ef55936613f4.
 const CONTRACT: &str = include_str!("../fixtures/native_api_openapi.yaml");
 const CONTRACT_URL: &str = "https://contract.honk.invalid/openapi.json";
 
