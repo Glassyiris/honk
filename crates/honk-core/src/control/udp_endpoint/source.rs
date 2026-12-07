@@ -53,6 +53,7 @@ pub(in crate::control) struct SourceScope {
 }
 
 impl SourceScope {
+    #[cfg(test)]
     pub(super) fn owns_client(&self, domain: ScopeId, address: std::net::IpAddr) -> bool {
         self.domain == domain && self.client.ip() == address
     }
@@ -160,7 +161,7 @@ pub(super) struct SourceOwner {
 }
 
 impl SourceOwner {
-    #[cfg(all(target_os = "linux", feature = "packet-ebpf"))]
+    #[cfg(any(target_os = "linux", test))]
     pub(super) fn delivering_foreign_reply(
         &self,
         scope: ScopeId,
@@ -831,8 +832,10 @@ async fn receive_source_replies(pool: &UdpEndpointPool, owner: &SourceOwner) {
     let native = owner.transport.native_datagrams();
     let mut slots = receive::ReceiveSlots::new();
 
+    let retired = owner.retire_notify.notified();
+    tokio::pin!(retired);
+    retired.as_mut().enable();
     loop {
-        let retired = owner.retire_notify.notified();
         let receive_started = owner.receive_notify.notified();
         if !owner.is_ready() {
             return;
@@ -842,38 +845,63 @@ async fn receive_source_replies(pool: &UdpEndpointPool, owner: &SourceOwner) {
         }
         tokio::select! {
             biased;
-            _ = retired => return,
+            _ = retired.as_mut() => return,
             _ = receive_started => {}
         }
     }
 
-    let mut last_reply = tokio::time::Instant::now();
-    let reply_idle_timeout = tokio::time::sleep_until(last_reply + REPLY_IDLE_TIMEOUT);
+    let mut pipe = reply::SourceReplyPipeline::new(owner);
+    let reply_idle_timeout = tokio::time::sleep_until(pipe.last_reply + REPLY_IDLE_TIMEOUT);
     tokio::pin!(reply_idle_timeout);
-    // Created before the first readiness check and kept across packets: a retirement
-    // that publishes `ready = false` and then notifies is seen by the flag or the
-    // future, without re-registering a waiter for every reply.
-    let retired = owner.retire_notify.notified();
-    tokio::pin!(retired);
     loop {
         if !owner.is_ready() {
             return;
         }
-        tokio::select! {
-            biased;
-            _ = retired.as_mut() => return,
-            received = owner.transport.receive(native,slots.buffers()) => {
-                let result=match received {
-                    Ok(count)=>receive::deliver(pool,owner,&mut slots.buffers()[..count],&mut last_reply).await.map(|()|count),
-                    Err(e)=>Err(e),
-                };
-                match result {
-                    Ok(n)=>slots.grow(n, || native.is_some_and(NativeDatagrams::receive_backlog) || owner.transport.packet_transport().receive_backlog(), pool.memory_budget.as_ref()),
-                    Err(error)=>{if !owner.handle_transport_error(&error){owner.fail(ScoreOutcome::from_io_error(&error),Some(&error));}return;}
+        if !pipe.can_receive() {
+            pipe.wait_and_collect().await;
+            continue;
+        }
+        // A stream decoder may have consumed a frame header before awaiting its body.
+        // Receipt progress must not cancel and restart that read.
+        let received = {
+            let mut read = std::pin::pin!(owner.transport.receive(native, slots.buffers()));
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = retired.as_mut() => return,
+                    result = &mut read => break result,
+                    ready = pipe.wait_ready(), if pipe.has_pending() => { pipe.settle(ready); }
+                    _ = super::driver::reply_idle_elapsed(reply_idle_timeout.as_mut(), pipe.last_reply) => {
+                        pipe.flush_all().await;
+                        if !owner.is_ready() { return; }
+                        if tokio::time::Instant::now() >= pipe.last_reply + REPLY_IDLE_TIMEOUT {
+                            owner.idle_expired();
+                            return;
+                        }
+                    }
                 }
             }
-            _ = super::driver::reply_idle_elapsed(reply_idle_timeout.as_mut(), last_reply) => {
-                owner.idle_expired();
+        };
+        let result = match received {
+            Ok(n) => receive::deliver(pool, &mut pipe, &mut slots.buffers()[..n])
+                .await
+                .map(|()| n),
+            Err(e) => Err(e),
+        };
+        match result {
+            Ok(n) => slots.grow(
+                n,
+                || {
+                    native.is_some_and(NativeDatagrams::receive_backlog)
+                        || owner.transport.packet_transport().receive_backlog()
+                },
+                pool.memory_budget.as_ref(),
+            ),
+            Err(error) => {
+                pipe.flush_all().await;
+                if owner.is_ready() && !owner.handle_transport_error(&error) {
+                    owner.fail(ScoreOutcome::from_io_error(&error), Some(&error));
+                }
                 return;
             }
         }
@@ -1089,7 +1117,7 @@ impl UdpEndpointPool {
             .collect()
     }
 
-    fn retire_source_neutral(&self, owner: &SourceOwner, no_reply: ScoreOutcome) {
+    pub(super) fn retire_source_neutral(&self, owner: &SourceOwner, no_reply: ScoreOutcome) {
         if !owner.start_retiring(SourceRetirement::Neutral(no_reply)) {
             return;
         }

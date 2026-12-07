@@ -7,6 +7,289 @@ fn shared(workers: u8, budget: &Arc<MemoryBudget>) -> Arc<Shared> {
         .0
 }
 
+async fn local_groups(
+    workers: usize,
+    budget: &Arc<MemoryBudget>,
+    gate: Arc<AtomicBool>,
+) -> (PacketEndpoints, PacketEndpointOwner, Vec<Vec<Realm>>) {
+    let (realm, owners) = capture_realm(1500, 1, 256, workers, 1, budget).unwrap();
+    realm.install_admission_fence(gate).unwrap();
+    let plane = crate::control::tests::support::control_plane(Config::default());
+    let (endpoints, mut supervisor, drivers) =
+        PacketEndpoints::start_driven(plane, vec![(realm, owners)], 1, None, ScopeId::HOST)
+            .await
+            .unwrap();
+    let link = LogicalLink {
+        mtu: 1500,
+        mac: [2; 6],
+        path: LinkPath {
+            physical_ifindex: 1,
+            vlan_tci: [0; 2],
+            vlan_proto: [0; 2],
+            vlan_count: 0,
+        },
+    };
+    let mut sets: Vec<_> = drivers
+        .into_iter()
+        .map(|mut driver| {
+            driver.make_local(workers).unwrap();
+            driver.enable_generated_udp();
+            vec![Realm {
+                realm_id: 1,
+                members: vec![0],
+                device: 0,
+                link,
+                driver,
+                generated: generated_layout(link, false),
+                reply_header: None,
+                pending: [None, None],
+            }]
+        })
+        .collect();
+    poll_fn(|cx| {
+        for r in sets.iter_mut().flatten() {
+            r.driver.service(cx, Instant::now());
+        }
+        supervisor.poll_ready(cx)
+    })
+    .await
+    .unwrap();
+    (endpoints, supervisor, sets)
+}
+
+#[tokio::test]
+async fn secondary_issuers_keep_full_rings_before_optional_local_growth() {
+    check_four_issuers(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn four_bound_issuers_keep_wide_windows_during_udp_exchange() {
+    check_four_issuers(false).await;
+}
+
+async fn check_four_issuers(tight: bool) {
+    let budget = MemoryBudget::new(CAPTURE_MEMORY);
+    let gate = Arc::new(false.into());
+    let (endpoints, supervisor, mut sets) = local_groups(4, &budget, Arc::clone(&gate)).await;
+    let mut polls: Vec<_> = (0..4)
+        .map(|_| WorkerEpoll::new(&budget, 0).unwrap())
+        .collect();
+    let (primary, secondary) = sets.split_first_mut().unwrap();
+    let primary = &mut primary[0];
+    let primary_epoll = polls.pop().unwrap();
+    let before = budget.used();
+    primary
+        .driver
+        .bind_worker_epoll(primary_epoll.fd.clone(), 0)
+        .unwrap();
+    let primary_tier = primary.driver.owner_scope().bound_native_udp_buffers();
+    if let Some(Err(Some(errno @ (libc::EPERM | libc::EACCES | libc::ENOSYS | libc::EOPNOTSUPP)))) =
+        primary_tier
+    {
+        eprintln!(
+            "SKIPPED_HOST_UNAVAILABLE: {}",
+            io::Error::from_raw_os_error(errno)
+        );
+        endpoints.close();
+        for r in sets.iter_mut().flatten() {
+            r.driver.service_closing(
+                &mut Context::from_waker(std::task::Waker::noop()),
+                Instant::now(),
+            );
+        }
+        drop(sets);
+        supervisor.run().await.unwrap();
+        return;
+    }
+    assert_eq!(primary_tier, Some(Ok(64)));
+    assert!(
+        !primary.widen_local_output(secondary, 256),
+        "missing secondary reactors"
+    );
+    let per_issuer = budget.used() - before;
+    // The epoll sets are already funded, as they are before real driver grants.
+    // Leave the other three issuers their actual charge, but not a window replacement.
+    let pressure = tight.then(|| {
+        budget
+            .reserve(budget.limit() - budget.used() - 3 * per_issuer)
+            .unwrap()
+    });
+    let state = |d: &PacketDriver| {
+        (
+            d.worker(),
+            d.owner_scope().bound_native_udp_buffers(),
+            d.local_output_window(),
+        )
+    };
+    let mut widened = false;
+    std::thread::scope(|threads| {
+        let mut grants = Vec::new();
+        let mut finishes = Vec::new();
+        let (report, tiers) = std::sync::mpsc::channel();
+        for poll in polls {
+            let (send, startup) = oneshot::channel::<StartupGrant>();
+            let (finish, released) = std::sync::mpsc::channel::<bool>();
+            let report = report.clone();
+            grants.push(send);
+            let runtime = tokio::runtime::Handle::current();
+            let capture = &endpoints;
+            let worker = threads.spawn(move || {
+                let mut bound = futures::executor::block_on(async {
+                    startup.await.unwrap().bind(&poll).await.unwrap()
+                });
+                report.send(state(&bound[0].driver)).unwrap();
+                if released.recv() == Ok(true) {
+                    let realm = bound.pop().unwrap();
+                    runtime.block_on(realm.driver.check_bound_udp_exchange(poll, capture));
+                }
+                for r in &mut bound {
+                    r.driver.service_closing(
+                        &mut Context::from_waker(std::task::Waker::noop()),
+                        Instant::now(),
+                    );
+                }
+            });
+            finishes.push((finish, worker));
+        }
+        drop(report);
+        futures::executor::block_on(StartupGrant::dispatch(
+            grants,
+            secondary,
+            Some(|bound: &mut [Vec<Realm>]| {
+                widened = primary.widen_local_output(bound, 256);
+            }),
+        ))
+        .unwrap();
+        let mut actual = vec![state(&primary.driver)];
+        actual.extend((0..3).map(|_| tiers.recv_timeout(Duration::from_secs(4)).unwrap()));
+        actual.sort_by_key(|s| s.0);
+        let window = if tight { (8, 64) } else { (32, 256) };
+        for (id, tier) in actual.into_iter().enumerate() {
+            assert_eq!(tier, (id, Some(Ok(64)), window), "worker issuer and window");
+        }
+        assert_eq!(widened, !tight);
+        if !tight {
+            gate.store(true, Ordering::Release);
+            endpoints.capture_ready().unwrap();
+            let (go, worker) = finishes.remove(0);
+            go.send(true).unwrap();
+            worker.join().unwrap();
+        } else {
+            endpoints.close();
+        }
+        drop(finishes);
+    });
+    primary.driver.service_closing(
+        &mut Context::from_waker(std::task::Waker::noop()),
+        Instant::now(),
+    );
+    drop(sets);
+    supervisor.run().await.unwrap();
+    drop((pressure, endpoints, primary_epoll));
+    assert_eq!(budget.used(), 0);
+    if tight {
+        println!(
+            "WAVE2_ISSUERS_EXECUTED secondary=3 buffers=64 narrow=true measured_net_bytes={per_issuer}"
+        );
+    } else {
+        println!("WIDE_ISSUERS_EXCHANGE_EXECUTED workers=4 buffers=64 window=32/256 secondary=1");
+    }
+}
+
+#[tokio::test]
+async fn cancelled_window_loan_returns_bound_drivers_on_the_issuer() {
+    let budget = MemoryBudget::new(CAPTURE_MEMORY);
+    let (endpoints, supervisor, mut groups) =
+        local_groups(2, &budget, Arc::new(false.into())).await;
+    let secondary = groups.pop().unwrap();
+    let scope = secondary[0].driver.owner_scope().clone();
+    let parked = Arc::new(Mutex::new(ParkedRealms::default()));
+    let (bound, wait) = oneshot::channel();
+    let (release, resume) = oneshot::channel();
+    let loan = WindowLoan {
+        groups: parked.clone(),
+        index: 0,
+    };
+    let grant = StartupGrant {
+        realms: secondary,
+        window: Some((loan, bound, resume)),
+    };
+    let poll = WorkerEpoll::new(&budget, 0).unwrap();
+    let worker = std::thread::spawn(move || {
+        futures::executor::block_on(grant.bind(&poll))
+            .err()
+            .unwrap()
+    });
+    wait.await.unwrap();
+    assert_eq!(parked.lock()[0].len(), 1);
+    match scope
+        .bound_native_udp_buffers()
+        .expect("parked driver must have a registered queue")
+    {
+        Ok(tier) => assert_eq!(tier, 64),
+        Err(Some(errno)) => assert!(matches!(
+            errno,
+            libc::EPERM | libc::EACCES | libc::ENOSYS | libc::EOPNOTSUPP
+        )),
+        Err(None) => assert_eq!(std::env::var("HONK_UDP_IO_BACKEND").as_deref(), Ok("epoll")),
+    }
+    drop(release);
+    assert_eq!(
+        worker.join().unwrap().to_string(),
+        "XDP window decision cancelled"
+    );
+    assert!(parked.lock()[0].is_empty());
+    assert_eq!(scope.bound_native_udp_buffers(), None);
+    endpoints.close();
+    for r in groups.iter_mut().flatten() {
+        r.driver.service_closing(
+            &mut Context::from_waker(std::task::Waker::noop()),
+            Instant::now(),
+        );
+    }
+    drop(groups);
+    assert_eq!(
+        supervisor.run().await.unwrap_err().to_string(),
+        "packet scope driver abandoned its scope before finish"
+    );
+    drop((scope, endpoints));
+    assert_eq!(budget.used(), 0);
+}
+
+#[tokio::test]
+async fn funded_epoll_reactors_allow_local_window_growth() {
+    let budget = MemoryBudget::new(CAPTURE_MEMORY);
+    let (endpoints, supervisor, mut groups) =
+        local_groups(2, &budget, Arc::new(false.into())).await;
+    let polls = [(); 2].map(|_| WorkerEpoll::new(&budget, 0).unwrap());
+    // Enough for both epoll queues, less than the eight-slab minimum for even one ring.
+    let pressure = budget
+        .reserve(budget.limit() - budget.used() - (256 << 10))
+        .unwrap();
+    for (r, poll) in groups.iter_mut().flatten().zip(&polls) {
+        r.driver.bind_worker_epoll(poll.fd.clone(), 0).unwrap();
+        assert!(matches!(
+            r.driver.owner_scope().bound_native_udp_buffers(),
+            Some(Err(_))
+        ));
+    }
+    drop(pressure);
+    let (primary, secondary) = groups.split_first_mut().unwrap();
+    assert!(primary[0].widen_local_output(secondary, 256));
+    endpoints.close();
+    for r in groups.iter_mut().flatten() {
+        assert_eq!(r.driver.local_output_window(), (32, 256));
+        r.driver.service_closing(
+            &mut Context::from_waker(std::task::Waker::noop()),
+            Instant::now(),
+        );
+    }
+    drop((groups, polls));
+    supervisor.run().await.unwrap();
+    drop(endpoints);
+    assert_eq!(budget.used(), 0);
+}
+
 #[test]
 fn admission_needs_one_member_and_enough_inherited_cpus() {
     let admitted = |workers, queues: &[usize], cpus: u8| {
