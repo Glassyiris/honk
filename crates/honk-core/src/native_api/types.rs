@@ -492,7 +492,8 @@ pub(super) async fn capabilities(state: &super::NativeState) -> Value {
         let dns_rules = super::dns::rules_capability(&active_config.dns.routing);
         (providers, dns_rules)
     };
-    providers["can_manage"] = json!(config.can_manage());
+    let can_manage = config.can_manage();
+    providers["can_manage"] = json!(can_manage);
     providers["create_unfetched"] = json!(true);
     let geodata = super::geodata::capability(state).await;
     let (routing_trace, rules) = {
@@ -531,10 +532,10 @@ pub(super) async fn capabilities(state: &super::NativeState) -> Value {
             "traffic_history": {"available":telemetry.record_traffic(),"max_window_seconds":super::telemetry::TRAFFIC_RETENTION.as_secs(),"max_points":super::telemetry::MAX_POINTS},
             "memory_history": {"available":telemetry.record_memory(),"max_window_seconds":super::telemetry::MEMORY_RETENTION.as_secs(),"max_points":super::telemetry::MAX_POINTS},
             "datapath": super::datapath::capability(),
-            "nodes": {"available": true, "can_manage":config.can_manage()},
+            "nodes": {"available": true, "can_manage":can_manage},
             "providers": providers,
             "geodata": geodata,
-            "groups": {"available": true, "config_patch":config.editable(), "selection": true, "max_patch_operations":super::groups::MAX_PATCH_OPERATIONS},
+            "groups": {"available": true, "can_create":can_manage, "config_patch":config.editable(), "selection": true, "max_patch_operations":super::groups::MAX_PATCH_OPERATIONS},
             "probes": state.observation.probes.capability(),
             "connections": {
                 "available": true,

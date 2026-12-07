@@ -38,6 +38,7 @@ Source administration needs a captured `.dae` startup. Writes also need `config_
 | GET | `/api/v1/nodes/{id}` | One node in the list projection; unknown IDs return 404. |
 | DELETE | `/api/v1/nodes/{id}` | Remove a main-source inline node or chain. Returns `{deleted:0\|1}`. |
 | GET | `/api/v1/groups`, `/api/v1/groups/{groupId}` | Read-only group observations, direct members, config revision and captured health; the list follows configuration order. |
+| POST | `/api/v1/groups` | Create a group in the writable main source. Returns `201`, its `Location` and the committed group detail. |
 | GET | `/api/v1/groups/{groupId}/config` | Read `{name,policy,config}` with the accepted revision as the `ETag`. |
 | PUT | `/api/v1/groups/{groupId}/selection` | Select one direct member for `tcp`, `udp` or `both`. |
 | DELETE | `/api/v1/groups/{groupId}/selection` | Clear an automatic group's pin for `tcp`, `udp` or `both`. |
@@ -422,6 +423,8 @@ Revisions, sequence and elapsed microseconds are safe JSON integers. Display fie
 Unrepresentable or oversized text, and step or byte overflow, stay explicit partial evidence, without discarding causal IDs or outcomes. Retained rule displays belong to the captured generation and are never rebuilt from current configuration.
 
 ### Nodes and groups
+
+When `resources.groups.can_create` is true, `POST /groups` accepts `name`, `policy` (matching `kind` and `native`) and a nonempty `member_ids` array of distinct node or subgroup IDs. Optional `exit`, `default_member_id`, `final_outbound`, `tolerance`, `idle_timeout`, `interrupt_connections` and `check_url` use the same values as group configuration edits. For example: `{"name":"Work","policy":{"kind":"selector","native":"selector"},"member_ids":["<node-id>"]}`. An empty list returns 400; a group name already declared in any source returns 409. Writes disabled or protected content return 403; an unavailable or read-only main source returns 404. Creation is synchronous, without an idempotency key or operation to poll.
 
 `Node.stream_transport` is an optional nullable string projected from accepted Trojan, VMess or VLESS configuration. Its values are `tcp`, `ws`, `grpc` or `xhttp`, and `splithttp` is accepted as an alias for `xhttp`. honk returns null when the value is unrecognized or inapplicable. The field describes configured transport, not negotiation or health.
 

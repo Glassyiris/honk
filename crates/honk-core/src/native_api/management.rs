@@ -158,6 +158,7 @@ fn validate_provider_options(
 
 pub(super) enum Action {
     CreateNode,
+    CreateGroup,
     CreateProvider,
     EditProvider(String),
     DeleteNode(String),
@@ -167,6 +168,7 @@ pub(super) enum Action {
 pub(super) enum Mutation {
     CreateNode { name: String, source: NodeSource },
     CreateProvider(ProviderCreate),
+    CreateGroup(Box<super::groups::GroupCreate>),
     EditProvider { id: String, patch: ProviderPatch },
     DeleteNode(String),
     DeleteProvider(String),
@@ -338,6 +340,11 @@ pub(super) async fn mutate(
     request: Request,
     id: &RequestId,
 ) -> Result<Response, ApiError> {
+    if matches!(action, Action::CreateGroup)
+        && let Some(WriteRefusal::WritesDisabled) = state.observation.configuration.write_refusal()
+    {
+        return Err(config::denied().with_reason(WriteRefusal::WritesDisabled));
+    }
     state.observation.configuration.manage_admission()?;
     let deleting = matches!(action, Action::DeleteNode(_) | Action::DeleteProvider(_));
     parse_query(request.uri(), &[], id)?;
@@ -366,6 +373,18 @@ pub(super) async fn mutate(
                     state.observation.providers.caches(),
                 )?;
                 Mutation::EditProvider { id, patch }
+            }
+            Action::CreateGroup => {
+                let group: super::groups::GroupCreate = super::body::decode(&body, invalid)?;
+                if state
+                    .observation
+                    .configuration
+                    .current_secrets()
+                    .contains(&group.name)
+                {
+                    return Err(config::denied().with_reason(WriteRefusal::ListenerSecretInContent));
+                }
+                Mutation::CreateGroup(Box::new(group))
             }
             Action::CreateNode => {
                 let input: NodeCreate = super::body::decode(&body, invalid)?;

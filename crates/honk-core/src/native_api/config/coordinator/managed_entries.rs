@@ -1,4 +1,5 @@
 use super::*;
+use crate::native_api::groups::MemberExpectation;
 use crate::native_api::management::{Completion, Mutation, NodeSource};
 use honk_config::parser::source_edit::{
     SubscriptionEdit, append_chain_node_source, append_node_source, append_subscription_source,
@@ -18,6 +19,10 @@ struct PlannedEdit {
 }
 
 enum PlannedOutcome {
+    CreateGroup {
+        name: String,
+        members: MemberExpectation,
+    },
     CreateNode {
         name: String,
     },
@@ -32,6 +37,7 @@ enum PlannedOutcome {
 }
 
 enum PreparedOutcome {
+    CreateGroup(String),
     CreateNode(Option<uuid::Uuid>),
     CreateProvider(Option<uuid::Uuid>),
     EditProvider {
@@ -45,12 +51,19 @@ impl PlannedOutcome {
     fn new_provider(&self) -> Option<String> {
         match self {
             Self::CreateProvider { name } => Some(name.clone()),
-            Self::CreateNode { .. } | Self::EditProvider { .. } | Self::Delete => None,
+            Self::CreateNode { .. }
+            | Self::CreateGroup { .. }
+            | Self::EditProvider { .. }
+            | Self::Delete => None,
         }
     }
 
-    fn resolve(self, candidate: &Config) -> PreparedOutcome {
-        match self {
+    fn resolve(self, candidate: &Config) -> Result<PreparedOutcome, ApiError> {
+        Ok(match self {
+            Self::CreateGroup { name, members } => {
+                members.check(candidate, &name)?;
+                PreparedOutcome::CreateGroup(name)
+            }
             Self::CreateNode { name } => PreparedOutcome::CreateNode(
                 candidate
                     .nodes
@@ -73,7 +86,7 @@ impl PlannedOutcome {
                 had_replaced_nodes,
             },
             Self::Delete => PreparedOutcome::Delete,
-        }
+        })
     }
 }
 
@@ -81,7 +94,10 @@ impl PreparedOutcome {
     fn deferred_provider(&self) -> Option<uuid::Uuid> {
         match *self {
             Self::CreateProvider(id) => id,
-            Self::CreateNode(_) | Self::EditProvider { .. } | Self::Delete => None,
+            Self::CreateNode(_)
+            | Self::CreateGroup(_)
+            | Self::EditProvider { .. }
+            | Self::Delete => None,
         }
     }
 }
@@ -93,6 +109,13 @@ fn plan_manage(
     mutation: Mutation,
 ) -> Result<Plan, ApiError> {
     let edit = match mutation {
+        Mutation::CreateGroup(group) => {
+            let (content, name, members) = group.append(main, active, &catalog.snapshot())?;
+            PlannedEdit {
+                content,
+                outcome: PlannedOutcome::CreateGroup { name, members },
+            }
+        }
         Mutation::CreateNode { name, source } => {
             if active.nodes.iter().any(|node| node.name == name) {
                 return Err(management::conflict());
@@ -308,7 +331,7 @@ impl Worker {
         group_manager: &honk_outbound::group::SharedGroupManager,
         alive_set: &honk_outbound::alive::AliveDialerSet,
     ) -> Result<Completion, ApiError> {
-        let active = self.active.read().await.clone();
+        let active = self.active.read().await;
         let accepted = self.service.manage_admission()?;
         let edit = match plan_manage(&active, &accepted.update.sources[0], catalog, mutation)? {
             Plan::AlreadyDeleted => return Ok(Completion::Deleted(0)),
@@ -328,7 +351,7 @@ impl Worker {
         alive_set: &honk_outbound::alive::AliveDialerSet,
     ) -> Result<Completion, ApiError> {
         let main = &accepted.update.sources[0];
-        let (candidate, sources, diagnostics, committed) = self
+        let ((candidate, sources, diagnostics, committed), prepared) = self
             .prepare_replace(
                 &accepted.ids[&main.path],
                 edit.content,
@@ -338,9 +361,9 @@ impl Worker {
                 },
                 edit.outcome.new_provider(),
                 self.service.principal(),
+                move |candidate| edit.outcome.resolve(candidate),
             )
             .await?;
-        let prepared = edit.outcome.resolve(&candidate);
         let deferred = prepared.deferred_provider();
         self.begin_record(&committed);
         let completion = self
@@ -391,6 +414,30 @@ impl Worker {
     ) -> Result<Completion, ApiError> {
         match outcome {
             PreparedOutcome::Delete => Ok(Completion::Deleted(1)),
+            PreparedOutcome::CreateGroup(name) => {
+                let _active = self.active.read().await;
+                let identity = catalog.snapshot();
+                let id = identity
+                    .groups
+                    .get(&name)
+                    .and_then(|id| uuid::Uuid::parse_str(id).ok())
+                    .ok_or_else(unavailable_resource)?;
+                let manager = group_manager.read().clone();
+                let group = manager.group(&name).ok_or_else(unavailable_resource)?;
+                let (value, _) = crate::native_api::catalog::group_document_value(
+                    &self.service,
+                    &manager,
+                    group,
+                    &identity,
+                    alive_set,
+                    crate::native_api::catalog::GroupView::Detail,
+                );
+                Ok(Completion::Created {
+                    collection: "groups",
+                    id,
+                    value,
+                })
+            }
             PreparedOutcome::CreateNode(id) => {
                 // Capture under the publication barrier before the queue can delete this resource.
                 let active = self.active.read().await;

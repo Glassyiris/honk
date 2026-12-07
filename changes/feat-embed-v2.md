@@ -9,3 +9,4 @@ Fixed
 - Providers distinguish automatic and manual refreshes from idle state. Refresh events and conflicts identify the corresponding provider or manual operation.
 - Hourly and daily usage now include userspace connection counts, even when no bytes were transferred.
 - Revision metadata distinguishes the previous head from the historical revision selected for restoration.
+- The native API can create a group with explicit members in the writable main configuration and return its committed settings.

@@ -230,10 +230,11 @@ impl Worker {
                         Precondition::Source(if_match),
                         None,
                         &reservation.principal,
+                        |_| Ok(()),
                     )
                     .await
                 {
-                    Ok((candidate, sources, diagnostics, committed)) => {
+                    Ok(((candidate, sources, diagnostics, committed), ())) => {
                         self.replace_operation(
                             &id,
                             ActivationRequest {
@@ -689,7 +690,7 @@ impl Worker {
                 return Err(groups::rename_error());
             }
             if let Some(members) = &changes.members {
-                members.check(&validated.config, final_name)?;
+                members.expected.check(&validated.config, final_name)?;
             }
             let recheck = || {
                 #[cfg(test)]
@@ -725,14 +726,15 @@ impl Worker {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn prepare_replace(
+    async fn prepare_replace<T: Send + 'static>(
         &self,
         source_id: &str,
         content: String,
         condition: Precondition,
         new_provider: Option<String>,
         principal: &str,
-    ) -> Result<Prepared, ApiError> {
+        project: impl FnOnce(&Config) -> Result<T, ApiError> + Send + 'static,
+    ) -> Result<(Prepared, T), ApiError> {
         if content.len() > MAX_SOURCE_BYTES {
             return Err(too_large());
         }
@@ -823,6 +825,7 @@ impl Worker {
                 Some(&source_id),
                 Some(&accepted.ids),
             )?;
+            let projection = project(&validated.config)?;
             let recheck = Box::new(|| {
                 #[cfg(test)]
                 if let Some(hook) = before_replace {
@@ -839,7 +842,7 @@ impl Worker {
             let committed = pin
                 .commit(&content, &validated.sources, &principal, recheck)
                 .map_err(refused)?;
-            Ok(prepared(validated, diagnostics, committed))
+            Ok((prepared(validated, diagnostics, committed), projection))
         })
         .await
         .map_err(|_| unavailable())?

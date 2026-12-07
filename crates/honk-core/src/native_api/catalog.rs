@@ -607,7 +607,7 @@ fn score_runtime(
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum GroupView {
+pub(super) enum GroupView {
     Summary,
     Detail,
     Config,
@@ -843,13 +843,29 @@ async fn group_document(
         .group_name(group_id)
         .ok_or_else(|| group_not_found(id))?;
     let group = manager.group(name).ok_or_else(|| group_not_found(id))?;
-    let revision = state
-        .observation
-        .configuration
+    Ok(group_document_value(
+        &state.observation.configuration,
+        &manager,
+        group,
+        &identity,
+        &state.alive_set,
+        view,
+    ))
+}
+
+pub(super) fn group_document_value(
+    service: &super::config::ConfigService,
+    manager: &GroupManager,
+    group: &Group,
+    identity: &CatalogIdentity,
+    alive: &AliveDialerSet,
+    view: GroupView,
+) -> (Value, String) {
+    let revision = service
         .sources
         .revision()
         .unwrap_or_else(|| identity.revision.clone());
-    let mut value = group_value(&manager, group, &identity, &state.alive_set, view);
+    let mut value = group_value(manager, group, identity, alive, view);
     match view {
         GroupView::Config => {}
         GroupView::Summary => {
@@ -857,7 +873,7 @@ async fn group_document(
         }
         GroupView::Detail => {
             value["config_revision"] = json!(revision);
-            if state.observation.configuration.group_writable(name) {
+            if service.group_writable(&group.name) {
                 let mutable: Vec<_> = super::groups::PatchField::ALL
                     .into_iter()
                     .map(super::groups::PatchField::wire_name)
@@ -867,8 +883,8 @@ async fn group_document(
             }
         }
     }
-    let value = super::config::administrative_projection(state, value)?;
-    Ok((value, revision))
+    service.current_secrets().mask_value(&mut value);
+    (value, revision)
 }
 
 fn group_not_found(id: &RequestId) -> ApiError {

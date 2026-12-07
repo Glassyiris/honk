@@ -35,6 +35,7 @@ listener 預設關閉，需要在設定裡明確啟用 [`experimental.native_api
 | GET | `/api/v1/nodes/{id}` | 回傳單一節點，欄位與清單相同；未知 ID 回傳 404。 |
 | DELETE | `/api/v1/nodes/{id}` | 刪除主檔案的 inline 或鏈式節點，回傳 `{deleted:0\|1}`。 |
 | GET | `/api/v1/groups`、`/api/v1/groups/{groupId}` | 唯讀的代理群組觀測，含直接成員、設定修訂與擷取的健康資料；清單依設定中的宣告順序排列。 |
+| POST | `/api/v1/groups` | 在可寫的主檔案中建立代理群組，回傳 `201`、`Location` 及已生效的群組詳細資料。 |
 | GET | `/api/v1/groups/{groupId}/config` | 讀取 `{name,policy,config}`，`ETag` 為已接受的修訂。 |
 | PUT | `/api/v1/groups/{groupId}/selection` | 依直接成員 ID 設定 `tcp`、`udp` 或 `both` 的選擇。寫入 Selector 會替換它的選擇；寫入自動代理群組會固定成員。 |
 | DELETE | `/api/v1/groups/{groupId}/selection` | 清除自動代理群組在 `tcp`、`udp` 或 `both` 上的固定成員。 |
@@ -403,6 +404,8 @@ flow 清單接受 `network/state/connection_id/detail/limit/cursor`。最多保�
 識別符號單獨驗證。無法表示或超限的文字、步驟或位元組預算溢位，都會明確回報為證據不完整，不會丟棄因果 ID 或結果。保留的規則展示屬於擷取時的 generation，不從目前設定重建。
 
 ### 節點與代理群組
+
+`resources.groups.can_create` 為真時，`POST /groups` 接受 `name`、`policy`（`kind` 與 `native` 相同）以及非空的 `member_ids` 陣列，成員必須是互不重複的節點或子群組 ID。選用的 `exit`、`default_member_id`、`final_outbound`、`tolerance`、`idle_timeout`、`interrupt_connections` 與 `check_url` 使用和群組設定編輯相同的值。空清單回傳 `400`；與任何來源中的既有群組同名回傳 `409`。停用寫入或請求內容含受保護金鑰時回傳 `403`，主檔案無法使用或唯讀時回傳 `404`。建立作業是同步的，不使用冪等鍵，也不必輪詢。
 
 `Node.stream_transport` 是可選、可為 null 的字串，反映已接受的 Trojan/VMess/VLESS 設定：`tcp`、`ws`、`grpc` 或 `xhttp`，包括 `splithttp` 別名。無法識別或不適用時，honk 回傳 null。這個欄位表示設定中的傳輸方式，不表示協商結果或健康狀態。
 

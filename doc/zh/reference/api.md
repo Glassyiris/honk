@@ -35,6 +35,7 @@ listener 默认关闭，要在配置里显式启用 [`experimental.native_api`](
 | GET | `/api/v1/nodes/{id}` | 返回单个节点，字段与列表相同；未知 ID 返回 404。 |
 | DELETE | `/api/v1/nodes/{id}` | 删除主源内联或链式节点，返回 `{deleted:0\|1}`。 |
 | GET | `/api/v1/groups`、`/api/v1/groups/{groupId}` | 只读的代理组观测，含直接成员、配置修订和捕获的健康数据；列表按配置中的声明顺序排列。 |
+| POST | `/api/v1/groups` | 在可写主源中创建代理组，返回 `201`、`Location` 和已生效的组详情。 |
 | GET | `/api/v1/groups/{groupId}/config` | 读取 `{name,policy,config}`，`ETag` 为已接受的修订。 |
 | PUT | `/api/v1/groups/{groupId}/selection` | 按直接成员 ID 设置 `tcp`、`udp` 或 `both` 的选择。写入 Selector 会替换它的选择；写入自动代理组会固定成员。 |
 | DELETE | `/api/v1/groups/{groupId}/selection` | 清除自动代理组在 `tcp`、`udp` 或 `both` 上的固定成员。 |
@@ -405,6 +406,8 @@ Score 的 `previous_leaf_node_id` 和 `previous_member_id` 分开记录：仅有
 标识符单独校验。无法表示或超限的文本、步骤或字节预算溢出，都会明确报告为证据不完整，不会丢掉因果 ID 或结果。保留下来的规则展示属于捕获时的 generation，不从当前配置重建。
 
 ### 节点与代理组
+
+`resources.groups.can_create` 为真时，`POST /groups` 接受 `name`、`policy`（`kind` 与 `native` 相同）及非空的 `member_ids` 数组，成员须为互不重复的节点或子组 ID。可选的 `exit`、`default_member_id`、`final_outbound`、`tolerance`、`idle_timeout`、`interrupt_connections` 和 `check_url` 与组配置编辑使用相同的值。空列表返回 `400`；与任何源中已有组同名返回 `409`。禁写或请求内容含受保护密钥返回 `403`，主源不可用或只读返回 `404`。创建是同步操作，不使用幂等键，无须轮询。
 
 `Node.stream_transport` 是可选、可为 null 的字符串，反映已接受的 Trojan/VMess/VLESS 配置：`tcp`、`ws`、`grpc` 或 `xhttp`，包括 `splithttp` 别名。无法识别或不适用时，honk 返回 null。这个字段表示配置的传输方式，不表示协商结果或健康状态。
 

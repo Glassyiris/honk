@@ -270,7 +270,7 @@ impl ConfigService {
         self.manage_admission().is_ok()
     }
 
-    /// The refusal `/nodes` and `/providers` writes get while the main source cannot take them.
+    /// The refusal managed entry writes get while the main source cannot take them.
     pub(super) fn manage_admission(&self) -> Result<Accepted, ApiError> {
         let accepted = self.sources.accepted.read().clone();
         if let Some(reason) = self.write_refusal() {
@@ -656,7 +656,7 @@ fn not_found() -> ApiError {
         None,
     )
 }
-fn too_large() -> ApiError {
+pub(super) fn too_large() -> ApiError {
     ApiError::new(
         StatusCode::PAYLOAD_TOO_LARGE,
         ErrorCode::RequestTooLarge,

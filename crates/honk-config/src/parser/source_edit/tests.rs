@@ -1120,3 +1120,34 @@ fn group_rename_handles_multiline_must_and_rejects_unquotable_names() {
         assert_eq!(reparsed.routing.default_must, default_must);
     }
 }
+
+#[test]
+fn append_group_preserves_source_and_literal_member_filters() {
+    let old = "group { Old {} } # keep\r\nrouting { fallback: Old }\r\n";
+    let loaded = managed_source(old);
+    let src = &loaded.sources[0];
+    let fields = [
+        (GroupField::Policy, "selector".into()),
+        (GroupField::Default, "one node".into()),
+    ];
+    let members = [
+        StaticGroupMember::Node("one node"),
+        StaticGroupMember::Group("Old"),
+    ];
+    let edited = src
+        .append_group_source("New group", &fields, &members)
+        .unwrap();
+    assert!(edited.contains("# keep\r\nrouting { fallback: Old }\r\n"));
+    assert!(!edited.replace("\r\n", "").contains('\n'));
+    let config = managed_source(&edited).config;
+    assert_eq!(config.groups.len(), 2);
+    let new = &config.groups[1];
+    assert_eq!(new.name, "New group");
+    assert_eq!(new.default.as_deref(), Some("one node"));
+    assert_eq!(new.groups, ["Old"]);
+    assert_eq!(new.filters, ["name('one node')"]);
+    for name in ["two {} broken", "must_rules", "asis", "must_direct"] {
+        assert!(src.append_group_source(name, &fields, &members).is_err());
+    }
+    assert!(src.append_group_source("Empty", &fields, &[]).is_err());
+}
