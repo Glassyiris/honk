@@ -605,7 +605,12 @@ impl PacketTransport for UdpSocketTransport {
         true
     }
     async fn send_packet(&self, data: &[u8]) -> std::io::Result<()> {
-        self.socket.send_to(data, self.relay_addr).await?;
+        self.socket
+            .send_to(data, self.relay_addr)
+            .await
+            .map_err(|e| {
+                crate::socket_error::PhysicalSocketError::annotate(self.relay_addr.ip(), e)
+            })?;
         Ok(())
     }
     async fn recv_packet(&self, buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {

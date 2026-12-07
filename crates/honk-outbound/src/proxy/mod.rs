@@ -35,9 +35,9 @@ pub use error::{
     packet_rejection, target_failure, tunnel_unsupported,
 };
 pub(crate) use error::{
-    io_packet_rejection, io_target_failure, node_failure_cause, node_failure_episode,
-    quic_carrier_error, quic_carrier_io_error, retain_typed_io_error, send_size_refusal,
-    shared_failure_cause,
+    io_packet_rejection, io_target_failure, next_cause, node_failure_cause, node_failure_episode,
+    nonphysical_hop, quic_carrier_error, quic_carrier_io_error, retain_typed_io_error,
+    send_size_refusal, shared_failure_cause,
 };
 pub use outbound::{
     PacketOutbound, ProbeableOutbound, SharedSourceOutbound, TcpOutbound, TunnelDialOptions,

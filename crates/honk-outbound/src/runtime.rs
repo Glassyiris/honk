@@ -925,6 +925,11 @@ pub struct OutboundRuntimeRegistry {
 pub type SharedRuntimeRegistry = Arc<parking_lot::RwLock<Arc<OutboundRuntimeRegistry>>>;
 
 impl OutboundRuntimeRegistry {
+    /// Outer send drops belong to this plane, never to an individual WireGuard waiter.
+    pub fn wireguard_socket_errors(&self) -> &crate::socket_error::SocketErrorObserver {
+        &self.wireguard.socket_errors
+    }
+
     /// Build and validate a registry from the generation's node set.
     pub fn build(nodes: &[Node]) -> Result<Self, RuntimeRegistryError> {
         Self::build_reusing(

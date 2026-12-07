@@ -19,6 +19,7 @@ pub mod reality;
 pub mod runtime;
 pub(crate) mod session;
 mod shared_error;
+pub mod socket_error;
 #[cfg(test)]
 mod test_support;
 pub mod tls;

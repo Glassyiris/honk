@@ -317,10 +317,11 @@ impl BootstrapResolver {
 
     async fn exchange_tcp(&self, query: &[u8]) -> io::Result<Vec<u8>> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let mut stream = crate::util::connect_marked_addr(
+        let mut stream = crate::util::connect_marked_addr_observed(
             self.server,
             Some(crate::util::bypass_mark()),
             QUERY_TIMEOUT,
+            crate::util::TcpPeer::Resolver,
         )
         .await?;
         stream

@@ -609,6 +609,7 @@ impl ChainHandler {
                 result => result,
             }
             .map_err(|(index, error)| {
+                let error = crate::socket_error::at_hop(index, error);
                 if purpose == DialPurpose::ConfiguredTcp {
                     return error;
                 }

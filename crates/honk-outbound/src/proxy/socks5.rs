@@ -405,9 +405,13 @@ impl Socks5Handler {
             anyhow::bail!("SOCKS5 UDP domain exceeds 255 bytes");
         }
         let (socket, relay_addr, control) = Self::udp_association(node, connect_timeout).await?;
-        socket.connect(relay_addr).await?;
+        socket
+            .connect(relay_addr)
+            .await
+            .map_err(|e| crate::socket_error::PhysicalSocketError::annotate(relay_addr.ip(), e))?;
         Ok(Socks5UdpTransport {
             socket,
+            relay_ip: relay_addr.ip(),
             control,
             legacy_recv: Default::default(),
             target_addr: target,
@@ -427,6 +431,7 @@ enum WireSource<'a> {
 #[derive(Debug)]
 struct Socks5UdpTransport {
     socket: UdpSocket,
+    relay_ip: std::net::IpAddr,
     control: TcpStream,
     // Only legacy concurrent receivers share storage. A source driver owns its wire slots.
     legacy_recv: tokio::sync::Mutex<Option<DatagramSlot>>,
