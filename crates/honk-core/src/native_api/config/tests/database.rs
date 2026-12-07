@@ -747,6 +747,34 @@ async fn import_export_and_activate_record_revisions() {
     error(response, StatusCode::NOT_FOUND, "resource_not_found").await;
 
     let list = fixture.get(REVISIONS).await;
+    let detail = fixture.get(&format!("{REVISIONS}/3")).await;
+    assert_eq!(detail["parent"], 2);
+    assert_eq!(detail["restored_from"], 1);
+    assert_eq!(list["revisions"][0]["restored_from"], 1);
+    assert_eq!(
+        list["revisions"][1].get("restored_from"),
+        Some(&Value::Null)
+    );
+    let renamed = ok(fixture
+        .request(Method::PATCH, &format!("{REVISIONS}/3"))
+        .json(&json!({"name":"restored"}))
+        .send()
+        .await
+        .unwrap())
+    .await;
+    assert_eq!(renamed["parent"], 2);
+    assert_eq!(renamed["restored_from"], 1);
+    let noop = operation(
+        &fixture,
+        &format!("{REVISIONS}/3/activate"),
+        "same-head",
+        json!({}),
+    )
+    .await;
+    assert_eq!(noop["status"], "succeeded");
+    let after = fixture.get(REVISIONS).await;
+    assert_eq!(after["active"], 3);
+    assert_eq!(after["revisions"].as_array().unwrap().len(), 3);
     assert_eq!(list["active"], 3);
     assert_eq!(list["max_revisions"], 50);
     let rows: Vec<_> = list["revisions"]

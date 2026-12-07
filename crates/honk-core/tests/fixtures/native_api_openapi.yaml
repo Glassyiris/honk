@@ -7678,10 +7678,14 @@ components:
   schemas:
     HonkRevision:
       type: object
-      required: [revision, parent, name, created_at, principal, origin, content_sha256, bytes, sources]
+      required: [revision, parent, restored_from, name, created_at, principal, origin, content_sha256, bytes, sources]
       properties:
         revision: {type: integer, minimum: 1}
         parent: {type: [integer, 'null'], minimum: 1}
+        restored_from:
+          type: [integer, 'null']
+          minimum: 1
+          description: Revision selected when activating historical content; null for other origins, legacy rows, or after the selected revision is pruned.
         name: {type: [string, 'null']}
         created_at: {$ref: '#/components/schemas/Timestamp'}
         principal: {type: string}

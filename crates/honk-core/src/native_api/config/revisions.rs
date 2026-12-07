@@ -142,7 +142,7 @@ pub(super) fn metadata(
 ) -> Value {
     let created_at = SystemTime::UNIX_EPOCH
         + std::time::Duration::from_secs(u64::try_from(row.created_at).unwrap_or(0));
-    json!({"revision":row.number, "parent":row.parent, "name":row.name.as_deref().map(|name| secrets.mask_borrowed(name)),
+    json!({"revision":row.number, "parent":row.parent, "restored_from":row.restored_from, "name":row.name.as_deref().map(|name| secrets.mask_borrowed(name)),
         "created_at":timestamp(created_at), "principal":row.principal, "origin":row.origin,
         "content_sha256":row.content_sha256, "bytes":row.bytes,
         "sources":row.sources.iter().map(|(path,sha256)| json!({"path":secrets.mask_borrowed(path),"sha256":sha256})).collect::<Vec<_>>()})

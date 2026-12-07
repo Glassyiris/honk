@@ -71,7 +71,7 @@ impl From<StateError> for StoreError {
 pub(crate) enum Origin {
     Import,
     Write,
-    Activate,
+    Activate(i64),
 }
 
 impl Origin {
@@ -79,7 +79,14 @@ impl Origin {
         match self {
             Self::Import => "import",
             Self::Write => "write",
-            Self::Activate => "activate",
+            Self::Activate(_) => "activate",
+        }
+    }
+
+    fn restored_from(self) -> Option<i64> {
+        match self {
+            Self::Activate(number) => Some(number),
+            Self::Import | Self::Write => None,
         }
     }
 }
@@ -89,6 +96,7 @@ impl Origin {
 pub(crate) struct RevisionInfo {
     pub(crate) number: i64,
     pub(crate) parent: Option<i64>,
+    pub(crate) restored_from: Option<i64>,
     pub(crate) name: Option<String>,
     pub(crate) created_at: i64,
     pub(crate) principal: String,
@@ -100,7 +108,7 @@ pub(crate) struct RevisionInfo {
 }
 
 const REVISION_ROWS: &str =
-    "SELECT number,parent,name,created_at,principal,origin,content_sha256,bytes,sources
+    "SELECT number,parent,name,created_at,principal,origin,content_sha256,bytes,sources,restored_from
     FROM revision WHERE number BETWEEN ?1 AND ?2 ORDER BY number DESC";
 
 impl RevisionInfo {
@@ -109,6 +117,7 @@ impl RevisionInfo {
             Self {
                 number: row.get(0)?,
                 parent: row.get(1)?,
+                restored_from: row.get(9)?,
                 name: row.get(2)?,
                 created_at: row.get(3)?,
                 principal: row.get(4)?,
@@ -953,8 +962,8 @@ fn insert(
         .map_or(0, |elapsed| elapsed.as_secs() as i64);
     connection
         .execute(
-            "INSERT INTO revision (parent, created_at, principal, origin, root, sources, content_sha256, bytes)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO revision (parent, created_at, principal, origin, root, sources, content_sha256, bytes, restored_from)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 parent,
                 created_at,
@@ -964,6 +973,7 @@ fn insert(
                 text,
                 digest(text.as_bytes()),
                 i64::try_from(bytes).map_err(|_| StoreError::Invalid)?,
+                origin.restored_from(),
             ],
         )
         .map_err(sql)?;

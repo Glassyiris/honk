@@ -567,6 +567,13 @@ fn corrupt_head_recovers_without_reimport() {
         let rows = ok(&r, Method::GET, REVS, None).await;
         assert_eq!(rows["active"], 2);
         assert_eq!(rows["revisions"].as_array().unwrap().len(), 2);
+        assert!(
+            rows["revisions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|r| r.get("restored_from") == Some(&Value::Null))
+        );
         assert_eq!(
             send(&r, Method::GET, "/api/v1/groups", None, None).await.0,
             StatusCode::SERVICE_UNAVAILABLE
@@ -594,6 +601,17 @@ fn corrupt_head_recovers_without_reimport() {
         e.stop_tunnel().await.unwrap();
     });
     recovered.shutdown().unwrap();
+    {
+        let db = rusqlite::Connection::open(&path).unwrap();
+        let (rows, restored): (u32, u32) = db
+            .query_row(
+                "SELECT count(*),count(restored_from) FROM revision",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((rows, restored), (2, 0));
+    }
     std::fs::write(path, b"not a SQLite file: classified-fixture").unwrap();
     let Err(error) = EmbeddedRuntime::open(options()) else {
         panic!("corrupt SQLite accepted")

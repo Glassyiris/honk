@@ -297,8 +297,8 @@ impl Worker {
                         },
                     );
                 } else {
-                    let origin =
-                        (!current).then_some(crate::native_api::store::db::Origin::Activate);
+                    let origin = (!current)
+                        .then_some(crate::native_api::store::db::Origin::Activate(number));
                     let prepared = self
                         .prepare_revision(number, &reservation.principal, origin)
                         .await;
