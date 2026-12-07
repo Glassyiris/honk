@@ -96,6 +96,53 @@ async fn explicit_management(router: &Router, node: &TcpListener, feed: &TcpList
 }
 
 #[tokio::test]
+async fn illegal_tun_setting_is_rejected_before_standby_publication() {
+    if crate::test_support::run_exact_in_child(
+        "HONK_EMBED_CHILD",
+        "embed::tests::standby::illegal_tun_setting_is_rejected_before_standby_publication",
+    ) {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let engine = EmbeddedEngine::open(options(dir.path())).await.unwrap();
+    let router = engine.api_router();
+    let before = ok(&router, Method::GET, "/api/v1/config", None).await;
+    let runtime = ok(&router, Method::GET, "/api/v1/runtime", None).await;
+    assert_eq!(runtime["lifecycle"]["state"], "standby");
+    let generation = runtime["generation"]["active_id"].as_str().unwrap();
+    let head = before["x-honk"]["store"]["revision"].as_i64().unwrap();
+    let source = &before["sources"][0];
+    let hash = source["content_sha256"].as_str().unwrap();
+    let content = source["content"]
+        .as_str()
+        .unwrap()
+        .replace("nfqueue_enable: false", "nfqueue_enable: true");
+    let (status, body) = send(
+        &router,
+        Method::PUT,
+        &format!("/api/v1/config/sources/{}", source["id"].as_str().unwrap()),
+        Some(json!({"content":content})),
+        Some(hash),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["error"]["code"], "unsupported_value");
+    assert!(
+        body["error"]["details"]["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["code"] == "unsupported-embedded-tun-setting")
+    );
+    let after = ok(&router, Method::GET, "/api/v1/config", None).await;
+    let runtime = ok(&router, Method::GET, "/api/v1/runtime", None).await;
+    assert_eq!(after["sources"][0]["content_sha256"], hash);
+    assert_eq!(after["x-honk"]["store"]["revision"], head);
+    assert_eq!(runtime["generation"]["active_id"], generation);
+    engine.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn standby_survives_edits_and_two_capture_epochs_without_autonomous_connections() {
     if crate::test_support::run_exact_in_child(
         "HONK_EMBED_CHILD",
