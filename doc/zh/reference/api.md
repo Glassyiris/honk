@@ -683,6 +683,10 @@ warning 里有源 ID 和按列表方式遮蔽的路径。换成任何源里都�
 
 校验请求用 `Content-Type: application/json`，例如 `{"mode":"syntax","sources":[{"id":"candidate","content":"..."}]}`。`mode` 可以是 `syntax` 或 `full`，每个来源的 `id` 和 `path` 都可以省略。`syntax` 只解析提交的文档；路径只作来源标签，不授权文件访问，也不会去跟随磁盘上的 include。
 
+当 `resources.config_validate.x-honk.diff` 为真时，发送 `"mode":"full","include_diff":true` 可比较语义变化。省略或关闭此选项时，响应不含 `diff`；在 `syntax` 模式下请求比较会返回 `422 unsupported_value`。候选配置无效或处于没有运行代次的恢复模式时，返回 `diff:null`。
+
+`diff.base_generation_id` 和 `base_revision` 标识比较基线；没有已接受的源时，修订号为 `null`。`changed` 仅涵盖列出的部分。节点排除订阅拉取的节点，组比较配置选项与静态成员，订阅和生效的具名 DNS 上游只显示遮蔽后的名称。流量、DNS 请求和响应规则按出现次数与顺序比较，单独报告兜底变化，条目只含从 0 开始的位置。全局配置、数据路径和资源只报告是否变化。各部分的计数不截断，最多列出 64 项，超出时 `truncated` 为真。名称最多 128 个 UTF-8 字节，不安全的名称不显示。比较不会应用候选配置。
+
 省略的 `sources[].id` 依次默认为 `source-1`、`source-2`，以此类推。ID 是 1–128 字节的 ASCII 字母、数字、`-`、`_` 或 `.`，在请求内唯一，只用于标注诊断。提供的路径必须非空且唯一。ID 或路径无效、`sources` 是空数组时返回 400；来源超过 32 个返回 413；`mode` 未知返回 422。
 
 诊断对象是 `{level,source_id,line,column,span,code,message}`。`level` 为 `error`、`warning` 或 `info`。解析器能定位源码范围时，`span` 为 `{start_line,start_column,end_line,end_column}`。行号和 UTF-8 字节列均从 1 开始，终点不包含在范围内。无法定位的位置为 `null`。

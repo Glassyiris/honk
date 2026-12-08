@@ -755,6 +755,10 @@ paths:
         does not by itself invalidate the candidate; validation does not fetch it.
         Neither mode writes files, refreshes caches, applies configuration,
         publishes a generation, or starts an operation.
+        Set include_diff to true only with full validation. A valid live candidate
+        returns a bounded semantic diff against the captured generation and accepted
+        source revision. Invalid candidates and Recovery return diff: null; omitted
+        or false requests omit diff. No source text or credentials are returned.
         Return 200 for completed validation, including invalid candidates. Malformed
         JSON/request shape or duplicate effective source IDs returns 400; an
         unadvertised mode returns 422 unsupported_value. Enforce max_bytes over the
@@ -956,7 +960,7 @@ paths:
                     Cache-Control: no-store
                     X-Content-Type-Options: nosniff
         '422':
-          description: Requested mode is not advertised by resources.config_validate.modes
+          description: Unsupported mode, or include_diff requested with syntax rather than full validation
           headers:
             Cache-Control:
               $ref: '#/components/headers/NoStore'
@@ -8574,6 +8578,10 @@ components:
               properties:
                 available:
                   type: boolean
+                x-honk:
+                  type: object
+                  properties:
+                    diff: {type: boolean, description: Full validation supports an optional semantic diff.}
                 modes:
                   type: array
                   minItems: 1
@@ -9576,6 +9584,10 @@ components:
             $ref: '#/components/schemas/ConfigValidationSource'
         mode:
           $ref: '#/components/schemas/ConfigValidationMode'
+        include_diff:
+          type: boolean
+          default: false
+          description: Request a bounded semantic diff; true requires full mode.
     ConfigValidationResult:
       type: object
       required:
@@ -9593,12 +9605,16 @@ components:
           items:
             $ref: '#/components/schemas/ConfigDiagnostic'
         generation_id:
-          type: string
+          type: [string, 'null']
           minLength: 1
           description: Running generation captured when validation starts, for context only; not a new candidate generation or an apply precondition.
         validated_at:
           $ref: '#/components/schemas/Timestamp'
           description: Time validation completed.
+        diff:
+          oneOf:
+            - {type: 'null'}
+            - {$ref: '#/components/schemas/ConfigSemanticDiff'}
       if:
         properties:
           valid:
@@ -9622,6 +9638,72 @@ components:
                   const: error
               required:
                 - level
+    ConfigSemanticDiff:
+      type: object
+      additionalProperties: false
+      required: [base_generation_id, base_revision, changed, truncated, nodes, groups, providers, dns_upstreams, routing, dns_request, dns_response, global, datapath, assets]
+      properties:
+        base_generation_id: {type: string, minLength: 1}
+        base_revision: {type: [string, 'null']}
+        changed: {type: boolean}
+        truncated: {type: boolean}
+        nodes: {$ref: '#/components/schemas/ConfigNamedChanges'}
+        groups: {$ref: '#/components/schemas/ConfigNamedChanges'}
+        providers: {$ref: '#/components/schemas/ConfigNamedChanges'}
+        dns_upstreams: {$ref: '#/components/schemas/ConfigNamedChanges'}
+        routing: {$ref: '#/components/schemas/ConfigRuleChanges'}
+        dns_request: {$ref: '#/components/schemas/ConfigRuleChanges'}
+        dns_response: {$ref: '#/components/schemas/ConfigRuleChanges'}
+        global: {$ref: '#/components/schemas/ConfigSectionChange'}
+        datapath: {$ref: '#/components/schemas/ConfigSectionChange'}
+        assets: {$ref: '#/components/schemas/ConfigSectionChange'}
+    ConfigSectionChange:
+      type: object
+      additionalProperties: false
+      required: [changed]
+      properties:
+        changed: {type: boolean}
+    ConfigNamedChanges:
+      type: object
+      additionalProperties: false
+      required: [added_count, removed_count, changed_count, truncated, items]
+      properties:
+        added_count: {$ref: '#/components/schemas/SafeUInt'}
+        removed_count: {$ref: '#/components/schemas/SafeUInt'}
+        changed_count: {$ref: '#/components/schemas/SafeUInt'}
+        truncated: {type: boolean}
+        items:
+          type: array
+          maxItems: 64
+          items:
+            type: object
+            additionalProperties: false
+            required: [kind, name]
+            properties:
+              kind: {enum: [added, removed, changed]}
+              name: {type: string, maxLength: 128, description: Masked display name bounded to 128 UTF-8 bytes.}
+    ConfigRuleChanges:
+      type: object
+      additionalProperties: false
+      required: [added_count, removed_count, order_changed, fallback_changed, changed, truncated, items]
+      properties:
+        added_count: {$ref: '#/components/schemas/SafeUInt'}
+        removed_count: {$ref: '#/components/schemas/SafeUInt'}
+        order_changed: {type: boolean}
+        fallback_changed: {type: boolean}
+        changed: {type: boolean}
+        truncated: {type: boolean}
+        items:
+          type: array
+          maxItems: 64
+          items:
+            type: object
+            additionalProperties: false
+            required: [kind, before, after]
+            properties:
+              kind: {enum: [added, removed, reordered]}
+              before: {type: [integer, 'null'], minimum: 0, description: Zero-based position in the active policy.}
+              after: {type: [integer, 'null'], minimum: 0, description: Zero-based position in the candidate policy.}
     ProbeLimits:
       type: object
       required:

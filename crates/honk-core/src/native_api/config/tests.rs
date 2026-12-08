@@ -2,6 +2,7 @@
 
 mod creation;
 mod database;
+mod diff;
 mod dns_rules;
 mod geodata;
 mod geodata_activation;

@@ -3,6 +3,7 @@
 mod coordinator;
 #[cfg(all(feature = "embedded", packet_datapath))]
 pub(crate) use coordinator::ConfigCoordinator;
+mod diff;
 mod http;
 mod revisions;
 
@@ -21,7 +22,9 @@ pub(crate) async fn recovery_validate(
         })};
         if let Err(e)=&loaded && !notices.contains(&e.diagnostic) {notices.push(*e.diagnostic.clone());}
         let sources=loaded.as_ref().map(|v|v.sources.as_slice()).unwrap_or_default();let valid=loaded.is_ok() && !notices.iter().any(|d|d.severity==Severity::Error);
-        Ok(Json(json!({"valid":valid,"diagnostics":notices.iter().map(|d|project_diagnostic(d,sources,&ids,Some("source-1"))).collect::<Vec<_>>(),"generation_id":null,"validated_at":timestamp(SystemTime::now())})).into_response())
+        let mut response=json!({"valid":valid,"diagnostics":notices.iter().map(|d|project_diagnostic(d,sources,&ids,Some("source-1"))).collect::<Vec<_>>(),"generation_id":null,"validated_at":timestamp(SystemTime::now())});
+        if request.include_diff { response["diff"] = Value::Null; }
+        Ok(Json(response).into_response())
     }).await.map_err(|_|unavailable())?
 }
 
@@ -858,6 +861,8 @@ struct ValidationSource {
 struct ValidationRequest {
     sources: Vec<ValidationSource>,
     mode: String,
+    #[serde(default)]
+    include_diff: bool,
 }
 
 fn diagnostic_span(

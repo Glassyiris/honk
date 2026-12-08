@@ -16,3 +16,4 @@ Fixed
 - The native API can preview share links without importing nodes, making network requests or exposing credentials.
 - The native API can create a source and add it to the writable entry with a conditional request; file mode reports partial writes without deleting the child.
 - Node detail shows the ten most recent successful probe latencies per health key without enlarging node lists or group responses.
+- Full native configuration validation can compare a candidate with the live configuration without exposing rule text or credentials or applying the changes.

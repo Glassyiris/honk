@@ -12,7 +12,7 @@ use serde_json::Value;
 // Derived from api-standardize e6b0dbab5599689d965bc18a71be67c809d99d0f via
 // doona contract/api-standardize/openapi.yaml, with local extensions including
 // read_only_reason and geodata cron schedules.
-// Local fixture SHA-256: 325d9edc061f944bccf3185ecc99ddb1a1e26321dbe20377e3038d0515c36c27.
+// Local fixture SHA-256: 8181abb44a88acc35858375efe90a55dd0243488388f6bd47313fe857ffa4b72.
 const CONTRACT: &str = include_str!("../fixtures/native_api_openapi.yaml");
 const CONTRACT_URL: &str = "https://contract.honk.invalid/openapi.json";
 
@@ -426,6 +426,48 @@ async fn include_in_request_and_entry_precondition_match_the_http_contract() {
     })
     .await
     .unwrap();
+    let validate = |body: &Value| {
+        client
+            .post(format!("{config}/validate"))
+            .bearer_auth(super::SECRET)
+            .json(body)
+    };
+    let mut candidate = serde_json::json!({"mode":"full","sources":[{"content":original.replace("fallback: direct","fallback: block")}]});
+    let plain: Value = validate(&candidate)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(plain["valid"], true);
+    assert!(plain.get("diff").is_none());
+    candidate["include_diff"] = true.into();
+    check_value(
+        "validate semantic diff",
+        "/components/schemas/ConfigValidationRequest",
+        &candidate,
+    );
+    let compared: Value = validate(&candidate)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(compared["diff"]["base_revision"], snapshot["revision"]);
+    assert_eq!(
+        compared["diff"]["base_generation_id"],
+        snapshot["generation_id"]
+    );
+    assert_eq!(compared["diff"]["routing"]["fallback_changed"], true);
+    candidate["mode"] = "syntax".into();
+    let rejected = validate(&candidate).send().await.unwrap();
+    assert_eq!(rejected.status(), 422);
+    assert_eq!(
+        rejected.json::<Value>().await.unwrap()["error"]["code"],
+        "unsupported_value"
+    );
     let entry = &snapshot["sources"][0];
     let body = serde_json::json!({"path":"extra.dae","content":"# extra\n","include_in":{"source_id":entry["id"]}});
     check_value(

@@ -737,6 +737,10 @@ The warning includes the source ID and the path masked as in the listing. A secr
 
 Validation takes JSON `{"mode":"syntax","sources":[{"id":"candidate","content":"..."}]}`. Each source may also carry `path`. Syntax mode parses only submitted documents: IDs and paths are diagnostic labels, not filesystem authority.
 
+For a semantic comparison, send `"mode":"full","include_diff":true` when `resources.config_validate.x-honk.diff` is true. Without the option the response omits `diff`; syntax mode with the option returns `422 unsupported_value`. A completed invalid candidate or Recovery without a live generation returns `diff:null`.
+
+`diff.base_generation_id` and `base_revision` identify the comparison baseline (revision is null without accepted sources). `changed` covers the listed sections, not the entire configuration. Nodes exclude fetched provider nodes; groups compare configured settings and static membership. Providers and effective named DNS upstreams expose only masked names. Traffic, DNS request and DNS response rules compare ordered occurrences and fallback separately; items use zero-based positions, never expressions. Global, datapath and assets report only a change flag. Each section reports exact counts where applicable and at most 64 items; `truncated` marks omitted items. Names are limited to 128 UTF-8 bytes; unsafe names are withheld. The comparison does not apply the candidate.
+
 An omitted `sources[].id` defaults to `source-1`, `source-2` and so on. IDs are 1–128 bytes of ASCII letters, digits, `-`, `_` or `.`, and unique within the request; they only label diagnostics. Supplied paths must be nonempty and unique. Invalid IDs or paths, or an empty `sources` array, return 400. More than 32 sources return 413, and an unknown `mode` returns 422.
 
 A diagnostic is `{level,source_id,line,column,span,code,message}`. `level` is `error`, `warning` or `info`. When the parser can locate a source range, `span` is `{start_line,start_column,end_line,end_column}` with one-based lines and UTF-8 byte columns and an exclusive end. Unavailable positions are null.

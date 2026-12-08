@@ -309,3 +309,43 @@ async fn watch_retains_fatal_epoch_until_stop_or_shutdown() {
     events.changed().await.unwrap();
     assert_eq!(*events.borrow(), TunnelState::Idle);
 }
+
+#[test]
+fn recovery_validates_without_inventing_a_live_diff() {
+    if crate::test_support::run_exact_in_child(
+        "HONK_EMBED_CHILD",
+        "embed::tests::standby::recovery_validates_without_inventing_a_live_diff",
+    ) {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let opts = options(dir.path());
+    let document = std::fs::read_to_string(&opts.initial_config).unwrap();
+    let rt = EmbeddedRuntime::open(opts).unwrap();
+    rt.handle()
+        .block_on(update(&rt.engine().api_router(), "second revision"));
+    rt.shutdown().unwrap();
+    let db = rusqlite::Connection::open(dir.path().join("state/honk.db")).unwrap();
+    db.execute(
+        "UPDATE revision SET sources='invalid' WHERE number=(SELECT active FROM head)",
+        [],
+    )
+    .unwrap();
+    drop(db);
+    let rt = EmbeddedRuntime::open(options(dir.path())).unwrap();
+    rt.handle().block_on(async {
+        assert_eq!(rt.engine().state().await, "recovery");
+        let r = rt.engine().api_router();
+        let result = ok(
+            &r,
+            Method::POST,
+            "/api/v1/config/validate",
+            Some(json!({"mode":"full","include_diff":true,"sources":[{"content":document}]})),
+        )
+        .await;
+        assert_eq!(result["valid"], true, "{result}");
+        assert_eq!(result.get("diff"), Some(&Value::Null));
+        assert_eq!(result["generation_id"], Value::Null);
+    });
+    rt.shutdown().unwrap();
+}

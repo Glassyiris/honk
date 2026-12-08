@@ -3,14 +3,24 @@ use honk_config::parser::{check_dae_source, parse_dae_sources};
 
 impl Worker {
     pub(super) async fn validate(&self, request: ValidationRequest) -> Result<Value, ApiError> {
-        let active = self.active.read().await.clone();
+        let (active, generation, accepted, secrets) = {
+            let active = self.active.read().await;
+            let generation = self.diagnostics.read().generation;
+            let accepted = self.service.sources.accepted.read().clone();
+            let secrets = request.include_diff.then(|| {
+                self.service
+                    .secrets(accepted.as_ref())
+                    .as_ref()
+                    .clone()
+                    .with_config(&active)
+            });
+            (Arc::clone(&active), generation, accepted, secrets)
+        };
         let log_files = self.log_files.clone();
         let startup_downgrades = self.startup_downgrades.clone();
-        let generation = self.diagnostics.read().generation;
         let instance = self.service.instance_id.clone();
         let store = self.store.clone();
         let profile = self.service.profile;
-        let accepted = self.service.sources.accepted.read().clone();
         let data_dir = self.data_dir.clone();
         let deferred = if request.mode == "syntax" {
             Vec::new()
@@ -59,8 +69,19 @@ impl Worker {
             let sources=result.as_ref().map(|loaded|loaded.sources.as_slice()).unwrap_or(&initial_sources);
             let main_id=ids.get(&documents[0].0).map(String::as_str);
             let projected=diagnostics.iter().map(|diagnostic|project_diagnostic(diagnostic,sources,&ids,main_id)).collect::<Vec<_>>();
-            Ok(json!({"valid":result.is_ok()&&!diagnostics.iter().any(|row|row.severity==Severity::Error),"diagnostics":projected,
-                "generation_id":format!("{instance}:{generation}"),"validated_at":timestamp(SystemTime::now())}))
+            let valid=result.is_ok() && !diagnostics.iter().any(|row|row.severity==Severity::Error);
+            let generation_id=format!("{instance}:{generation}");
+            let mut response=json!({"valid":valid,"diagnostics":projected,"generation_id":generation_id,"validated_at":timestamp(SystemTime::now())});
+            if let Some(secrets)=secrets {
+                response["diff"] = match result {
+                    Ok(mut loaded) if valid => {
+                        startup_downgrades.apply(&mut loaded.config);
+                        super::super::diff::compare(&active, &loaded.config, &secrets, &loaded.sources, &generation_id, accepted.as_ref().map(|a|a.revision.as_str()))
+                    }
+                    _ => Value::Null,
+                };
+            }
+            Ok(response)
         }).await.map_err(|_|unavailable())?
     }
 

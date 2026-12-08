@@ -279,6 +279,14 @@ pub(super) async fn decode_validation(request: Request) -> Result<ValidationRequ
             None,
         ));
     }
+    if request.include_diff && request.mode != "full" {
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            ErrorCode::UnsupportedValue,
+            "Semantic diff requires full validation",
+            None,
+        ));
+    }
     let mut seen = HashSet::new();
     let mut paths = HashSet::new();
     let mut total = 0usize;

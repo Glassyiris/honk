@@ -681,6 +681,10 @@ warning 中有來源 ID 與依清單方式遮蔽的路徑。換成任何來源�
 
 驗證請求使用 `Content-Type: application/json`，例如 `{"mode":"syntax","sources":[{"id":"candidate","content":"..."}]}`。`mode` 可以是 `syntax` 或 `full`，每個來源的 `id` 與 `path` 都可以省略。`syntax` 只解析提交的文件；路徑只作來源標籤，不授權檔案存取，也不會去跟隨磁碟上的 include。
 
+當 `resources.config_validate.x-honk.diff` 為真時，傳送 `"mode":"full","include_diff":true` 可比較設定語意。省略或關閉此選項時，回應不含 `diff`；在 `syntax` 模式要求比較會回傳 `422 unsupported_value`。候選設定無效，或處於沒有執行中世代的復原模式時，回傳 `diff:null`。
+
+`diff.base_generation_id` 與 `base_revision` 指出比較基準；沒有已接受的來源時，修訂號為 `null`。`changed` 僅涵蓋列出的部分。節點排除訂閱擷取的節點；群組比較設定選項與靜態成員，訂閱與生效的具名 DNS 上游只顯示遮蔽後的名稱。流量、DNS 請求與回應規則依出現次數及順序比較，另外回報後備規則的變更；項目只列從 0 起算的位置。全域設定、資料路徑與資源只回報是否變更。各部分的計數均為總數，最多列出 64 項，超出時 `truncated` 為真。名稱最多 128 個 UTF-8 位元組，不安全的名稱不顯示。比較不會套用候選設定。
+
 省略的 `sources[].id` 依序預設為 `source-1`、`source-2`，以此類推。ID 是 1–128 位元組的 ASCII 字母、數字、`-`、`_` 或 `.`，在請求內唯一，只用於標註診斷。提供的路徑必須非空且唯一。ID 或路徑無效、`sources` 是空陣列時回傳 400；來源超過 32 個回傳 413；`mode` 未知回傳 422。
 
 診斷物件是 `{level,source_id,line,column,span,code,message}`。`level` 為 `error`、`warning` 或 `info`。解析器能定位原始碼範圍時，`span` 為 `{start_line,start_column,end_line,end_column}`。行號與 UTF-8 位元組欄位皆從 1 開始，範圍不含終點。無法定位的位置為 `null`。
