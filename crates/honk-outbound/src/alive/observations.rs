@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime};
 use uuid::Uuid;
 
 /// Timing captured at the successful exchange, before retries or cleanup.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProbeMeasurement {
     pub latency: Duration,
     pub observed_at: SystemTime,
@@ -110,17 +110,35 @@ pub struct HealthAverages {
 const AVG_WINDOW: usize = 10;
 
 /// Fed only by native probe observations, never by the legacy restored/traffic collections.
-#[derive(Default)]
 pub(super) struct LatencyAverages {
     moving: Option<Duration>,
-    recent: [Duration; AVG_WINDOW],
+    recent: [ProbeMeasurement; AVG_WINDOW],
     count: usize,
 }
 
+impl Default for LatencyAverages {
+    fn default() -> Self {
+        Self {
+            moving: None,
+            recent: [ProbeMeasurement {
+                observed_at: SystemTime::UNIX_EPOCH,
+                latency: Duration::ZERO,
+            }; AVG_WINDOW],
+            count: 0,
+        }
+    }
+}
+
 impl LatencyAverages {
-    fn fold(&mut self, latency: Duration) {
+    fn fold(&mut self, observation: HealthObservation) {
+        let (HealthState::Healthy, Some(latency)) = (observation.state, observation.latency) else {
+            return;
+        };
         self.moving = Some(self.moving.map_or(latency, |moving| (moving + latency) / 2));
-        self.recent[self.count % AVG_WINDOW] = latency;
+        self.recent[self.count % AVG_WINDOW] = ProbeMeasurement {
+            observed_at: observation.observed_at,
+            latency,
+        };
         self.count += 1;
     }
 
@@ -128,9 +146,28 @@ impl LatencyAverages {
         let filled = self.count.min(AVG_WINDOW);
         HealthAverages {
             moving: self.moving,
-            avg10: (filled > 0)
-                .then(|| self.recent[..filled].iter().sum::<Duration>() / filled as u32),
+            avg10: (filled > 0).then(|| {
+                self.recent[..filled]
+                    .iter()
+                    .map(|sample| sample.latency)
+                    .sum::<Duration>()
+                    / filled as u32
+            }),
         }
+    }
+
+    fn history(&self) -> Vec<ProbeMeasurement> {
+        let filled = self.count.min(AVG_WINDOW);
+        let start = if self.count > AVG_WINDOW {
+            self.count % AVG_WINDOW
+        } else {
+            0
+        };
+        let (newer, older) = self.recent[..filled].split_at(start);
+        let mut history = Vec::with_capacity(filled);
+        history.extend_from_slice(older);
+        history.extend_from_slice(newer);
+        history
     }
 }
 
@@ -494,6 +531,24 @@ impl AliveDialerSet {
 
     /// Like [`Self::health_observations`], with each key's averages while it is healthy.
     pub fn health_samples(&self, node: Uuid) -> Vec<(HealthObservation, HealthAverages)> {
+        self.project_health(node, |entry, averages| (entry.observation, averages))
+    }
+
+    /// Detail-only: the recent successful exchanges for each key, oldest first.
+    pub fn health_samples_with_history(
+        &self,
+        node: Uuid,
+    ) -> Vec<(HealthObservation, HealthAverages, Vec<ProbeMeasurement>)> {
+        self.project_health(node, |entry, averages| {
+            (entry.observation, averages, entry.averages.history())
+        })
+    }
+
+    fn project_health<T>(
+        &self,
+        node: Uuid,
+        project: impl Fn(&RetainedHealth, HealthAverages) -> T,
+    ) -> Vec<T> {
         self.health_observations
             .read()
             .as_ref()
@@ -507,7 +562,7 @@ impl AliveDialerSet {
                         } else {
                             HealthAverages::default()
                         };
-                        (entry.observation, averages)
+                        project(entry, averages)
                     })
                     .collect()
             })
@@ -553,17 +608,13 @@ impl AliveDialerSet {
                 return false;
             }
             // A replay at the same instant must not weigh twice.
-            if observation.observed_at != previous.observation.observed_at
-                && let Some(latency) = observation.latency
-            {
-                previous.averages.fold(latency);
+            if observation.observed_at != previous.observation.observed_at {
+                previous.averages.fold(observation);
             }
             previous.observation = observation;
         } else {
             let mut averages = LatencyAverages::default();
-            if let Some(latency) = observation.latency {
-                averages.fold(latency);
-            }
+            averages.fold(observation);
             observations.push(RetainedHealth {
                 observation,
                 averages,
@@ -798,6 +849,43 @@ mod tests {
             record(probe(Some(10), second));
         }
         assert_eq!(averages().avg10, ms(10), "only the newest ten count");
+    }
+
+    #[test]
+    fn successful_history_wraps_in_order_and_ignores_failure_replay_and_expired_ticket() {
+        let set = AliveDialerSet::new();
+        let node = honk_config::config::DIRECT_NODE_ID;
+        set.enable_health_history();
+        let ticket = set.probe_ticket(node);
+        let observation = |n: u64| HealthObservation {
+            observed_at: SystemTime::UNIX_EPOCH + Duration::from_secs(n),
+            latency: Some(Duration::from_millis(n)),
+            ..sample()
+        };
+        for n in 1..=11 {
+            assert!(set.complete_probe(&ticket, None, observation(n)));
+        }
+        assert!(set.complete_probe(
+            &ticket,
+            None,
+            HealthObservation {
+                state: HealthState::Unavailable,
+                ..observation(12)
+            }
+        ));
+        assert!(set.complete_probe(&ticket, None, observation(12)));
+        set.invalidate_group_health_observations();
+        set.sync_group_check_urls(&[]);
+        assert!(!set.complete_probe(&ticket, None, observation(13)));
+        let (_, averages, history) = set.health_samples_with_history(node).pop().unwrap();
+        assert_eq!(averages.avg10, Some(Duration::from_micros(6500)));
+        let expected = (2..=11)
+            .map(|n| ProbeMeasurement {
+                observed_at: observation(n).observed_at,
+                latency: Duration::from_millis(n),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(history, expected);
     }
 
     #[test]

@@ -409,6 +409,14 @@ fn group_health_falls_back_by_member_and_full_measurement_key() {
     for sample in global {
         assert!(alive.complete_probe(&ticket, None, sample));
     }
+    let detailed = node_health(&alive, node.id, true);
+    assert!(detailed.iter().all(|row| row["history"]
+        == json!([{"latency_ms":12.0,"observed_at":timestamp(tcp.observed_at)}])));
+    assert!(
+        node_health(&alive, node.id, false)
+            .iter()
+            .all(|row| row.get("history").is_none())
+    );
     for sample in [http, udp_dns] {
         assert!(alive.complete_probe(
             &ticket,
@@ -432,6 +440,7 @@ fn group_health_falls_back_by_member_and_full_measurement_key() {
     );
     assert_eq!(rows.len(), global.len());
     for row in &rows {
+        assert!(row.get("history").is_none());
         assert_eq!(row["member_id"], node.id.to_string());
         assert_eq!(row["resolved_leaf_node_id"], node.id.to_string());
         let scoped = row["ip_version"] == "ipv4"
@@ -484,7 +493,6 @@ fn group_health_falls_back_by_member_and_full_measurement_key() {
 fn catalog_uses_the_explicit_host_or_the_full_address_literal() {
     let config = fixture();
     let mut node = config.nodes[0].clone();
-    let alive = AliveDialerSet::new();
     let secrets = ListenerSecrets::empty();
     for (host, address, expected) in [
         (
@@ -502,7 +510,7 @@ fn catalog_uses_the_explicit_host_or_the_full_address_literal() {
         node.host = host.into();
         node.address = address.into();
         node.port = 0;
-        let row = serde_json::to_value(node_row(&node, &config, &alive, vec![], &secrets)).unwrap();
+        let row = serde_json::to_value(node_row(&node, &config, vec![], vec![], &secrets)).unwrap();
         assert_eq!(
             row.get("server"),
             Some(&json!(expected)),
@@ -523,7 +531,7 @@ fn unknown_configured_stream_transport_is_null() {
     let row = serde_json::to_value(node_row(
         config.nodes.last().unwrap(),
         &config,
-        &AliveDialerSet::new(),
+        vec![],
         vec![],
         &ListenerSecrets::from_config(&config),
     ))

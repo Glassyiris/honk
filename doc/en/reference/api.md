@@ -479,6 +479,8 @@ A health row is a completed, qualified observation from the producer. It is not 
 
 A health row has `transport` (`tcp`, `udp`), `purpose` (`data`, `dns`), `ip_version` (`ipv4`, `ipv6`), `warmth` (`cold`, `warm`, `unknown`), `measurement` (`tcp_connect`, `http_headers`, `dns_round_trip`, `quic_handshake`, `mixed`), `sample_source: "probe"`, `state` (`healthy`, `unavailable`), nullable `latency_ms`, `moving_avg_ms` and `avg10_ms`, `observed_at` and nullable `error`. Group rows add `member_id`, `resolved_leaf_node_id`, and null `sorting_latency_ms` and `ranking`.
 
+Only `GET /api/v1/nodes/{node_id}` adds `health[].history`: up to ten successful probes for that health key, oldest first, each with `observed_at` and `latency_ms`. Failures do not enter or clear this history. Node lists and group responses omit it.
+
 Node rows carry two averages per measurement key. Only successful native probes update them. A restart clears them.
 
 | Field | Calculation |

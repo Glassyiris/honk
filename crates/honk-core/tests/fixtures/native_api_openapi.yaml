@@ -3044,8 +3044,8 @@ paths:
         - Nodes
       summary: Read one node and its latest typed health samples
       description: |
-        Returns the same projection as one entry of GET /api/v1/nodes. An unknown id
-        returns 404 resource_not_found.
+        The list projection plus the most recent successful probes per health key,
+        oldest first. An unknown id returns 404 resource_not_found.
       x-permission: observe
       security:
         - bearerAuth: []
@@ -3061,7 +3061,7 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Node'
+                $ref: '#/components/schemas/NodeDetail'
               examples:
                 node:
                   value:
@@ -10532,6 +10532,27 @@ components:
           description: Latest observations, unique by (transport, purpose, measurement, ip_version, warmth) within this node.
           items:
             $ref: '#/components/schemas/HealthObservation'
+    NodeDetail:
+      allOf:
+        - $ref: '#/components/schemas/Node'
+        - type: object
+          properties:
+            health:
+              type: array
+              items:
+                type: object
+                required: [history]
+                properties:
+                  history:
+                    type: array
+                    maxItems: 10
+                    description: Successful latency samples for this key in retention order, oldest first; not a failure log.
+                    items:
+                      type: object
+                      required: [observed_at, latency_ms]
+                      properties:
+                        observed_at: {$ref: '#/components/schemas/Timestamp'}
+                        latency_ms: {type: number, minimum: 0}
     NodeList:
       type: object
       required:

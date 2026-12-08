@@ -182,7 +182,7 @@ fn node_server(node: &Node) -> Option<&str> {
 fn node_row<'a>(
     node: &'a honk_config::node::Node,
     config: &'a Config,
-    alive: &AliveDialerSet,
+    health: Vec<Value>,
     group_ids: Vec<&'a String>,
     secrets: &ListenerSecrets,
 ) -> NodeRow<'a> {
@@ -232,11 +232,23 @@ fn node_row<'a>(
             .map(ProviderId::Subscription)
             .or_else(|| is_inline_node(node).then_some(ProviderId::Inline("inline"))),
         group_ids,
-        health: alive
-            .health_samples(node.id)
+        health,
+    }
+}
+
+fn node_health(alive: &AliveDialerSet, node: Uuid, history: bool) -> Vec<Value> {
+    if history {
+        alive.health_samples_with_history(node).into_iter().map(|(sample, averages, history)| {
+            let mut row = health(sample, averages);
+            row["history"] = Value::Array(history.into_iter().map(|s| json!({"observed_at":timestamp(s.observed_at),"latency_ms":s.latency.as_secs_f64() * 1000.0})).collect());
+            row
+        }).collect()
+    } else {
+        alive
+            .health_samples(node)
             .into_iter()
-            .map(|(observation, averages)| health(observation, averages))
-            .collect(),
+            .map(|(sample, averages)| health(sample, averages))
+            .collect()
     }
 }
 
@@ -247,6 +259,19 @@ pub(super) fn node_value(
     alive: &AliveDialerSet,
     node_id: Uuid,
     secrets: &ListenerSecrets,
+) -> Option<Value> {
+    node_document(config, identity, manager, node_id, secrets, || {
+        node_health(alive, node_id, false)
+    })
+}
+
+fn node_document(
+    config: &Config,
+    identity: &CatalogIdentity,
+    manager: &GroupManager,
+    node_id: Uuid,
+    secrets: &ListenerSecrets,
+    health: impl FnOnce() -> Vec<Value>,
 ) -> Option<Value> {
     let node = config.nodes.iter().find(|node| node.id == node_id)?;
     let mut groups: Vec<_> = identity
@@ -261,7 +286,7 @@ pub(super) fn node_value(
         .collect();
     groups.sort_unstable();
     groups.dedup();
-    serde_json::to_value(node_row(node, config, alive, groups, secrets)).ok()
+    serde_json::to_value(node_row(node, config, health(), groups, secrets)).ok()
 }
 
 fn node_snapshot(
@@ -326,7 +351,13 @@ fn node_snapshot(
         let mut group_ids = membership.remove(&node.id).unwrap_or_default();
         group_ids.sort_unstable();
         group_ids.dedup();
-        let value = node_row(node, config, alive, group_ids, secrets);
+        let value = node_row(
+            node,
+            config,
+            node_health(alive, node.id, false),
+            group_ids,
+            secrets,
+        );
         let mut writer = BoundedJson {
             bytes: Vec::new(),
             limit: MAX_SNAPSHOT_BYTES - snapshot.bytes,
@@ -395,13 +426,13 @@ pub(super) async fn node(
     Uuid::parse_str(node_id)
         .ok()
         .and_then(|node_id| {
-            node_value(
+            node_document(
                 &config,
                 &identity,
                 &manager,
-                &state.alive_set,
                 node_id,
                 &listener_secrets(state),
+                || node_health(&state.alive_set, node_id, true),
             )
         })
         .map(|value| Json(value).into_response())

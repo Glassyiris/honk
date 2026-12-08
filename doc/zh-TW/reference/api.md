@@ -451,6 +451,8 @@ warning。
 
 健康列含 `transport`（`tcp`、`udp`）、`purpose`（`data`、`dns`）、`ip_version`（`ipv4`、`ipv6`）、`warmth`（`cold`、`warm`、`unknown`）、`measurement`（`tcp_connect`、`http_headers`、`dns_round_trip`、`quic_handshake`、`mixed`）、`sample_source: "probe"`、`state`（`healthy`、`unavailable`）、可空的 `latency_ms`、`moving_avg_ms` 與 `avg10_ms`、`observed_at` 以及可空的 `error`。群組健康列另含 `member_id`、`resolved_leaf_node_id`，以及為 `null` 的 `sorting_latency_ms` 與 `ranking`。
 
+僅 `GET /api/v1/nodes/{node_id}` 回傳 `health[].history`：每個健康狀態鍵最多保留最近 10 次成功探測，依舊到新列出 `observed_at` 與 `latency_ms`。失敗不會寫入或清除紀錄。節點清單與群組回應不含此欄位。
+
 原始 TCP、HTTP 回應 header、DNS 交換與 QUIC 握手測量會保留實際的目標位址族與完成時間。節點列還帶每個測量維度的兩個平均值；它們只累計成功的原生探測，重啟後歸零：
 
 | 欄位 | 計算方式 |

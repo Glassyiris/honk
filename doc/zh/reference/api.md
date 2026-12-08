@@ -453,6 +453,8 @@ warning。
 
 健康行含 `transport`（`tcp`、`udp`）、`purpose`（`data`、`dns`）、`ip_version`（`ipv4`、`ipv6`）、`warmth`（`cold`、`warm`、`unknown`）、`measurement`（`tcp_connect`、`http_headers`、`dns_round_trip`、`quic_handshake`、`mixed`）、`sample_source: "probe"`、`state`（`healthy`、`unavailable`）、可空的 `latency_ms`、`moving_avg_ms` 与 `avg10_ms`、`observed_at` 以及可空的 `error`。组健康行另含 `member_id`、`resolved_leaf_node_id`，以及为 `null` 的 `sorting_latency_ms` 与 `ranking`。
 
+只有 `GET /api/v1/nodes/{node_id}` 返回 `health[].history`：每个健康键最多保留最近 10 次成功探测，从旧到新列出 `observed_at` 和 `latency_ms`。失败不会写入或清空历史。节点列表和组响应不含此字段。
+
 原始 TCP、HTTP 响应头、DNS 交换和 QUIC 握手测量会保留实际的目标地址族和完成时间。节点行还带每个测量维度的两个平均值；它们只累计成功的原生探测，重启后清零：
 
 | 字段 | 计算方式 |

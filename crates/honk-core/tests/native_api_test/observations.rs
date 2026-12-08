@@ -439,6 +439,72 @@ async fn native_catalog_capabilities_and_recording_disable_are_honest() {
 }
 
 #[tokio::test]
+async fn only_node_detail_reports_recent_successes_for_its_health_key() {
+    use honk_outbound::alive::{HealthMeasurement, HealthObservation, IpVersion, ProbeDomain};
+    let node = honk_config::node::Node::from_share_link("socks5://127.0.0.1:24321#probe").unwrap();
+    let id = node.id;
+    let app = TestApp::new(move |config| {
+        config.nodes.push(node);
+        config.groups.push(honk_config::group::Group {
+            name: "probe group".into(),
+            nodes: vec![id],
+            ..Default::default()
+        });
+    })
+    .await;
+    let alive = app.control.alive_set();
+    let ticket = alive.probe_ticket(id);
+    for n in 1..=2 {
+        assert!(alive.complete_probe(
+            &ticket,
+            None,
+            HealthObservation::probe(
+                ProbeDomain::Tcp,
+                HealthMeasurement::TcpConnect,
+                IpVersion::V4,
+                Some(Duration::from_millis(n)),
+                SystemTime::UNIX_EPOCH + Duration::from_secs(n)
+            )
+        ));
+    }
+    let get = async |path: &str| response_json(app.get(path).send().await.unwrap()).await;
+    let detail = get(&format!("/api/v1/nodes/{id}")).await;
+    let history = detail["health"][0]["history"].as_array().unwrap();
+    assert_eq!(history.len(), 2);
+    for (row, n) in history.iter().zip([1, 2]) {
+        assert_eq!(row["latency_ms"].as_f64(), Some(n as f64));
+        assert_eq!(
+            chrono::DateTime::parse_from_rfc3339(row["observed_at"].as_str().unwrap())
+                .unwrap()
+                .timestamp(),
+            n
+        );
+    }
+    let list = get("/api/v1/nodes").await;
+    let summary = list["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == id.to_string())
+        .unwrap();
+    assert_eq!(summary["health"][0]["latency_ms"].as_f64(), Some(2.0));
+    assert!(summary["health"][0].get("history").is_none());
+    let groups = get("/api/v1/groups").await;
+    let group = groups
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == "probe group")
+        .unwrap();
+    assert!(group.get("runtime").is_none());
+    let detail = get(&format!("/api/v1/groups/{}", group["id"].as_str().unwrap())).await;
+    let health = &detail["runtime"]["health"][0];
+    assert_eq!(health["latency_ms"].as_f64(), Some(2.0));
+    assert!(health.get("history").is_none());
+    app.shutdown().await;
+}
+
+#[tokio::test]
 async fn history_limits_and_score_member_identity_match_the_http_contract() {
     use honk_config::{
         group::{Group, GroupPolicy},

@@ -15,3 +15,4 @@ Fixed
 - Native rules, groups, providers and effective DNS upstreams identify their original source ranges and content hashes. Implicit fallbacks expose insertion points instead of invented declarations.
 - The native API can preview share links without importing nodes, making network requests or exposing credentials.
 - The native API can create a source and add it to the writable entry with a conditional request; file mode reports partial writes without deleting the child.
+- Node detail shows the ten most recent successful probe latencies per health key without enlarging node lists or group responses.
