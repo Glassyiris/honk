@@ -148,7 +148,11 @@ fn candidate_secret_refusals_precede_listener_settings_changes() {
             .validate(
                 candidate,
                 &mut Vec::new(),
-                Some((&accepted, &entry, &content)),
+                Some(validation::SourceWrite {
+                    accepted: &accepted,
+                    target: (&entry, &content),
+                    include_in: false,
+                }),
                 None,
                 None,
             )

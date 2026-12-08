@@ -24,6 +24,49 @@ fn edit_first_subscription(
 }
 
 #[test]
+fn literal_include_preserves_surrounding_bytes_and_round_trips() {
+    let path = "extra/配置:a,b.dae";
+    for newline in ["\n", "\r\n"] {
+        for (input, expected) in [
+            (
+                "global {}\n# tail",
+                "global {}\n# tail\ninclude {\n    'PATH'\n}\n",
+            ),
+            ("include {} # note\n", "include {\n    'PATH'\n} # note\n"),
+            (
+                "include {}\ninclude {\n 'old.dae' # keep\n}\n",
+                "include {}\ninclude {\n 'old.dae' # keep\n    'PATH'\n}\n",
+            ),
+        ] {
+            let source = managed_source(&input.replace('\n', newline));
+            let edited = append_include_source(&source.sources[0], path).unwrap();
+            assert_eq!(
+                edited,
+                expected.replace("PATH", path).replace('\n', newline)
+            );
+            let parsed = managed_source(&edited);
+            let document = managed_document(&parsed.sources[0]).unwrap();
+            let section = document
+                .sections()
+                .rfind(|s| s.header() == "include")
+                .unwrap();
+            let paths = super::super::parse_include_body(section, &parsed.sources[0].path).unwrap();
+            let expected = if input.contains("old.dae") {
+                vec!["old.dae", path]
+            } else {
+                vec![path]
+            };
+            assert_eq!(paths, expected);
+        }
+    }
+    for c in [
+        '*', '?', '[', ']', '\'', '"', '#', '{', '}', '\\', '\n', '\t', '\u{2003}',
+    ] {
+        assert!(!literal_include_path(&format!("a{c}b.dae")));
+    }
+}
+
+#[test]
 fn splices_keep_insertions_at_the_same_offset_in_request_order() {
     let mut edits = Splices::default();
     assert!(edits.is_empty());

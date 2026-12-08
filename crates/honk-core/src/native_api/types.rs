@@ -506,6 +506,7 @@ pub(super) async fn capabilities(state: &super::NativeState) -> Value {
         )
     };
     let revisions = config.revisions_capability();
+    let store = config.store_value();
     json!({
         "observed_at": super::timestamp(std::time::SystemTime::now()),
         "profiles": ["base"],
@@ -515,7 +516,7 @@ pub(super) async fn capabilities(state: &super::NativeState) -> Value {
             "max_json_body_bytes": super::security::MAX_BODY_BYTES,
         },
         "resources": {
-            "config": {"available":config.sources.available(),"writable":config.editable(),"create":config.editable(),"max_bytes":super::config::MAX_CONTENT_BYTES,"max_sources":crate::configuration::MAX_SOURCES,"x-honk":{"store":config.store_value()["kind"]}},
+            "config": {"available":config.sources.available(),"writable":config.editable(),"create":config.editable(),"max_bytes":super::config::MAX_CONTENT_BYTES,"max_sources":crate::configuration::MAX_SOURCES,"x-honk":{"create_include_in":can_manage && store["kind"] == "db","store":store["kind"]}},
             "x-honk": {
                 "config_export": {"available":config.sources.available()},
                 "config_import": config.import_capability(),

@@ -175,6 +175,7 @@ enum Work {
     Create {
         path: String,
         content: String,
+        include_in: Option<(String, IfMatch)>,
         reservation: Reservation,
     },
     Reload {

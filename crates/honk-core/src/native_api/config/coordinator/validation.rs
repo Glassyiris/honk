@@ -96,15 +96,20 @@ pub(super) struct CandidateCheck {
     pub(super) deferred: Vec<honk_config::subscription::Subscription>,
 }
 
+pub(super) struct SourceWrite<'a> {
+    pub(super) accepted: &'a Accepted,
+    pub(super) target: (&'a Path, &'a str),
+    /// Include creation also requires the candidate entry to remain writable.
+    pub(super) include_in: bool,
+}
+
 impl CandidateCheck {
-    /// Full validation of a candidate, refusing anything the write or the following reload
-    /// must not admit. `write` is a source write of `content` at `target` over `accepted`;
-    /// `None` is a whole-tree candidate.
+    /// Validate once over the whole candidate, including every source this write owns.
     pub(super) fn validate(
         &self,
         loaded: LoadedConfig,
         diagnostics: &mut Vec<DetailedDiagnostic>,
-        write: Option<(&Accepted, &Path, &str)>,
+        write: Option<SourceWrite<'_>>,
         fallback: Option<&str>,
         ids: Option<&HashMap<PathBuf, String>>,
     ) -> Result<offline::ValidatedConfig, ApiError> {
@@ -135,7 +140,13 @@ impl CandidateCheck {
             ));
         }
         let mut written = &validated.sources[0];
-        let refusal = if let Some((accepted, target, content)) = write {
+        let include_creation = write.as_ref().is_some_and(|write| write.include_in);
+        let refusal = if let Some(SourceWrite {
+            accepted,
+            target: (target, content),
+            include_in,
+        }) = write
+        {
             let old_credentials: Vec<_> = accepted
                 .update
                 .sources
@@ -150,13 +161,14 @@ impl CandidateCheck {
                 .map(|source| (&source.path, &source.content))
                 .collect();
             // The target's own declaration implies a changed credential set, so it goes first.
-            let refusal = if validated
-                .sources
-                .iter()
-                .any(|source| source.path == target && source.contains_api_secret)
-            {
+            let refusal = if validated.sources.iter().any(|source| {
+                (source.path == target || (include_in && source.parent.is_none()))
+                    && source.contains_api_secret
+            }) {
                 Some(WriteRefusal::ListenerSecretSource)
-            } else if self.secrets.contains(content) {
+            } else if self.secrets.contains(content)
+                || (include_in && self.secrets.contains(&validated.sources[0].content))
+            {
                 Some(WriteRefusal::ListenerSecretInContent)
             } else if old_credentials != new_credentials {
                 Some(WriteRefusal::CredentialSourcesChanged)
@@ -178,7 +190,7 @@ impl CandidateCheck {
             (validated.config.experimental.native_api != active.experimental.native_api
                 || validated.config.experimental.clash_api.secret
                     != active.experimental.clash_api.secret
-                || (matches!(self.store, SourceStore::Db(_))
+                || ((include_creation || matches!(self.store, SourceStore::Db(_)))
                     && validated.config.global.data_dir != active.global.data_dir))
                 .then_some(WriteRefusal::ListenerSettingsChanged)
         });

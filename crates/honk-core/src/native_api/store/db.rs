@@ -454,6 +454,30 @@ impl DbStore {
         })
     }
 
+    /// Stage one revision for both source edits. The overlay must not hide an existing child
+    /// or a head change from the caller's original entry pin.
+    pub(in crate::native_api) fn stage_create(
+        &self,
+        pin: &RevisionPin,
+        child: &Path,
+        candidate: &[SourceSnapshot],
+        principal: &str,
+        recheck: impl FnOnce() -> Result<(), WriteError>,
+    ) -> Result<Pending, WriteError> {
+        let pending = self.stage(candidate, principal, Origin::Write)?;
+        if pending.parent != pin.number {
+            return Err(WriteError::Conflict);
+        }
+        match self.pin(child) {
+            Ok(_) => return Err(WriteError::Exists),
+            Err(WriteError::Conflict) => (), // No source with this path in the current revision.
+            Err(error) => return Err(error),
+        }
+        recheck()?;
+        self.recheck(pin)?;
+        Ok(pending)
+    }
+
     fn load_sources(
         &self,
         sources: &HashMap<PathBuf, Arc<str>>,

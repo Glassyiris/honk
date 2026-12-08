@@ -318,6 +318,37 @@ fn quote_scalar(value: &str, preferred: Option<char>) -> Result<String, SourceEd
     Err(SourceEditError::default())
 }
 
+/// Whether quoting this relative path denotes exactly one literal dae include, not a glob.
+pub fn literal_include_path(path: &str) -> bool {
+    std::path::Path::new(path)
+        .extension()
+        .is_some_and(|ext| ext == "dae")
+        && path.split('/').all(|part| !matches!(part, "" | "." | ".."))
+        && !path.chars().any(|c| {
+            c.is_whitespace()
+                || c.is_control()
+                || matches!(
+                    c,
+                    '*' | '?' | '[' | ']' | '\'' | '"' | '#' | '{' | '}' | '\\'
+                )
+        })
+}
+
+/// Append a literal to the last root include section, or add that section at EOF.
+pub fn append_include_source(
+    source: &SourceSnapshot,
+    path: &str,
+) -> Result<String, SourceEditError> {
+    if !literal_include_path(path) {
+        return Err(SourceEditError::default());
+    }
+    Ok(append_entry(
+        &managed_document(source)?,
+        "include",
+        &format!("'{path}'"),
+    ))
+}
+
 /// Append one validated, explicitly named node without expanding includes.
 /// Duplicate names or derived node identities in this source are rejected.
 pub fn append_node_source(

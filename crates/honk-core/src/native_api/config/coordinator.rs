@@ -257,11 +257,12 @@ impl Worker {
             Work::Create {
                 path,
                 content,
+                include_in,
                 reservation,
             } => {
                 let id = reservation.id.clone();
                 let prepared = self
-                    .prepare_create(path, content, &reservation.principal)
+                    .prepare_create(path, content, include_in, &reservation.principal)
                     .await;
                 self.tree_operation(&id, prepared).await;
             }
@@ -677,7 +678,11 @@ impl Worker {
             let validated = check.validate(
                 loaded,
                 &mut diagnostics,
-                Some((&accepted, &target.path, &target.content)),
+                Some(validation::SourceWrite {
+                    accepted: &accepted,
+                    target: (&target.path, &target.content),
+                    include_in: false,
+                }),
                 Some(source_id),
                 Some(&accepted.ids),
             )?;
@@ -819,7 +824,11 @@ impl Worker {
             let validated = check.validate(
                 loaded,
                 &mut diagnostics,
-                Some((&accepted, &target, &content)),
+                Some(validation::SourceWrite {
+                    accepted: &accepted,
+                    target: (&target, &content),
+                    include_in: false,
+                }),
                 Some(&source_id),
                 Some(&accepted.ids),
             )?;
@@ -850,6 +859,7 @@ impl Worker {
         &self,
         label: String,
         content: String,
+        include_in: Option<(String, IfMatch)>,
         principal: &str,
     ) -> Result<Prepared, ApiError> {
         if content.len() > MAX_SOURCE_BYTES {
@@ -862,65 +872,154 @@ impl Worker {
             .read()
             .clone()
             .ok_or_else(unsupported)?;
+        let condition = if let Some((source_id, expected)) = include_in {
+            let index = accepted
+                .update
+                .sources
+                .iter()
+                .position(|s| accepted.ids[&s.path] == source_id)
+                .ok_or_else(not_found)?;
+            if index != 0 {
+                return Err(management::unsupported_value(
+                    "Only the entry source can include a new source",
+                    json!({"field":"include_in.source_id"}),
+                ));
+            }
+            if let Some(reason) = self.service.source_refusal(&accepted, index) {
+                return Err(denied().with_reason(reason));
+            }
+            Some(Precondition::Source(expected))
+        } else {
+            None
+        };
         let check = self.candidate_check().await?;
         let principal = principal.to_owned();
         #[cfg(test)]
-        let before_replace = self.service.before_replace.lock().take();
+        let mut before_replace = self.service.before_replace.lock().take();
         tokio::task::spawn_blocking(move || {
             let store = &check.store;
             let accepted = &accepted;
+            let entry = &accepted.update.sources[0];
+            let refused = |error| match error {
+                WriteError::Conflict => condition
+                    .as_ref()
+                    .map_or_else(changed, |c| c.refused(store, &entry.path)),
+                WriteError::UnsafePath => invalid().with_reason(WriteRefusal::UnsafePath),
+                WriteError::SecretSource if condition.is_none() => {
+                    invalid().with_reason(WriteRefusal::ListenerSecretSource)
+                }
+                WriteError::SecretContent if condition.is_none() => {
+                    invalid().with_reason(WriteRefusal::ListenerSecretInContent)
+                }
+                error => store_write_error(store, error),
+            };
+            let parent_pin = condition
+                .as_ref()
+                .map(|condition| {
+                    let pin = store.pin(&entry.path).map_err(refused)?;
+                    if !condition.holds(&pin.sha256()) {
+                        return Err(stale());
+                    }
+                    Ok(pin)
+                })
+                .transpose()?;
             let target = store.resolve(&label)?;
             if accepted.ids.contains_key(&target)
                 || (matches!(store, SourceStore::File(_)) && target.symlink_metadata().is_ok())
             {
                 return Err(exists());
             }
-            let main = accepted.ids[&accepted.update.sources[0].path].as_str();
+            let main = accepted.ids[&entry.path].as_str();
             // The new source has no accepted ID until it loads; this one names it in diagnostics.
             let mut ids = accepted.ids.clone();
             ids.insert(target.clone(), uuid::Uuid::new_v4().to_string());
-            let overlay = HashMap::from([(target.clone(), Arc::<str>::from(content.as_str()))]);
+            let content: Arc<str> = content.into();
+            let mut overlay = HashMap::from([(target.clone(), Arc::clone(&content))]);
+            let load = |overlay: &_, diagnostics: &mut Vec<_>| {
+                store.load(overlay, diagnostics).map_err(|error| {
+                    config_error(
+                        error,
+                        diagnostics,
+                        &accepted.update.sources,
+                        Some(main),
+                        Some(&ids),
+                    )
+                })
+            };
             let mut diagnostics = Vec::new();
-            let loaded = store.load(&overlay, &mut diagnostics).map_err(|error| {
-                config_error(
-                    error,
-                    &diagnostics,
-                    &accepted.update.sources,
-                    Some(main),
-                    Some(&ids),
-                )
-            })?;
+            let mut loaded = load(&overlay, &mut diagnostics)?;
+            if let Some(pin) = &parent_pin {
+                let parent = &loaded.sources[0];
+                if crate::configuration::digest(parent.content.as_bytes()) != pin.sha256() {
+                    return Err(refused(WriteError::Conflict));
+                }
+                if !loaded.sources.iter().any(|source| source.path == target) {
+                    let edited =
+                        honk_config::parser::source_edit::append_include_source(parent, &label)
+                            .map_err(|_| {
+                                management::unsupported_value(
+                                    "Cannot append a literal include to the entry",
+                                    json!({"field":"include_in"}),
+                                )
+                            })?;
+                    if edited.len() > MAX_SOURCE_BYTES {
+                        return Err(too_large());
+                    }
+                    overlay.insert(entry.path.clone(), Arc::from(edited));
+                    diagnostics.clear();
+                    loaded = load(&overlay, &mut diagnostics)?;
+                }
+            }
             let validated = check.validate(
                 loaded,
                 &mut diagnostics,
-                Some((accepted, &target, &content)),
+                Some(validation::SourceWrite {
+                    accepted,
+                    target: (&target, &content),
+                    include_in: parent_pin.is_some(),
+                }),
                 Some(main),
                 Some(&ids),
             )?;
-            if !validated.sources.iter().any(|source| source.path == target) {
-                return Err(not_included(main));
+            let child = validated
+                .sources
+                .iter()
+                .find(|source| source.path == target)
+                .ok_or_else(|| not_included(main))?;
+            if parent_pin.is_some() && child.parent != Some(0) {
+                return Err(management::unsupported_value(
+                    "The entry source must directly include the new source",
+                    json!({"field":"include_in"}),
+                ));
             }
-            let recheck = Box::new(|| {
+            if child.content != content
+                || overlay
+                    .get(&entry.path)
+                    .is_some_and(|edited| *edited != validated.sources[0].content)
+            {
+                return Err(changed());
+            }
+            let recheck = || {
                 #[cfg(test)]
-                if let Some(hook) = before_replace {
+                if let Some(hook) = before_replace.take() {
                     hook();
                 }
                 check.recheck(&overlay, &validated)
-            });
-            let committed = store
-                .create(&target, &content, &validated.sources, &principal, recheck)
-                .map_err(|error| match error {
-                    WriteError::Conflict => changed(),
-                    // The parent became a symlink after resolution: still a path outside the root.
-                    WriteError::UnsafePath => invalid().with_reason(WriteRefusal::UnsafePath),
-                    WriteError::SecretSource => {
-                        invalid().with_reason(WriteRefusal::ListenerSecretSource)
-                    }
-                    WriteError::SecretContent => {
-                        invalid().with_reason(WriteRefusal::ListenerSecretInContent)
-                    }
-                    error => store_write_error(store, error),
-                })?;
+            };
+            let committed = match parent_pin {
+                Some(super::super::store::Pin::Revision(db, pin)) => db
+                    .stage_create(&pin, &target, &validated.sources, &principal, recheck)
+                    .map(Committed::Pending),
+                Some(super::super::store::Pin::File(_)) => return Err(unsupported()),
+                None => store.create(
+                    &target,
+                    &content,
+                    &validated.sources,
+                    &principal,
+                    Box::new(recheck),
+                ),
+            }
+            .map_err(refused)?;
             Ok(prepared(validated, diagnostics, committed))
         })
         .await

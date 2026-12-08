@@ -22,9 +22,17 @@ struct Replacement {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct IncludeTarget {
+    source_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Creation {
     path: String,
     content: String,
+    #[serde(default)]
+    include_in: Option<IncludeTarget>,
 }
 
 pub(in crate::native_api) fn administrative_projection(
@@ -149,7 +157,7 @@ pub(in crate::native_api) async fn replace(
 
 pub(in crate::native_api) async fn create(
     state: &NativeState,
-    request: Request,
+    mut request: Request,
     id: &RequestId,
 ) -> Result<Response, ApiError> {
     parse_query(request.uri(), &[], id)?;
@@ -165,7 +173,7 @@ pub(in crate::native_api) async fn create(
     }
     json_type(&request)?;
     let key = request_header(&request, "idempotency-key")?.map(str::to_owned);
-    let bytes = body::buffered(request.into_body()).await;
+    let bytes = body::buffered(std::mem::take(request.body_mut())).await;
     let creation: Creation = body::decode(&bytes, invalid)?;
     if creation.content.len() > MAX_CONTENT_BYTES {
         return Err(too_large());
@@ -173,6 +181,24 @@ pub(in crate::native_api) async fn create(
     if !new_source_path(&creation.path) {
         return Err(invalid());
     }
+    let has_condition = request_header(&request, "if-match")?.is_some();
+    let include_in = match creation.include_in {
+        Some(target) => {
+            let condition = if_match(&request)?;
+            if target.source_id.is_empty() {
+                return Err(invalid());
+            }
+            if !honk_config::parser::source_edit::literal_include_path(&creation.path) {
+                return Err(super::super::management::unsupported_value(
+                    "An include target requires a literal relative .dae path",
+                    json!({"field":"path"}),
+                ));
+            }
+            Some((target.source_id, condition))
+        }
+        None if has_condition => return Err(invalid()),
+        None => None,
+    };
     admit(
         state,
         "POST",
@@ -182,6 +208,7 @@ pub(in crate::native_api) async fn create(
         |reservation| Work::Create {
             path: creation.path,
             content: creation.content,
+            include_in,
             reservation,
         },
     )
