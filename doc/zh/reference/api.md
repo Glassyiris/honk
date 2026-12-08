@@ -32,7 +32,7 @@ listener 默认关闭，要在配置里显式启用 [`experimental.native_api`](
 | GET | `/api/v1/flows`、`/api/v1/flows/{flow_id}` | 列出活跃和保留下来的终态用户态决策。详情里带追踪，证据按来源记录。 |
 | GET | `/api/v1/nodes` | 返回稳定的节点 ID、当前直接成员或来源，以及符合资格要求的测量。 |
 | POST | `/api/v1/nodes` | 用 `{name,link}` 创建主源内联节点，或用 `{name,hops}` 创建链式节点。激活后返回 201。 |
-| GET | `/api/v1/nodes/{id}` | 返回单个节点，字段与列表相同；未知 ID 返回 404。 |
+| GET | `/api/v1/nodes/{id}` | 返回节点详情，`health[].history` 列出最近成功的探测；未知 ID 返回 404。 |
 | DELETE | `/api/v1/nodes/{id}` | 删除主源内联或链式节点，返回 `{deleted:0\|1}`。 |
 | GET | `/api/v1/groups`、`/api/v1/groups/{groupId}` | 只读的代理组观测，含直接成员、配置修订和捕获的健康数据；列表按配置中的声明顺序排列。 |
 | POST | `/api/v1/groups` | 在可写主源中创建代理组，返回 `201`、`Location` 和已生效的组详情。 |
@@ -49,7 +49,7 @@ listener 默认关闭，要在配置里显式启用 [`experimental.native_api`](
 | GET | `/api/v1/x-honk/config/export` | 下载 `portable`（默认）或 `archive` 格式的已接受配置。 |
 | GET, PATCH | `/api/v1/x-honk/config/revisions/{number}` | 读取修订的源文件或设置修订名称。 |
 | PATCH | `/api/v1/x-honk/providers/{provider_id}` | 编辑主源中的 HTTP(S) 订阅。 |
-| GET | `/api/v1/x-honk/runtime/usage` | 按小时或按日读取保留 90 天的流量字节数。 |
+| GET | `/api/v1/x-honk/runtime/usage` | 按小时或按日读取保留 90 天的用户态流量字节数和连接数。 |
 | GET | `/api/v1/x-honk/nodes/{node_id}/share-link` | 导出可无损表示的单跳代理节点分享链接。 |
 | POST | `/api/v1/x-honk/nodes/preview` | 预览按行分隔的分享链接，不导入节点。 |
 | GET, PATCH | `/api/v1/runtime/settings` | 读取或更新记录器设置，以及可用的持久化 geodata 和订阅设置。 |
@@ -63,6 +63,7 @@ listener 默认关闭，要在配置里显式启用 [`experimental.native_api`](
 | GET | `/api/v1/rules` | 读取当前 generation 的规则字典、来源位置和字节计数，含回退行。 |
 | GET | `/api/v1/dns/rules` | 返回当前 generation 的 DNS 请求规则和响应规则，每个列表以回退结尾。 |
 | GET | `/api/v1/x-honk/dns/upstreams` | 同一代内生效的 DNS 上游及其来源；不返回 URI 路径、凭据或查询参数。 |
+| GET | `/api/v1/x-honk/dns/stats` | 返回当前原生 API 实例启动以来的进程级 DNS 计数增量。 |
 | GET | `/api/v1/providers`、`/api/v1/providers/{id}` | 返回真实订阅 owner 的状态；读取时不拉取。 |
 | POST | `/api/v1/providers/{id}/refresh` | 显式刷新订阅，并等待真实的运行时发布操作。 |
 | POST | `/api/v1/providers` | 用 `{name,kind:"subscription",url}` 创建尚未拉取的主文件订阅，可选 `update_interval`、`user_agent`、`route`、`cache`。 |
@@ -411,9 +412,11 @@ Score 的 `previous_leaf_node_id` 和 `previous_member_id` 分开记录：仅有
 
 `resources.groups.can_create` 为真时，`POST /groups` 接受 `name`、`policy`（`kind` 与 `native` 相同）及非空的 `member_ids` 数组，成员须为互不重复的节点或子组 ID。可选的 `exit`、`default_member_id`、`final_outbound`、`tolerance`、`idle_timeout`、`interrupt_connections` 和 `check_url` 与组配置编辑使用相同的值。空列表返回 `400`；与任何源中已有组同名返回 `409`。禁写或请求内容含受保护密钥返回 `403`，主源不可用或只读返回 `404`。创建是同步操作，不使用幂等键，无须轮询。
 
+最简请求：`{"name":"Work","policy":{"kind":"selector","native":"selector"},"member_ids":["<node-id>"]}`。
+
 `Node.stream_transport` 是可选、可为 null 的字符串，反映已接受的 Trojan/VMess/VLESS 配置：`tcp`、`ws`、`grpc` 或 `xhttp`，包括 `splithttp` 别名。无法识别或不适用时，honk 返回 null。这个字段表示配置的传输方式，不表示协商结果或健康状态。
 
-`protocol` 和 TCP/UDP 健康传输字段的含义不变。`stream_transport` 不暴露凭据、host、路径、extra 选项或链接。测试 fixture 来自 doona 契约包，并包含 `read_only_reason`、geodata cron 计划等本地扩展；本地文件的 SHA-256 是 `979a2761449f399a4c28f02f42380c886fb0fd74b289cbcfe7aa3bfbc099c706`。
+`protocol` 和 TCP/UDP 健康传输字段的含义不变。`stream_transport` 不暴露凭据、主机名、路径、额外选项或链接。本地 OpenAPI 文件扩展了 doona 契约，其 SHA-256 为 `ffaae4d8d10b3bb9979dc08cd5889123ef9328bd7748aebb9e7c810f680235b2`。
 
 这个固定版本不代表已发布的前端版本。
 
@@ -569,7 +572,7 @@ Last-Event-ID: <previous-opaque-cursor>
 
 这里的顺序指投递和重放的位置，不是游标字节的排序。
 
-发布的事件有 `stream.ready`、`runtime.updated`、`flow.updated`、`flow.gap`、`generation.changed`，以及反映实际操作状态变化的 `operation.updated`。操作 store 不依赖有没有可写的 `.dae` 来源。generation 事件只来自已接受的发布，不来自收到 reload 请求这个动作。
+发布的事件有 `stream.ready`、`runtime.updated`、`flow.updated`、`flow.gap`、`generation.changed`、`operation.updated` 和 `x-honk.socket_error`。操作事件反映实际接纳的工作，不依赖可写的 `.dae` 来源。代次事件只在配置发布后产生，收到重载请求不会触发。
 
 `x-honk.socket_error` 事件报告 `instance_id`、`observed_at`、`dialed_ip` 和 `os_error`，无需开启流或日志记录。每个引擎在任意 10 秒内最多发送 8 条，同一 IP 和错误的组合最多一条。普通事件订阅即可接收；没有订阅且事件记录关闭时不保证回放。地址分类和系统权限提示由客户端决定。
 
@@ -584,6 +587,7 @@ Last-Event-ID: <previous-opaque-cursor>
 | `flow.gap` | 可空的 `resource_id`、`reason`（`buffer_overflow`、`evicted` 或 `recording_changed`）、可空的十进制字符串 `dropped_records` |
 | `operation.updated` | 操作的 `resource_id`、`status`（`queued`、`running`、`succeeded` 或 `failed`）和 `href`；订阅刷新另用 `target_id` 标识订阅 |
 | `generation.changed` | `previous_generation_id`、`generation_id` |
+| `x-honk.socket_error` | 发生首跳物理套接字错误时的 `dialed_ip` 和 `os_error` |
 
 `flow.updated` 是一条失效通知：要用它的 `href` 去读最新的保留修订。每个客户端的实时队列只留同一流还没发出的最新通知，并按新事件的序号追加到队尾。修订号可以跳，但发送游标保持有序。
 
@@ -745,7 +749,7 @@ reload 会拒绝那些修改了需重启设置的候选配置，但已经写入�
 
 候选配置要过和 PUT 一样的完整校验、凭据检查和需重启设置检查，而且新文件必须被某个 include 模式加载进来。否则返回 422，并带上 `source-not-included` 错误诊断：归属主文件，位置为 null。文件先写临时文件，再用不覆盖目标的 rename 写入，权限沿用入口文件的 mode。
 
-数据库模式下改成把新源记录成新修订。reload 失败时，新建的文件留在原处，因为删掉它会和该路径上的其他编辑器抢。每个失败的新建操作都会报告 `written`（文件创建之后为 `true`）和 `committed`（`false`、`true` 或 `null`）。
+数据库模式将新源记录为新修订。文件模式下，重载失败不会删除已创建的文件。写入前因前置条件或校验失败而拒绝的请求不含 `written` 或 `committed`。若操作已接纳而激活失败，请查看操作错误详情：`written` 表示是否已写入存储，`committed` 表示是否已激活（`true`、`false`，或无法确认时的 `null`）。
 
 要让入口文件直接包含新源，请加上 `"include_in":{"source_id":"<入口源 ID>"}`，并发送一个 `If-Match` 请求头，值为带双引号的入口源 `content_sha256`，不是配置修订号。只有存储和入口源均可写时，`resources.config.x-honk.create_include_in` 才为 `true`。未知 ID 返回 404，非入口源返回 422，只读入口源返回 403 并说明原因。缺少请求头返回 428，格式错误或重复返回 400，只有弱标签或标签不匹配时返回 412。不用 `include_in` 却发送 `If-Match` 会返回 400。
 
@@ -1088,7 +1092,7 @@ action 是 `upstream` 或 `requery` 时，`upstream` 是引擎实际使用的小
 
 拉取失败时，`last_error.code` 为 `fetch_failed`。订阅的下载路由暂时没有可用节点时为 `route_unavailable`，见[订阅参考](./subscription.md#拉取持久化与恢复)。已分类的 `fetch_failed` 错误会用 `details` 给出失败阶段 `stage`，例如 `connection_failed`、`download_timeout`、`tls_failed`、`parse_failed`，以及选中的节点 `node` 和选中该节点的组 `group_id`。无效 URL、重定向之类没分类的失败返回 `details: null`。直连下载、选中节点之前就失败，以及解析失败到无法保留下载归属时，`node` 为 null；没有组归属，或对应的组已经不在目录里时，`group_id` 为 null。配置校验拒绝发布时，例如节点和静态节点重复，`last_error.code` 为 `publication_rejected`，诊断代码写在 `details.diagnostic_code` 里，例如 `duplicate-node-id`。
 
-因发布被拒而失败的 refresh 操作带同样的 `details.diagnostic_code`；拉取方面的 `stage`、`node` 和 `group_id` 只出现在 provider 的 `last_error` 里。列表的 `limit` 默认 100，范围 1–1000；快照上限是 8 份、30 秒、4 MiB，容量不足时返回 `503 snapshot_unavailable`，带 `Retry-After`。游标无法识别时同样返回 `410 snapshot_expired`；可识别但过滤器或 `limit` 不同的游标返回 `400 invalid_request`。
+发布被拒时，刷新操作返回同样的 `details.diagnostic_code`。拉取失败且有首跳物理套接字证据时，操作错误详情包含 `stage` 和 `socket_error`，不含 `node`、`group_id`、URL 或原始错误。路由归属见订阅的 `last_error`。列表的 `limit` 默认 100，范围 1–1000；快照上限是 8 份、30 秒、4 MiB，容量不足时返回 `503 snapshot_unavailable`，带 `Retry-After`。游标无法识别时返回 `410 snapshot_expired`；可识别但过滤器或 `limit` 不同的游标返回 `400 invalid_request`。
 
 订阅已启用、且 supervisor 正在运行时，才能向 refresh endpoint 发 POST。订阅已禁用，或没有挂接 supervisor（`can_refresh: false`）时，返回 `404 capability_not_supported`。同一个 provider 上不同的并发 refresh 返回 409；保留的幂等重放先于冲突检查。
 

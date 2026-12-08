@@ -378,8 +378,17 @@ fn provider_route_requests_match_the_create_and_patch_schemas() {
     );
 }
 
-#[tokio::test]
-async fn include_in_request_and_entry_precondition_match_the_http_contract() {
+struct ConfigDaemon {
+    daemon: tokio::process::Child,
+    dir: tempfile::TempDir,
+    original: String,
+    config: String,
+    addr: std::net::SocketAddr,
+    client: ContractClient,
+    snapshot: Value,
+}
+
+async fn config_daemon() -> ConfigDaemon {
     use std::time::Duration;
 
     let dir = tempfile::tempdir().unwrap();
@@ -426,6 +435,28 @@ async fn include_in_request_and_entry_precondition_match_the_http_contract() {
     })
     .await
     .unwrap();
+    ConfigDaemon {
+        daemon,
+        dir,
+        original,
+        config,
+        addr,
+        client,
+        snapshot,
+    }
+}
+
+#[tokio::test]
+async fn full_validate_diff_matches_the_http_contract() {
+    let ConfigDaemon {
+        mut daemon,
+        original,
+        config,
+        client,
+        snapshot,
+        dir: _dir,
+        ..
+    } = config_daemon().await;
     let validate = |body: &Value| {
         client
             .post(format!("{config}/validate"))
@@ -468,6 +499,21 @@ async fn include_in_request_and_entry_precondition_match_the_http_contract() {
         rejected.json::<Value>().await.unwrap()["error"]["code"],
         "unsupported_value"
     );
+    daemon.kill().await.unwrap();
+}
+
+#[tokio::test]
+async fn include_in_request_and_entry_precondition_match_the_http_contract() {
+    use std::time::Duration;
+    let ConfigDaemon {
+        mut daemon,
+        dir,
+        addr,
+        config,
+        client,
+        snapshot,
+        ..
+    } = config_daemon().await;
     let entry = &snapshot["sources"][0];
     let body = serde_json::json!({"path":"extra.dae","content":"# extra\n","include_in":{"source_id":entry["id"]}});
     check_value(

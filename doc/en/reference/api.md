@@ -35,7 +35,7 @@ Source administration needs a captured `.dae` startup. Writes also need `config_
 | GET | `/api/v1/flows`, `/api/v1/flows/{flow_id}` | Active and retained terminal userspace decisions; detail includes the source-recorded trace. |
 | GET | `/api/v1/nodes` | Stable node IDs, current direct group membership/provenance and qualified measurements. |
 | POST | `/api/v1/nodes` | Create a main-source inline node with `{name,link}` or a chain with `{name,hops}`. Returns 201 after activation. |
-| GET | `/api/v1/nodes/{id}` | One node in the list projection; unknown IDs return 404. |
+| GET | `/api/v1/nodes/{id}` | Node detail with recent successful probes in `health[].history`; unknown IDs return 404. |
 | DELETE | `/api/v1/nodes/{id}` | Remove a main-source inline node or chain. Returns `{deleted:0\|1}`. |
 | GET | `/api/v1/groups`, `/api/v1/groups/{groupId}` | Read-only group observations, direct members, config revision and captured health; the list follows configuration order. |
 | POST | `/api/v1/groups` | Create a group in the writable main source. Returns `201`, its `Location` and the committed group detail. |
@@ -59,13 +59,14 @@ Source administration needs a captured `.dae` startup. Writes also need `config_
 | GET | `/api/v1/rules` | Generation-scoped rule dictionary and byte counts, including the fallback row. |
 | GET | `/api/v1/dns/rules` | Running generation's DNS request and response rules, each list ending with its fallback. |
 | GET | `/api/v1/x-honk/dns/upstreams` | Effective DNS upstreams and their sources in one generation; no URI paths, credentials or queries. |
+| GET | `/api/v1/x-honk/dns/stats` | Process-wide DNS counter deltas since this native API instance started. |
 | GET | `/api/v1/logs` | Sanitized structured-log SSE, separate from Clash logs and native events. |
 | GET, PATCH | `/api/v1/runtime/settings` | Read or update recorder settings and available persistent geodata and subscription settings. |
 | GET, PUT | `/api/v1/x-honk/runtime/mode` | Read or atomically publish the mode and optional typed Global target. |
 | GET | `/api/v1/x-honk/config/export` | Download the accepted configuration as `portable` (default) or `archive`. |
 | GET, PATCH | `/api/v1/x-honk/config/revisions/{number}` | Read stored revision files or set the revision name. |
 | PATCH | `/api/v1/x-honk/providers/{provider_id}` | Edit a main-source HTTP(S) subscription. |
-| GET | `/api/v1/x-honk/runtime/usage` | Read 90 days of hourly or daily byte totals. |
+| GET | `/api/v1/x-honk/runtime/usage` | Read 90 days of hourly or daily userspace byte and connection totals. |
 | GET | `/api/v1/x-honk/nodes/{node_id}/share-link` | Export a representable single-hop proxy node. |
 | POST | `/api/v1/x-honk/nodes/preview` | Preview newline-separated share links without importing them. |
 | GET | `/api/v1/datapath?detail=summary\|full` | Bounded backend-owned observations; default `summary`. |
@@ -430,7 +431,7 @@ When `resources.groups.can_create` is true, `POST /groups` accepts `name`, `poli
 
 `Node.stream_transport` is an optional nullable string projected from accepted Trojan, VMess or VLESS configuration. Its values are `tcp`, `ws`, `grpc` or `xhttp`, and `splithttp` is accepted as an alias for `xhttp`. honk returns null when the value is unrecognized or inapplicable. The field describes configured transport, not negotiation or health.
 
-`protocol` and the TCP and UDP health transports keep their existing meanings. `stream_transport` exposes no credentials, host, path, extra options or link. The fixture comes from the doona contract bundle and adds local extensions such as `read_only_reason` and geodata cron schedules. The local fixture's SHA-256 is `979a2761449f399a4c28f02f42380c886fb0fd74b289cbcfe7aa3bfbc099c706`.
+`protocol` and the TCP and UDP health transports keep their existing meanings. `stream_transport` exposes no credentials, host, path, extra options or link. The local OpenAPI fixture extends the doona contract; its SHA-256 is `ffaae4d8d10b3bb9979dc08cd5889123ef9328bd7748aebb9e7c810f680235b2`.
 
 The fixture pin does not identify a published frontend release.
 
@@ -601,7 +602,7 @@ A fresh stream's ready cursor is an opaque checkpoint, not a retained event reco
 
 Age, filter, instance and recording-reset checks still apply. Compare delivery and replay positions, not cursor bytes.
 
-Published events are `stream.ready`, `runtime.updated`, `flow.updated`, `flow.gap`, `generation.changed` and `operation.updated`. Operation events reflect actual admitted work, not only reloads. Generation events originate at accepted publication, not request receipt.
+Published events are `stream.ready`, `runtime.updated`, `flow.updated`, `flow.gap`, `generation.changed`, `operation.updated` and `x-honk.socket_error`. Operation events reflect admitted work, not only reloads. Generation events originate at accepted publication, not request receipt.
 
 The `x-honk.socket_error` event reports `instance_id`, `observed_at`, `dialed_ip`, and `os_error` without enabling flow or log recording. Each engine emits at most eight events in any ten seconds, and at most one per distinct IP and error in that period. A normal event subscription is sufficient. Without a subscriber while event recording is off, replay is not guaranteed. Clients classify addresses and decide whether to offer OS permission guidance.
 
@@ -616,6 +617,7 @@ Every event's JSON data contains `instance_id` and UTC `observed_at`:
 | `flow.gap` | Nullable `resource_id`, `reason` (`buffer_overflow`, `evicted` or `recording_changed`), nullable decimal-string `dropped_records` |
 | `operation.updated` | Operation `resource_id`, `status` (`queued`, `running`, `succeeded` or `failed`), `href`; provider refreshes also name the provider in `target_id` |
 | `generation.changed` | `previous_generation_id`, `generation_id` |
+| `x-honk.socket_error` | `dialed_ip` and `os_error` from the failed physical first hop |
 
 `flow.updated` is an invalidation hint: fetch its `href` for the latest retained revision. Each live client queue keeps only the newest pending hint for a given flow, appended at its new sequence position. Revisions may jump, but delivered cursors remain ordered.
 
@@ -805,7 +807,7 @@ To have the entry include the child, add `"include_in":{"source_id":"<entry-id>"
 
 Use a literal relative `.dae` path: no whitespace, glob metacharacters (`*?[]`), quotes, `#`, braces or backslash. File mode refuses symlinked directories for this operation. If an existing glob in the entry loads the child, the entry stays unchanged; otherwise honk adds one quoted include. DB mode publishes both sources in one revision. File mode syncs both temporary files, installs the child without overwriting, syncs its directory, then replaces the entry and syncs its directory. This is not atomic across two files. If the two-file write fails after the child becomes visible, the response is `503 temporarily_unavailable`, with `stage:"partial_replace", written:true, committed:false` and no `Retry-After`. The child stays on disk; inspect both files before retrying.
 
-Every failed creation reports `written` and `committed`. `written` is `true` once the file is created, and `committed` is `false`, `true` or `null`. Size limits, `Idempotency-Key`, and the 413, 415, 429 and 503 responses match PUT.
+Precondition and validation refusals before a write do not carry `written` or `committed`. If creation was accepted but activation later fails, read the operation's error details: `written` reports storage and `committed` reports activation (`true`, `false` or `null` if unconfirmed). Size limits, `Idempotency-Key`, and the 413, 415, 429 and 503 responses follow PUT.
 
 For PUT, HTTP 202 is sent only after durable replacement and real reload queue admission. `Location` matches the returned operation `href`, with `Retry-After: 1`. A 202 is not activation success. The daemon owns the admitted work across HTTP disconnects.
 
@@ -1187,7 +1189,7 @@ Inline rows report `download: null`. There is no file-provider kind.
 
 A failed fetch reports `last_error.code` `fetch_failed`. It reports `route_unavailable` when the subscription's download route has no usable node yet. See the [subscription reference](./subscription.md#fetch-persistence-and-recovery). For a classified `fetch_failed` error, `details` gives the failing `stage`, the selected `node`, and its selecting group's `group_id`. Stages include `connection_failed`, `download_timeout`, `tls_failed` and `parse_failed`. Unclassified failures, such as invalid URLs or redirects, have `details: null`. `node` is null for direct downloads, failures before node selection, and parse failures whose download attribution is unavailable. `group_id` is null when attribution has no group, or when that group no longer exists in the catalog. A publication that configuration validation rejects, such as a node that duplicates a static node, reports `publication_rejected` with the diagnostic in `details.diagnostic_code`, for example `duplicate-node-id`.
 
-A refresh operation that fails on a rejected publication carries the same `details.diagnostic_code`; the fetch `stage`, `node` and `group_id` appear only in the provider's `last_error`.
+A rejected publication carries the same `details.diagnostic_code` on the refresh operation. When a fetch fails with evidence from a physical first-hop socket, the operation's error details contain `stage` and `socket_error`; they do not include `node`, `group_id`, the URL or the raw cause. See the provider's `last_error` for route attribution.
 
 `POST /providers/{id}/refresh` takes an empty body and optional `Idempotency-Key`, returning a 202 operation. Success requires actual revision-authorized runtime publication, not just fetch or cache write. Disconnecting HTTP does not cancel admitted work.
 

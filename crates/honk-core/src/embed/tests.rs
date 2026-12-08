@@ -533,6 +533,26 @@ fn fatal_tun_exit_withdraws_socket_protection() {
     rt.shutdown().unwrap();
 }
 
+fn reopen_with_corrupt_head(dir: &Path, before_reopen: impl FnOnce()) -> EmbeddedRuntime {
+    let first = EmbeddedRuntime::open(options(dir)).unwrap();
+    first
+        .handle()
+        .block_on(update(&first.engine().api_router(), "second revision"));
+    first.shutdown().unwrap();
+    let db = rusqlite::Connection::open(dir.join("state/honk.db")).unwrap();
+    assert_eq!(
+        db.execute(
+            "UPDATE revision SET sources='not-json' WHERE number=(SELECT active FROM head)",
+            []
+        )
+        .unwrap(),
+        1
+    );
+    drop(db);
+    before_reopen();
+    EmbeddedRuntime::open(options(dir)).unwrap()
+}
+
 #[test]
 fn corrupt_head_recovers_without_reimport() {
     if crate::test_support::run_exact_in_child(
@@ -543,28 +563,14 @@ fn corrupt_head_recovers_without_reimport() {
     }
     let dir = tempfile::tempdir().unwrap();
     let options = || options(dir.path());
-    let first = EmbeddedRuntime::open(options()).unwrap();
-    first
-        .handle()
-        .block_on(update(&first.engine().api_router(), "keep prior history"));
-    first.shutdown().unwrap();
     let path = dir.path().join("state/honk.db");
-    let db = rusqlite::Connection::open(&path).unwrap();
-    assert_eq!(
-        db.execute(
-            "UPDATE revision SET sources='not-json' WHERE number=(SELECT active FROM head)",
-            []
+    let recovered = reopen_with_corrupt_head(dir.path(), || {
+        std::fs::write(
+            dir.path().join("main.dae"),
+            "private-marker-that-must-not-be-reimported",
         )
-        .unwrap(),
-        1
-    );
-    drop(db);
-    std::fs::write(
-        dir.path().join("main.dae"),
-        "private-marker-that-must-not-be-reimported",
-    )
-    .unwrap();
-    let recovered = EmbeddedRuntime::open(options()).unwrap();
+        .unwrap();
+    });
     recovered.handle().block_on(async {
         let e = recovered.engine();
         let r = e.api_router();

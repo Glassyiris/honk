@@ -146,7 +146,6 @@ fn named<T>(
     result
 }
 
-// Several nodes or providers may have the same display name.
 fn same_static_node(a: &Node, b: &Node) -> bool {
     a.address == b.address
         && a.host == b.host

@@ -32,7 +32,7 @@ listener 預設關閉，需要在設定裡明確啟用 [`experimental.native_api
 | GET | `/api/v1/flows`、`/api/v1/flows/{flow_id}` | 列出使用中與保留的終態使用者態決策。詳情會帶追蹤，證據按來源記錄。 |
 | GET | `/api/v1/nodes` | 回傳穩定的節點 ID、目前的直接成員或來源，以及符合資格要求的測量。 |
 | POST | `/api/v1/nodes` | 以 `{name,link}` 建立主檔案的 inline 節點，或以 `{name,hops}` 建立鏈式節點。啟用後回傳 201。 |
-| GET | `/api/v1/nodes/{id}` | 回傳單一節點，欄位與清單相同；未知 ID 回傳 404。 |
+| GET | `/api/v1/nodes/{id}` | 回傳節點詳細資料，`health[].history` 列出最近成功的探測；未知 ID 回傳 404。 |
 | DELETE | `/api/v1/nodes/{id}` | 刪除主檔案的 inline 或鏈式節點，回傳 `{deleted:0\|1}`。 |
 | GET | `/api/v1/groups`、`/api/v1/groups/{groupId}` | 唯讀的代理群組觀測，含直接成員、設定修訂與擷取的健康資料；清單依設定中的宣告順序排列。 |
 | POST | `/api/v1/groups` | 在可寫的主檔案中建立代理群組，回傳 `201`、`Location` 及已生效的群組詳細資料。 |
@@ -49,7 +49,7 @@ listener 預設關閉，需要在設定裡明確啟用 [`experimental.native_api
 | GET | `/api/v1/x-honk/config/export` | 下載 `portable`（預設）或 `archive` 格式的已接受設定。 |
 | GET, PATCH | `/api/v1/x-honk/config/revisions/{number}` | 讀取修訂的來源檔案或設定修訂名稱。 |
 | PATCH | `/api/v1/x-honk/providers/{provider_id}` | 編輯主檔案中的 HTTP(S) 訂閱。 |
-| GET | `/api/v1/x-honk/runtime/usage` | 依小時或依日讀取保留 90 天的流量位元組數。 |
+| GET | `/api/v1/x-honk/runtime/usage` | 依小時或依日讀取保留 90 天的使用者態流量位元組數與連線數。 |
 | GET | `/api/v1/x-honk/nodes/{node_id}/share-link` | 匯出可無損表示的單跳代理節點分享連結。 |
 | POST | `/api/v1/x-honk/nodes/preview` | 預覽逐行列出的分享連結，不匯入節點。 |
 | GET, PATCH | `/api/v1/runtime/settings` | 讀取或更新記錄器設定，以及可用的持久化 geodata 與訂閱設定。 |
@@ -62,7 +62,8 @@ listener 預設關閉，需要在設定裡明確啟用 [`experimental.native_api
 | POST | `/api/v1/routing/trace` | 固定目前 generation 的離線路由模擬，只支援 `resolve=none`。 |
 | GET | `/api/v1/rules` | 讀取目前 generation 的規則字典、來源位置及位元組計數，含 fallback 列。 |
 | GET | `/api/v1/dns/rules` | 回傳目前 generation 的 DNS 請求規則與回應規則，每個清單以 fallback 結尾。 |
-| GET | `/api/v1/x-honk/dns/upstreams` | 同一代生效的 DNS 上游與來源；不傳回 URI 路徑、憑證或查詢參數。 |
+| GET | `/api/v1/x-honk/dns/upstreams` | 同一世代生效的 DNS 上游與來源；不回傳 URI 路徑、憑證或查詢參數。 |
+| GET | `/api/v1/x-honk/dns/stats` | 回傳目前原生 API 執行個體啟動以來的行程層級 DNS 計數增量。 |
 | GET | `/api/v1/providers`、`/api/v1/providers/{id}` | 回傳實際訂閱 owner 的狀態；讀取時不抓取。 |
 | POST | `/api/v1/providers/{id}/refresh` | 明確重新整理訂閱，並等待實際的執行時發布操作。 |
 | POST | `/api/v1/providers` | 用 `{name,kind:"subscription",url}` 建立尚未抓取的主檔案訂閱，可選 `update_interval`、`user_agent`、`route`、`cache`。 |
@@ -409,9 +410,11 @@ flow 清單接受 `network/state/connection_id/detail/limit/cursor`。最多保�
 
 `resources.groups.can_create` 為真時，`POST /groups` 接受 `name`、`policy`（`kind` 與 `native` 相同）以及非空的 `member_ids` 陣列，成員必須是互不重複的節點或子群組 ID。選用的 `exit`、`default_member_id`、`final_outbound`、`tolerance`、`idle_timeout`、`interrupt_connections` 與 `check_url` 使用和群組設定編輯相同的值。空清單回傳 `400`；與任何來源中的既有群組同名回傳 `409`。停用寫入或請求內容含受保護金鑰時回傳 `403`，主檔案無法使用或唯讀時回傳 `404`。建立作業是同步的，不使用冪等鍵，也不必輪詢。
 
+最簡請求：`{"name":"Work","policy":{"kind":"selector","native":"selector"},"member_ids":["<node-id>"]}`。
+
 `Node.stream_transport` 是可選、可為 null 的字串，反映已接受的 Trojan/VMess/VLESS 設定：`tcp`、`ws`、`grpc` 或 `xhttp`，包括 `splithttp` 別名。無法識別或不適用時，honk 回傳 null。這個欄位表示設定中的傳輸方式，不表示協商結果或健康狀態。
 
-`protocol` 與 TCP/UDP 健康傳輸欄位的意義不變。`stream_transport` 不暴露憑證、host、路徑、extra 選項或連結。測試 fixture 來自 doona 契約包，並包含 `read_only_reason`、geodata cron 排程等本地擴充；本地檔案的 SHA-256 是 `979a2761449f399a4c28f02f42380c886fb0fd74b289cbcfe7aa3bfbc099c706`。
+`protocol` 與 TCP/UDP 健康傳輸欄位的意義不變。`stream_transport` 不揭露憑證、主機名稱、路徑、額外選項或連結。本機 OpenAPI 檔案擴充了 doona 契約，其 SHA-256 為 `ffaae4d8d10b3bb9979dc08cd5889123ef9328bd7748aebb9e7c810f680235b2`。
 
 這個固定版本不代表已發行的前端版本。
 
@@ -567,7 +570,7 @@ Last-Event-ID: <previous-opaque-cursor>
 
 這裡的順序指投遞與重放的位置，不是游標位元組的排序。
 
-發布的事件有 `stream.ready`、`runtime.updated`、`flow.updated`、`flow.gap`、`generation.changed`，以及反映實際操作狀態變化的 `operation.updated`。操作 store 不依賴有沒有可寫的 `.dae` 來源。generation 事件只來自已接受的發布，不來自收到 reload 請求這個動作。
+發布的事件有 `stream.ready`、`runtime.updated`、`flow.updated`、`flow.gap`、`generation.changed`、`operation.updated` 與 `x-honk.socket_error`。作業事件反映實際受理的工作，不依賴可寫入的 `.dae` 來源。世代事件只在設定發布後產生，收到重新載入請求不會觸發。
 
 `x-honk.socket_error` 事件回報 `instance_id`、`observed_at`、`dialed_ip` 和 `os_error`，不需要開啟連線或日誌記錄。每個引擎在任意 10 秒內最多發出 8 則，同一 IP 與錯誤的組合最多一則。訂閱一般事件即可接收；沒有訂閱且事件記錄關閉時不保證重播。位址分類與系統權限提示由用戶端決定。
 
@@ -582,6 +585,7 @@ Last-Event-ID: <previous-opaque-cursor>
 | `flow.gap` | 可空的 `resource_id`、`reason`（`buffer_overflow`、`evicted` 或 `recording_changed`）、可空的十進位字串 `dropped_records` |
 | `operation.updated` | 操作的 `resource_id`、`status`（`queued`、`running`、`succeeded` 或 `failed`）與 `href`；訂閱重新整理另以 `target_id` 識別訂閱 |
 | `generation.changed` | `previous_generation_id`、`generation_id` |
+| `x-honk.socket_error` | 第一跳實體通訊端發生錯誤時的 `dialed_ip` 與 `os_error` |
 
 `flow.updated` 是一則失效通知：要用它的 `href` 去讀最新的保留修訂。每個用戶端的即時佇列只留同一 flow 還沒送出的最新通知，並依新事件的序號追加到隊尾。修訂號可以跳，但傳送游標保持有序。
 
@@ -739,7 +743,7 @@ reload 會拒絕那些修改了需重啟設定的候選設定，但已經寫入�
 
 候選設定要通過和 PUT 一樣的完整驗證、憑證檢查與需重啟設定檢查，而且新檔案必須被某個 include 模式載入進來。否則回傳 422，並帶上 `source-not-included` 錯誤診斷：歸屬主檔案，位置為 null。檔案先寫入暫存檔，再用不覆寫目標的 rename 寫入，權限沿用入口檔案的 mode。
 
-資料庫模式下改成把新來源記錄成新修訂。reload 失敗時，新建的檔案留在原處，因為刪掉它會和該路徑上的其他編輯器衝突。每個失敗的新建操作都會回報 `written`（檔案建立之後為 `true`）與 `committed`（`false`、`true` 或 `null`）。
+資料庫模式將新來源記錄為新修訂。檔案模式下，重新載入失敗不會刪除已建立的檔案。寫入前因前置條件或驗證失敗而拒絕的請求不含 `written` 或 `committed`。若作業已受理但啟用失敗，用戶端應查看作業錯誤的詳細資訊：`written` 表示是否已寫入儲存區，`committed` 表示是否已啟用（`true`、`false`，或無法確認時的 `null`）。
 
 若要讓入口檔直接納入新來源，請加入 `"include_in":{"source_id":"<入口來源 ID>"}`，並傳送一個 `If-Match` 標頭，值為加上雙引號的入口來源 `content_sha256`，而非設定修訂號。只有儲存區與入口來源都可寫入時，`resources.config.x-honk.create_include_in` 才是 `true`。未知的 ID 回傳 404，非入口來源回傳 422，唯讀入口回傳 403 並說明原因。缺少標頭回傳 428，格式錯誤或重複回傳 400，只有弱標籤或標籤不符時回傳 412。未指定 `include_in` 卻傳送 `If-Match` 會回傳 400。
 
@@ -1082,7 +1086,7 @@ action 是 `upstream` 或 `requery` 時，`upstream` 是引擎實際使用的小
 
 抓取失敗時，`last_error.code` 為 `fetch_failed`。訂閱的下載路由暫時沒有可用節點時為 `route_unavailable`，見[訂閱參考](./subscription.md#抓取持久化與恢復)。已分類的 `fetch_failed` 錯誤會用 `details` 給出失敗階段 `stage`，例如 `connection_failed`、`download_timeout`、`tls_failed`、`parse_failed`，以及選中的節點 `node` 和選中該節點的群組 `group_id`。無效 URL、重新導向之類沒分類的失敗回傳 `details: null`。直連下載、選中節點之前就失敗，以及解析失敗到無法保留抓取歸屬時，`node` 為 null；沒有群組歸屬，或對應的群組已經不在目錄中時，`group_id` 為 null。設定驗證拒絕發布時，例如節點與靜態節點重複，`last_error.code` 為 `publication_rejected`，診斷程式碼寫在 `details.diagnostic_code` 中，例如 `duplicate-node-id`。
 
-因發布被拒而失敗的 refresh 操作帶同樣的 `details.diagnostic_code`；抓取方面的 `stage`、`node` 與 `group_id` 只出現在 provider 的 `last_error` 中。清單的 `limit` 預設 100，範圍 1–1000；快照上限是 8 份、30 秒、4 MiB，容量不足時回傳 `503 snapshot_unavailable`，帶 `Retry-After`。游標無法識別時同樣回傳 `410 snapshot_expired`；可識別但過濾器或 `limit` 不同的游標回傳 `400 invalid_request`。
+發布遭拒時，重新整理作業會回傳相同的 `details.diagnostic_code`。若擷取失敗且有第一跳實體通訊端的證據，作業錯誤的詳細資訊會包含 `stage` 與 `socket_error`，不含 `node`、`group_id`、URL 或原始錯誤。路由歸屬請見訂閱的 `last_error`。清單的 `limit` 預設為 100，範圍為 1–1000；快照上限為 8 份、30 秒、4 MiB，容量不足時回傳 `503 snapshot_unavailable` 並附上 `Retry-After`。游標無法辨識時回傳 `410 snapshot_expired`；可辨識但篩選條件或 `limit` 不同的游標回傳 `400 invalid_request`。
 
 訂閱已啟用、且 supervisor 正在執行時，才能向 refresh endpoint 送出 POST。訂閱已停用，或沒有掛接 supervisor（`can_refresh: false`）時，回傳 `404 capability_not_supported`。同一個 provider 上不同的並行 refresh 回傳 409；保留的冪等重放先於衝突檢查。
 

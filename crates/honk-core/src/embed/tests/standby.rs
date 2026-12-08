@@ -321,18 +321,7 @@ fn recovery_validates_without_inventing_a_live_diff() {
     let dir = tempfile::tempdir().unwrap();
     let opts = options(dir.path());
     let document = std::fs::read_to_string(&opts.initial_config).unwrap();
-    let rt = EmbeddedRuntime::open(opts).unwrap();
-    rt.handle()
-        .block_on(update(&rt.engine().api_router(), "second revision"));
-    rt.shutdown().unwrap();
-    let db = rusqlite::Connection::open(dir.path().join("state/honk.db")).unwrap();
-    db.execute(
-        "UPDATE revision SET sources='invalid' WHERE number=(SELECT active FROM head)",
-        [],
-    )
-    .unwrap();
-    drop(db);
-    let rt = EmbeddedRuntime::open(options(dir.path())).unwrap();
+    let rt = reopen_with_corrupt_head(dir.path(), || {});
     rt.handle().block_on(async {
         assert_eq!(rt.engine().state().await, "recovery");
         let r = rt.engine().api_router();
