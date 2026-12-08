@@ -741,6 +741,10 @@ reload 会拒绝那些修改了需重启设置的候选配置，但已经写入�
 
 数据库模式下改成把新源记录成新修订。reload 失败时，新建的文件留在原处，因为删掉它会和该路径上的其他编辑器抢。每个失败的新建操作都会报告 `written`（文件创建之后为 `true`）和 `committed`（`false`、`true` 或 `null`）。
 
+要让入口文件直接包含新源，请加上 `"include_in":{"source_id":"<入口源 ID>"}`，并发送一个 `If-Match` 请求头，值为带双引号的入口源 `content_sha256`，不是配置修订号。只有存储和入口源均可写时，`resources.config.x-honk.create_include_in` 才为 `true`。未知 ID 返回 404，非入口源返回 422，只读入口源返回 403 并说明原因。缺少请求头返回 428，格式错误或重复返回 400，只有弱标签或标签不匹配时返回 412。不用 `include_in` 却发送 `If-Match` 会返回 400。
+
+路径必须是相对入口的 `.dae` 字面路径，不得含空白、通配符 `*?[]`、引号、`#`、花括号或反斜杠。文件模式下，路径中的目录不能是符号链接。入口已有模式匹配新源时，不改入口；否则追加一条带引号的 include。数据库模式将两个源记录在同一修订中。文件模式先同步两个临时文件，再以不覆盖方式写入子文件并同步其目录，最后替换入口并同步其目录。两个文件的更新不具备断电原子性。子文件可见后，双文件写入失败会返回 `503 temporarily_unavailable`，详情为 `stage:"partial_replace", written:true, committed:false`，不带 `Retry-After`。子文件不会自动删除，重试前请检查两个文件。
+
 大小限制、`Idempotency-Key` 以及 413、415、429、503 响应都与 PUT 相同。
 
 只有耐久写入完成并进入真实 reload 队列之后，PUT 才返回 `202`。显式 POST reload 进入协调队列后返回 `202`。响应含 `operation_id`、`href`、同样的 `Location` 和 `Retry-After: 1`，不表示配置已经生效。

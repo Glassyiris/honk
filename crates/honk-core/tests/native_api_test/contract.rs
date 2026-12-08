@@ -12,7 +12,7 @@ use serde_json::Value;
 // Derived from api-standardize e6b0dbab5599689d965bc18a71be67c809d99d0f via
 // doona contract/api-standardize/openapi.yaml, with local extensions including
 // read_only_reason and geodata cron schedules.
-// Local fixture SHA-256: ebab5ea8dd60f65f312f99da0fc00520daf4ef04ee5287759572ef55936613f4.
+// Local fixture SHA-256: 365678805100e25b2af0a2ba340dc60be1e818e9c0569f652c4d0963daa9ddf6.
 const CONTRACT: &str = include_str!("../fixtures/native_api_openapi.yaml");
 const CONTRACT_URL: &str = "https://contract.honk.invalid/openapi.json";
 
@@ -376,6 +376,124 @@ fn provider_route_requests_match_the_create_and_patch_schemas() {
         patch,
         &serde_json::json!({"route":null}),
     );
+}
+
+#[tokio::test]
+async fn include_in_request_and_entry_precondition_match_the_http_contract() {
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    let port = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = port.local_addr().unwrap();
+    let main = dir.path().join("main.dae");
+    let original = format!(
+        "global {{\n data_dir: '{}'\n tproxy_port: 0\n nfqueue_enable: false\n store_subscribe: false\n}}\ninclude {{ 'auth.dae' }}\nrouting {{ fallback: direct }}\n",
+        dir.path().display()
+    );
+    std::fs::write(&main, &original).unwrap();
+    std::fs::write(dir.path().join("auth.dae"), format!("experimental {{ native_api {{\n enabled: true\n listen: '{addr}'\n secret: '{}'\n config_write: true\n}} }}\n", super::SECRET)).unwrap();
+    let client = ContractClient(
+        Client::builder()
+            .no_proxy()
+            .timeout(super::IO_TIMEOUT)
+            .build()
+            .unwrap(),
+    );
+    let config = format!("http://{addr}/api/v1/config");
+    drop(port);
+    let mut daemon = tokio::process::Command::new(env!("CARGO_BIN_EXE_honk-core"))
+        .arg("--mock-ebpf")
+        .arg("--config")
+        .arg(&main)
+        .env("TOKIO_WORKER_THREADS", "2")
+        .env("RUST_LOG", "warn")
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let snapshot = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            assert!(
+                daemon.try_wait().unwrap().is_none(),
+                "mock daemon exited before serving its sources"
+            );
+            if let Ok(res) = client.get(&config).bearer_auth(super::SECRET).send().await
+                && res.status().is_success()
+            {
+                break res.json::<Value>().await.unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let entry = &snapshot["sources"][0];
+    let body = serde_json::json!({"path":"extra.dae","content":"# extra\n","include_in":{"source_id":entry["id"]}});
+    check_value(
+        "create included source",
+        "/paths/~1api~1v1~1config~1sources/post/requestBody/content/application~1json/schema",
+        &body,
+    );
+    let create = || {
+        client
+            .post(format!("{config}/sources"))
+            .bearer_auth(super::SECRET)
+            .json(&body)
+    };
+    let missing = create().send().await.unwrap();
+    assert_eq!(missing.status(), 428);
+    let stale = create()
+        .header("if-match", "\"stale\"")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stale.status(), 412);
+    assert!(!dir.path().join("extra.dae").exists());
+    let tag = format!("\"{}\"", entry["content_sha256"].as_str().unwrap());
+    let response = create().header("if-match", tag).send().await.unwrap();
+    assert_eq!(response.status(), 202);
+    let operation: Value = response.json().await.unwrap();
+    let href = format!("http://{addr}{}", operation["href"].as_str().unwrap());
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let operation: Value = client
+                .get(&href)
+                .bearer_auth(super::SECRET)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            match operation["status"].as_str() {
+                Some("succeeded") => break,
+                Some("queued" | "running") => tokio::time::sleep(Duration::from_millis(10)).await,
+                _ => panic!("creation did not activate: {operation}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let after: Value = client
+        .get(&config)
+        .bearer_auth(super::SECRET)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let child = after["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["path"] == "extra.dae")
+        .unwrap();
+    assert_eq!(child["parent_source_id"], entry["id"]);
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("extra.dae")).unwrap(),
+        "# extra\n"
+    );
+    daemon.kill().await.unwrap();
 }
 
 /// Reads the suite's scenario tests never reach still have to match the contract.

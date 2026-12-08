@@ -895,7 +895,7 @@ impl Worker {
         let check = self.candidate_check().await?;
         let principal = principal.to_owned();
         #[cfg(test)]
-        let mut before_replace = self.service.before_replace.lock().take();
+        let service = Arc::clone(&self.service);
         tokio::task::spawn_blocking(move || {
             let store = &check.store;
             let accepted = &accepted;
@@ -913,17 +913,19 @@ impl Worker {
                 }
                 error => store_write_error(store, error),
             };
-            let parent_pin = condition
-                .as_ref()
-                .map(|condition| {
-                    let pin = store.pin(&entry.path).map_err(refused)?;
-                    if !condition.holds(&pin.sha256()) {
-                        return Err(stale());
-                    }
-                    Ok(pin)
-                })
-                .transpose()?;
-            let target = store.resolve(&label)?;
+            let (target, parent_pin) = if let Some(condition) = &condition {
+                let pin = store.pin(&entry.path).map_err(refused)?;
+                let hash = pin.sha256();
+                if !condition.holds(&hash) {
+                    return Err(stale());
+                }
+                // Walk the literal spelling, not a canonicalized directory alias.
+                let target = entry.path.parent().ok_or_else(invalid)?.join(&label);
+                let parent = pin.including(&target).map_err(refused)?;
+                (target, Some((parent, hash)))
+            } else {
+                (store.resolve(&label)?, None)
+            };
             if accepted.ids.contains_key(&target)
                 || (matches!(store, SourceStore::File(_)) && target.symlink_metadata().is_ok())
             {
@@ -948,9 +950,9 @@ impl Worker {
             };
             let mut diagnostics = Vec::new();
             let mut loaded = load(&overlay, &mut diagnostics)?;
-            if let Some(pin) = &parent_pin {
+            if let Some((_, pinned_hash)) = &parent_pin {
                 let parent = &loaded.sources[0];
-                if crate::configuration::digest(parent.content.as_bytes()) != pin.sha256() {
+                if crate::configuration::digest(parent.content.as_bytes()) != *pinned_hash {
                     return Err(refused(WriteError::Conflict));
                 }
                 if !loaded.sources.iter().any(|source| source.path == target) {
@@ -1001,16 +1003,22 @@ impl Worker {
             }
             let recheck = || {
                 #[cfg(test)]
-                if let Some(hook) = before_replace.take() {
-                    hook();
+                {
+                    let hook = service.before_replace.lock().take();
+                    if let Some(hook) = hook {
+                        hook();
+                    }
                 }
                 check.recheck(&overlay, &validated)
             };
             let committed = match parent_pin {
-                Some(super::super::store::Pin::Revision(db, pin)) => db
-                    .stage_create(&pin, &target, &validated.sources, &principal, recheck)
-                    .map(Committed::Pending),
-                Some(super::super::store::Pin::File(_)) => return Err(unsupported()),
+                Some((parent, _)) => parent.create(
+                    child,
+                    overlay.get(&entry.path).map(AsRef::as_ref),
+                    &validated.sources,
+                    &principal,
+                    recheck,
+                ),
                 None => store.create(
                     &target,
                     &content,

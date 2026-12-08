@@ -14,3 +14,4 @@ Fixed
 - Ordinary event subscribers receive throttled first-hop socket failures even with flow and log recording off.
 - Native rules, groups, providers and effective DNS upstreams identify their original source ranges and content hashes. Implicit fallbacks expose insertion points instead of invented declarations.
 - The native API can preview share links without importing nodes, making network requests or exposing credentials.
+- The native API can create a source and add it to the writable entry with a conditional request; file mode reports partial writes without deleting the child.

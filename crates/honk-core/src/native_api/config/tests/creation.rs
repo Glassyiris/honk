@@ -215,6 +215,19 @@ async fn creation_is_allowed_when_the_main_source_holds_the_api_secret() {
     .await;
     let capabilities = fixture.get("/api/v1/capabilities").await;
     assert_eq!(capabilities["resources"]["config"]["create"], true);
+    assert_eq!(
+        capabilities["resources"]["config"]["x-honk"]["create_include_in"],
+        false
+    );
+    let config = fixture.get(CONFIG).await;
+    let refused = fixture
+        .include_in(NEW, CONTENT, &config["sources"][0])
+        .header("if-match", "*")
+        .send()
+        .await
+        .unwrap();
+    let body = error(refused, StatusCode::FORBIDDEN, "permission_denied").await;
+    assert_eq!(body["error"]["details"]["reason"], "listener_secret_source");
     let operation = accepted(fixture.create(NEW, CONTENT).send().await.unwrap()).await;
     assert_eq!(fixture.terminal(&operation).await["status"], "succeeded");
     assert!(listed(&fixture.get(CONFIG).await, NEW));
@@ -431,6 +444,204 @@ async fn include_in_rejects_invalid_parent_path_and_conditions_without_activatio
     }
     assert_eq!(fixture.get(CONFIG).await, before);
     assert_eq!(fixture.database.as_ref().unwrap().head(), Ok(Some(1)));
+    assert_eq!(fixture.reloads.load(Ordering::SeqCst), 0);
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
+async fn file_include_in_publishes_child_then_entry_and_leaves_matching_glob_alone() {
+    let fixture = Fixture::new_custom(Access::Admin, false, with_include).await;
+    let capabilities = fixture.get("/api/v1/capabilities").await;
+    assert_eq!(
+        capabilities["resources"]["config"]["x-honk"]["create_include_in"],
+        true
+    );
+    let entry = fixture.path("main.dae");
+    for (path, edit) in [(NEW, false), ("extra.dae", true)] {
+        let config = fixture.get(CONFIG).await;
+        let main = &config["sources"][0];
+        let original = std::fs::read_to_string(&entry).unwrap();
+        let inode = std::fs::metadata(&entry).unwrap().ino();
+        let op = accepted(
+            fixture
+                .include_in(path, CONTENT, main)
+                .header("if-match", etag(main))
+                .send()
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(fixture.terminal(&op).await["status"], "succeeded");
+        let expected = if edit {
+            original.replace(
+                " 'config.d/*.dae'\n",
+                " 'config.d/*.dae'\n    'extra.dae'\n",
+            )
+        } else {
+            original
+        };
+        assert_eq!(std::fs::read_to_string(&entry).unwrap(), expected);
+        let metadata = std::fs::metadata(&entry).unwrap();
+        assert_eq!(metadata.ino() != inode, edit);
+        assert_eq!(metadata.mode() & 0o7777, 0o640);
+        assert_eq!(
+            std::fs::metadata(fixture.path(path)).unwrap().mode() & 0o7777,
+            0o640
+        );
+        assert_eq!(
+            std::fs::read_to_string(fixture.path(path)).unwrap(),
+            CONTENT
+        );
+        let config = fixture.get(CONFIG).await;
+        let row = config["sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["path"] == path)
+            .unwrap();
+        assert_eq!(row["parent_source_id"], main["id"]);
+    }
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
+async fn file_include_in_reports_partial_after_child_install() {
+    let fixture = Fixture::new(Access::Admin, false).await;
+    let before = fixture.get(CONFIG).await;
+    let main = &before["sources"][0];
+    let child = fixture.path("extra.dae");
+    let unrelated = fixture.path("editable.dae");
+    let service = Arc::clone(&fixture.service);
+    *fixture.service.before_replace.lock() = Some(Box::new(move || {
+        *service.before_replace.lock() = Some(Box::new(move || {
+            assert_eq!(std::fs::read_to_string(child).unwrap(), CONTENT);
+            std::fs::write(unrelated, "# external edit\n").unwrap();
+        }));
+    }));
+    let response = fixture
+        .include_in("extra.dae", CONTENT, main)
+        .header("if-match", etag(main))
+        .send()
+        .await
+        .unwrap();
+    assert!(response.headers().get("retry-after").is_none());
+    let body = error(
+        response,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "temporarily_unavailable",
+    )
+    .await;
+    assert_eq!(
+        body["error"]["details"],
+        json!({"stage":"partial_replace","written":true,"committed":false})
+    );
+    assert_eq!(
+        std::fs::read_to_string(fixture.path("extra.dae")).unwrap(),
+        CONTENT
+    );
+    assert_eq!(
+        std::fs::read_to_string(fixture.path("main.dae")).unwrap(),
+        fixture.originals["main.dae"]
+    );
+    assert_eq!(fixture.get(CONFIG).await, before);
+    assert_eq!(fixture.reloads.load(Ordering::SeqCst), 0);
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
+async fn file_include_in_rechecks_parent_even_for_a_glob_and_never_overwrites() {
+    for path in [NEW, "extra.dae"] {
+        let fixture = Fixture::new_custom(Access::Admin, false, with_include).await;
+        let before = fixture.get(CONFIG).await;
+        let main = &before["sources"][0];
+        let child = fixture.path(path);
+        let entry = fixture.path("main.dae");
+        let concurrent = format!("{}# external edit\n", fixture.originals["main.dae"]);
+        let changed = concurrent.clone();
+        *fixture.service.before_replace.lock() =
+            Some(Box::new(move || std::fs::write(entry, changed).unwrap()));
+        let response = fixture
+            .include_in(path, CONTENT, main)
+            .header("if-match", etag(main))
+            .send()
+            .await
+            .unwrap();
+        error(response, StatusCode::PRECONDITION_FAILED, "stale_revision").await;
+        assert!(!child.exists());
+        assert_eq!(
+            std::fs::read_to_string(fixture.path("main.dae")).unwrap(),
+            concurrent
+        );
+        let child = fixture.path(path);
+        *fixture.service.before_replace.lock() = Some(Box::new(move || {
+            std::fs::write(child, "concurrent").unwrap()
+        }));
+        let response = fixture
+            .include_in(path, CONTENT, main)
+            .header("if-match", "*")
+            .send()
+            .await
+            .unwrap();
+        error(response, StatusCode::CONFLICT, "state_conflict").await;
+        assert_eq!(
+            std::fs::read_to_string(fixture.path(path)).unwrap(),
+            "concurrent"
+        );
+        assert_eq!(
+            std::fs::read_to_string(fixture.path("main.dae")).unwrap(),
+            concurrent
+        );
+        assert_eq!(fixture.reloads.load(Ordering::SeqCst), 0);
+        fixture.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn file_include_in_rejects_directory_aliases_and_indirect_children() {
+    let fixture = Fixture::new_custom(Access::Admin, false, |root, files| {
+        std::fs::create_dir(root.join("parts")).unwrap();
+        std::os::unix::fs::symlink(root.join("parts"), root.join("alias")).unwrap();
+        files
+            .get_mut("editable.dae")
+            .unwrap()
+            .push_str("include { 'parts/*.dae' }\n");
+    })
+    .await;
+    let before = fixture.get(CONFIG).await;
+    let main = &before["sources"][0];
+    for (path, status, code) in [
+        (
+            "alias/extra.dae",
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+        ),
+        (
+            "parts/extra.dae",
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "unsupported_value",
+        ),
+    ] {
+        let response = fixture
+            .include_in(path, CONTENT, main)
+            .header("if-match", etag(main))
+            .send()
+            .await
+            .unwrap();
+        error(response, status, code).await;
+    }
+    std::fs::hard_link(fixture.path("main.dae"), fixture.path("hard.dae")).unwrap();
+    let response = fixture
+        .include_in("hard.dae", CONTENT, main)
+        .header("if-match", etag(main))
+        .send()
+        .await
+        .unwrap();
+    error(response, StatusCode::CONFLICT, "state_conflict").await;
+    assert_eq!(
+        std::fs::read_to_string(fixture.path("main.dae")).unwrap(),
+        fixture.originals["main.dae"]
+    );
+    assert!(!fixture.path("parts/extra.dae").exists());
     assert_eq!(fixture.reloads.load(Ordering::SeqCst), 0);
     fixture.shutdown().await;
 }

@@ -1032,9 +1032,19 @@ paths:
         limits.max_json_body_bytes independently; excess returns 413.
         Validate the resulting source set with the same full-mode checks as
         PUT /config/sources/{source_id}, with the new file added at path, and
-        resolve dependencies under the same rules. The new file must be loaded
-        by an include pattern of that source set; if no pattern matches, return
-        422 unsupported_value with a source-not-included error diagnostic.
+        resolve dependencies under the same rules. Without include_in, an existing
+        include pattern must load the new file (otherwise 422 source-not-included);
+        sending If-Match without include_in is a 400 invalid_request.
+        With include_in, source_id must name the writable entry. An unknown ID
+        returns 404 resource_not_found, an included source returns 422 unsupported_value,
+        and a protected entry returns 403 permission_denied with its read-only reason.
+        Send one If-Match header for the stored, unmasked entry content_sha256.
+        Missing returns 428, duplicate or malformed returns 400, and a weak-only
+        or nonmatching condition returns 412 stale_revision. The path must be a
+        literal (no whitespace, glob metacharacters, quotes, #, braces or backslash).
+        File mode does not follow directory symlinks for this creation. The entry
+        must load the child directly. Keep an already matching glob unchanged;
+        otherwise append one quoted literal include and validate both sources.
         Content that sets or changes API listener settings or secrets returns
         403 permission_denied. A requested change that cannot take effect through
         reload, compared with the active configuration, is a restart-required
@@ -1049,16 +1059,16 @@ paths:
         with the main source's file mode. Storing, activation and serialization
         follow PUT /config/sources/{source_id}. Start a reload operation and
         return 202 OperationAccepted with kind reload, Location, and
-        Retry-After. This is not reload completion. A failure before the source
-        is stored creates nothing. A failed operation reports
-        error.details.written and error.details.committed as defined under
-        activation outcomes in the error contract. With committed false, remove
-        the created source only if the store still holds the source this
-        operation created, with the same identity and content (a file store
-        compares file identity and file content), and report written false; if
-        it was replaced or modified, or the removal fails, keep it and report
-        the cleanup conflict as written true with committed false. With
-        committed true or null, keep the source.
+        Retry-After. This is not activation success. DB mode records both sources
+        in one revision after activation. In file mode both temporary files are
+        synced first, then the child is installed without replacing an existing
+        file, its directory synced, and the entry replaced and its directory synced.
+        This is not atomic across files or power loss. A failure after child
+        installation during this two-file write returns 503 temporarily_unavailable
+        with details {stage: partial_replace, written: true, committed: false}
+        and no Retry-After. No automatic deletion or rollback occurs. With an
+        already matching glob only the child is written; a directory sync failure
+        reports unconfirmed durability rather than partial_replace.
         After successful reload, GET /config lists the new source with path as
         given. Idempotency-Key follows the same rules as for PUT.
       x-permission: control
@@ -1067,6 +1077,11 @@ paths:
         - {}
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
+        - name: If-Match
+          in: header
+          description: Required exactly once with include_in; prohibited otherwise. Compared with the entry source's stored content hash.
+          schema:
+            $ref: '#/components/schemas/EntityTagList'
       requestBody:
         required: true
         content:
@@ -1181,7 +1196,7 @@ paths:
                     Cache-Control: no-store
                     X-Content-Type-Options: nosniff
         '404':
-          description: Configuration readback or source creation is unavailable
+          description: Unknown include_in.source_id (resource_not_found), or configuration readback or creation unavailable (capability_not_supported)
           headers:
             Cache-Control:
               $ref: '#/components/headers/NoStore'
@@ -1224,12 +1239,15 @@ paths:
                     Content-Type: application/json
                     Cache-Control: no-store
                     X-Content-Type-Options: nosniff
+        '412':
+          $ref: '#/components/responses/ErrorResponseCommon'
+          description: stale_revision; the condition does not match the stored entry bytes
         '413':
           $ref: '#/components/responses/TooLarge'
         '415':
           $ref: '#/components/responses/UnsupportedMediaType'
         '422':
-          description: Full validation found error diagnostics, including source-not-included and restart-required; nothing is stored and no reload starts
+          description: Non-entry include_in, nonliteral or indirectly included target, or failed validation (including source-not-included and restart-required); nothing stored
           headers:
             Cache-Control:
               $ref: '#/components/headers/NoStore'
@@ -1238,7 +1256,20 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/ConfigDiagnosticsErrorResponse'
+                oneOf:
+                  - $ref: '#/components/schemas/ConfigDiagnosticsErrorResponse'
+                  - allOf:
+                      - $ref: '#/components/schemas/ErrorResponse'
+                      - type: object
+                        properties:
+                          error:
+                            properties:
+                              code: {const: unsupported_value}
+                              details:
+                                type: object
+                                required: [field]
+                                properties:
+                                  field: {enum: [path, include_in, include_in.source_id]}
               examples:
                 not_included:
                   value:
@@ -1259,10 +1290,13 @@ paths:
                     Content-Type: application/json
                     Cache-Control: no-store
                     X-Content-Type-Options: nosniff
+        '428':
+          $ref: '#/components/responses/PreconditionRequired'
         '429':
           $ref: '#/components/responses/RateLimited'
         '503':
           $ref: '#/components/responses/Unavailable'
+          description: A two-file failure after child installation reports stage partial_replace, written true and committed false. No Retry-After, automatic deletion or cross-file atomicity guarantee.
   /api/v1/config/sources/{source_id}:
     parameters:
       - name: source_id
@@ -8510,6 +8544,12 @@ components:
                     POST /config/sources is implemented: a control caller may add a new
                     source file that an include pattern loads. False by default; true
                     requires writable.
+                x-honk:
+                  type: object
+                  required: [store, create_include_in]
+                  properties:
+                    store: {enum: [db, file]}
+                    create_include_in: {type: boolean, description: The store is editable and the accepted entry source is writable.}
                 max_bytes:
                   $ref: '#/components/schemas/SafeUInt'
                   minimum: 1
@@ -9393,6 +9433,12 @@ components:
         content:
           type: string
           description: Complete UTF-8 engine-native text; empty text is validated, not rejected as malformed.
+        include_in:
+          type: [object, 'null']
+          additionalProperties: false
+          required: [source_id]
+          properties:
+            source_id: {type: string, minLength: 1, description: ID of the accepted entry source.}
     ConfigDiagnostic:
       type: object
       required:

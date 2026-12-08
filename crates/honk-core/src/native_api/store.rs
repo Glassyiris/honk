@@ -42,6 +42,15 @@ impl Pin {
         }
     }
 
+    pub(super) fn including(self, child: &Path) -> Result<IncludeParent, WriteError> {
+        Ok(match self {
+            Self::File(parent) => {
+                IncludeParent::File(parent, super::config_write::Target::open(child)?)
+            }
+            Self::Revision(db, pin) => IncludeParent::Db(db, pin),
+        })
+    }
+
     /// `before` runs after the last precondition and must recheck the candidate.
     pub(crate) fn commit(
         self,
@@ -57,6 +66,33 @@ impl Pin {
             }
             Self::Revision(db, pin) => db
                 .commit(pin, content, candidate, principal, before)
+                .map(Committed::Pending),
+        }
+    }
+}
+
+/// A creation holds the original entry fence and, for files, the child's directory FD.
+#[allow(clippy::large_enum_variant)] // one per creation in blocking work
+pub(super) enum IncludeParent {
+    File(SourceFile, super::config_write::Target),
+    Db(Arc<DbStore>, db::RevisionPin),
+}
+
+impl IncludeParent {
+    pub(super) fn create(
+        self,
+        child: &SourceSnapshot,
+        edited_parent: Option<&str>,
+        candidate: &[SourceSnapshot],
+        principal: &str,
+        recheck: impl FnMut() -> Result<(), WriteError>,
+    ) -> Result<Committed, WriteError> {
+        match self {
+            Self::File(file, target) => file
+                .create_including(target, child.content.as_bytes(), edited_parent, recheck)
+                .map(|()| Committed::Written),
+            Self::Db(db, pin) => db
+                .stage_create(&pin, &child.path, candidate, principal, recheck)
                 .map(Committed::Pending),
         }
     }
