@@ -135,7 +135,11 @@ pub(crate) struct RuleSource {
 
 /// Split an accepted rule location into its public source and its expression.
 pub(crate) fn located(
-    (declaration, file, expression): super::config::LocatedRule,
+    super::config::LocatedRule {
+        declaration,
+        file,
+        expression,
+    }: super::config::LocatedRule,
 ) -> (RuleSource, String) {
     (
         RuleSource {
@@ -225,7 +229,7 @@ async fn evaluate_current(
                 .observation
                 .configuration
                 .rule_source(Some(source_index))
-                .map(|(_, _, expression)| expression)
+                .map(|location| location.expression)
                 .filter(|expression| !expression.is_empty())
                 .unwrap_or_else(|| {
                     router.configured_rule_expression(&compiled.conditions, &configured.condition)

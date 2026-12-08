@@ -1,10 +1,15 @@
 //! An offline comparison of two assembled configurations, never a serialization of either one.
 
 use super::{Config, ListenerSecrets, SourceSnapshot};
-use honk_config::{group::Group, node::OutboundConfig};
+use honk_config::{group::Group, node::Node, subscription::Subscription};
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashSet};
+use std::{
+    borrow::Cow,
+    cell::OnceCell,
+    cmp::Ordering,
+    collections::{BTreeMap, HashSet},
+};
 use uuid::Uuid;
 mod rules;
 
@@ -14,7 +19,8 @@ const MAX_NAME_BYTES: usize = 128;
 struct Labels<'a> {
     active: &'a ListenerSecrets,
     candidate: ListenerSecrets,
-    credentials: Option<aho_corasick::AhoCorasick>,
+    configs: [&'a Config; 2],
+    credentials: OnceCell<Option<aho_corasick::AhoCorasick>>,
 }
 
 impl Labels<'_> {
@@ -25,7 +31,11 @@ impl Labels<'_> {
             || text
                 .split(|c: char| !(c.is_ascii_alphanumeric() || "+/_=-".contains(c)))
                 .any(|token| token.len() >= 32)
-            || self.credentials.as_ref().is_none_or(|m| m.is_match(text))
+            || self
+                .credentials
+                .get_or_init(|| credential_patterns(self.configs))
+                .as_ref()
+                .is_none_or(|m| m.is_match(text))
         {
             return "<redacted>".into();
         }
@@ -51,41 +61,25 @@ impl Labels<'_> {
 fn credential_patterns(configs: [&Config; 2]) -> Option<aho_corasick::AhoCorasick> {
     let mut values = HashSet::new();
     for c in configs {
-        values.extend(c.subscriptions.iter().map(|s| s.url.as_str()));
-        values.extend(c.dns.upstream.iter().map(|u| u.address.as_str()));
+        values.extend(
+            c.subscriptions
+                .iter()
+                .map(|s| Cow::Borrowed(s.url.as_str())),
+        );
+        values.extend(
+            c.dns
+                .upstream
+                .iter()
+                .map(|u| Cow::Borrowed(u.address.as_str())),
+        );
         for n in &c.nodes {
-            let pair = match &n.outbound {
-                OutboundConfig::Shadowsocks(o) => [o.password.as_deref(), None],
-                OutboundConfig::Trojan(o) => [o.password.as_deref(), None],
-                OutboundConfig::Vmess(o) => [o.uuid.as_deref(), None],
-                OutboundConfig::Vless(o) => [o.uuid.as_deref(), o.encryption.as_deref()],
-                OutboundConfig::Socks5(o) => [o.username.as_deref(), o.password.as_deref()],
-                OutboundConfig::Hysteria2(o) => [o.auth.as_deref(), o.obfs.as_deref()],
-                OutboundConfig::Tuic(o) => [o.uuid.as_deref(), o.password.as_deref()],
-                OutboundConfig::Juicity(o) => [o.uuid.as_deref(), o.password.as_deref()],
-                OutboundConfig::AnyTls(o) => [o.password.as_deref(), None],
-                OutboundConfig::WireGuard(_)
-                | OutboundConfig::Direct
-                | OutboundConfig::Block
-                | OutboundConfig::Chain(_) => [None, None],
-            };
-            values.extend(pair.into_iter().flatten());
-            if let Some(tls) = n.tls() {
-                values.extend(
-                    [
-                        tls.reality_public_key.as_deref(),
-                        tls.reality_short_id.as_deref(),
-                        tls.ech_config.as_deref(),
-                        tls.pin_sha256.as_deref(),
-                    ]
-                    .into_iter()
-                    .flatten(),
-                );
-            }
+            super::super::secrets::visit_node_credentials(n, |value| {
+                values.insert(value);
+            });
         }
     }
     values.retain(|s| !s.is_empty() && s.len() <= MAX_NAME_BYTES);
-    aho_corasick::AhoCorasick::new(values).ok()
+    aho_corasick::AhoCorasick::new(values.iter().map(|v| v.as_bytes())).ok()
 }
 
 #[derive(Default, Serialize)]
@@ -153,47 +147,68 @@ fn named<T>(
 }
 
 // Several nodes or providers may have the same display name.
-type NodeKey<'a> = (Uuid, Option<u32>, &'a [String], Option<&'a [String]>);
-fn nodes(c: &Config) -> Named<'_, Vec<NodeKey<'_>>> {
+fn same_static_node(a: &Node, b: &Node) -> bool {
+    a.address == b.address
+        && a.host == b.host
+        && a.port == b.port
+        && a.outbound == b.outbound
+        && a.mark == b.mark
+        && a.tags == b.tags
+}
+
+fn nodes(c: &Config) -> Named<'_, Vec<(Uuid, &Node)>> {
     let mut names: Named<'_, Vec<_>> = BTreeMap::new();
     for n in c
         .nodes
         .iter()
         .filter(|n| super::super::catalog::is_inline_node(n))
     {
-        names.entry(&n.name).or_default().push((
-            n.derive_id(),
-            n.mark,
-            n.tags.as_slice(),
-            n.chain_hops(),
-        ));
+        names.entry(&n.name).or_default().push((n.derive_id(), n));
     }
     names
 }
 
-fn providers(c: &Config) -> Named<'_, Vec<Vec<u8>>> {
+fn providers(c: &Config) -> Named<'_, Vec<&Subscription>> {
     let mut names: Named<'_, Vec<_>> = BTreeMap::new();
     for s in &c.subscriptions {
-        let key = serde_json::to_vec(&(
-            &s.url,
-            s.sub_type,
-            &s.user_agent,
-            &s.headers,
-            s.update_interval,
-            s.enabled,
-            s.cache,
-            &s.download_detour,
-        ))
-        .expect("subscription fetch options serialize");
-        names.entry(&s.name).or_default().push(key);
+        names.entry(&s.name).or_default().push(s);
     }
     names
 }
 
-fn occurrences<K: Ord>(
+fn provider_order(a: &Subscription, b: &Subscription) -> Ordering {
+    (
+        a.sub_type as u8,
+        &a.url,
+        &a.user_agent,
+        a.update_interval,
+        a.enabled,
+        a.cache,
+        &a.download_detour,
+    )
+        .cmp(&(
+            b.sub_type as u8,
+            &b.url,
+            &b.user_agent,
+            b.update_interval,
+            b.enabled,
+            b.cache,
+            &b.download_detour,
+        ))
+        .then_with(|| {
+            a.headers
+                .iter()
+                .map(|h| (&h.key, &h.value))
+                .cmp(b.headers.iter().map(|h| (&h.key, &h.value)))
+        })
+}
+
+fn occurrences<K>(
     before: Named<'_, Vec<K>>,
     mut after: Named<'_, Vec<K>>,
     labels: &Labels<'_>,
+    order: impl Fn(&K, &K) -> Ordering,
+    same: impl Fn(&K, &K) -> bool,
 ) -> Changes {
     let mut result = Changes::default();
     let mut emit = |name: &str, added: usize, removed: usize, changed: usize| {
@@ -213,17 +228,17 @@ fn occurrences<K: Ord>(
     };
     for (name, mut old) in before {
         let mut new = after.remove(name).unwrap_or_default();
-        old.sort_unstable();
-        new.sort_unstable();
-        let (mut i, mut j, mut same) = (0, 0, 0);
+        old.sort_unstable_by(&order);
+        new.sort_unstable_by(&order);
+        let (mut i, mut j, mut unchanged) = (0, 0, 0);
         while i < old.len() && j < new.len() {
-            match old[i].cmp(&new[j]) {
+            match order(&old[i], &new[j]) {
                 std::cmp::Ordering::Less => i += 1,
                 std::cmp::Ordering::Greater => j += 1,
                 std::cmp::Ordering::Equal => {
+                    unchanged += usize::from(same(&old[i], &new[j]));
                     i += 1;
                     j += 1;
-                    same += 1;
                 }
             }
         }
@@ -231,47 +246,13 @@ fn occurrences<K: Ord>(
             name,
             new.len().saturating_sub(old.len()),
             old.len().saturating_sub(new.len()),
-            old.len().min(new.len()) - same,
+            old.len().min(new.len()) - unchanged,
         );
     }
     for (name, new) in after {
         emit(name, new.len(), 0, 0);
     }
     result
-}
-
-fn filters_equal(a: &[String], b: &[String]) -> bool {
-    use honk_config::{
-        diagnostic::DiagnosticSources,
-        parser::lexer::{Source, TokenKind},
-    };
-    fn normalized(filter: &str) -> String {
-        let source = Source::new(filter, DiagnosticSources::new(None).root());
-        let tokens = source.tokenize(&mut Vec::new());
-        let mut result = String::with_capacity(filter.len());
-        let mut whitespace = "";
-        for t in tokens {
-            let raw = source.raw(t.span);
-            match t.kind {
-                TokenKind::Comment => break,
-                TokenKind::Whitespace | TokenKind::Newline => whitespace = raw,
-                _ => {
-                    if !result.ends_with(['(', ',', ':', '!', '&'])
-                        && !raw.starts_with([')', ',', '&'])
-                    {
-                        result.push_str(whitespace);
-                    }
-                    result.push_str(raw);
-                    whitespace = "";
-                }
-            }
-        }
-        result
-    }
-    a.len() == b.len()
-        && a.iter()
-            .zip(b)
-            .all(|(a, b)| a == b || normalized(a) == normalized(b))
 }
 
 fn groups_equal(a: &Group, b: &Group, a_ids: &HashSet<Uuid>, b_ids: &HashSet<Uuid>) -> bool {
@@ -287,7 +268,7 @@ fn groups_equal(a: &Group, b: &Group, a_ids: &HashSet<Uuid>, b_ids: &HashSet<Uui
         && a.idle_timeout == b.idle_timeout
         && a.interrupt_connections == b.interrupt_connections
         && a.own == b.own
-        && filters_equal(&a.filters, &b.filters)
+        && honk_config::parser::groups::group_filters_equivalent(&a.filters, &b.filters)
         && a.nodes
             .iter()
             .filter(|id| a_ids.contains(*id))
@@ -306,9 +287,16 @@ pub(super) fn compare(
         active: active_secrets,
         candidate: ListenerSecrets::new(sources, &after.experimental.native_api.secret)
             .with_config(after),
-        credentials: credential_patterns([before, after]),
+        configs: [before, after],
+        credentials: OnceCell::new(),
     };
-    let nodes = occurrences(nodes(before), nodes(after), &labels);
+    let nodes = occurrences(
+        nodes(before),
+        nodes(after),
+        &labels,
+        |a, b| a.0.cmp(&b.0),
+        |a, b| same_static_node(a.1, b.1),
+    );
     let static_ids = |c: &Config| {
         c.nodes
             .iter()
@@ -334,7 +322,13 @@ pub(super) fn compare(
         |a, b| groups_equal(a, b, &ids_a, &ids_b),
         &labels,
     );
-    let providers = occurrences(providers(before), providers(after), &labels);
+    let providers = occurrences(
+        providers(before),
+        providers(after),
+        &labels,
+        |a, b| provider_order(a, b),
+        |_, _| true,
+    );
     let dns_upstreams = named(
         upstream_map(before),
         upstream_map(after),

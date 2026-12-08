@@ -9615,6 +9615,13 @@ components:
           oneOf:
             - {type: 'null'}
             - {$ref: '#/components/schemas/ConfigSemanticDiff'}
+      allOf:
+        - if:
+            properties:
+              generation_id: {type: 'null'}
+          then:
+            properties:
+              diff: {type: 'null'}
       if:
         properties:
           valid:
@@ -9631,6 +9638,7 @@ components:
                   - level
       else:
         properties:
+          diff: {type: 'null'}
           diagnostics:
             contains:
               properties:
@@ -10648,6 +10656,10 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/Node'
+            properties:
+              health:
+                items:
+                  not: {required: [history]}
         next_cursor:
           type:
             - string
@@ -11455,6 +11467,7 @@ components:
       allOf:
         - $ref: '#/components/schemas/HealthObservation'
         - type: object
+          not: {required: [history]}
           required:
             - member_id
             - sorting_latency_ms

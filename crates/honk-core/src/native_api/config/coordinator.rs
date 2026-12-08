@@ -1114,7 +1114,7 @@ fn write_error(error: WriteError) -> ApiError {
         WriteError::UnsafePath => refused_write(WriteRefusal::UnsafePath),
         WriteError::SecretSource => refused_write(WriteRefusal::ListenerSecretSource),
         WriteError::SecretContent => refused_write(WriteRefusal::ListenerSecretInContent),
-        WriteError::InvalidUtf8 => invalid(),
+        WriteError::InvalidUtf8 | WriteError::MissingDirectory => invalid(),
         WriteError::Unavailable => unavailable().with_details(json!({"stage":"write"})),
         WriteError::PartialReplacement => unavailable().with_details(json!({"stage":"partial_replace","written":true,"committed":false})).without_retry_after(),
         WriteError::ChangedButNotDurable => {

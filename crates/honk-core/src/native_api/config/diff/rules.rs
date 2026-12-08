@@ -8,7 +8,7 @@ use honk_config::{
 };
 use serde::Serialize;
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BinaryHeap, HashMap, VecDeque},
     hash::Hash,
 };
 
@@ -70,16 +70,23 @@ fn ordered<K: Eq + Hash>(
             result.item("added", None, Some(i));
         }
     }
-    let mut removed: Vec<_> = positions.into_values().flatten().collect();
-    result.removed_count = removed.len();
+    let mut removed = BinaryHeap::new();
     let room = MAX_ITEMS - result.items.len();
-    if removed.len() > room {
-        result.truncated = true;
-        removed.select_nth_unstable(room);
-        removed.truncate(room);
+    for pending in positions.into_values() {
+        result.removed_count += pending.len();
+        for i in pending.into_iter().take(room) {
+            if removed.len() < room {
+                removed.push(i);
+            } else if let Some(mut largest) = removed.peek_mut() {
+                if i >= *largest {
+                    break;
+                }
+                *largest = i;
+            }
+        }
     }
-    removed.sort_unstable();
-    for i in removed {
+    result.truncated |= result.removed_count > room;
+    for i in removed.into_sorted_vec() {
         result.item("removed", Some(i), None);
     }
     result.changed = result.added_count != 0

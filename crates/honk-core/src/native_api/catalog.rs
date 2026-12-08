@@ -259,19 +259,7 @@ pub(super) fn node_value(
     alive: &AliveDialerSet,
     node_id: Uuid,
     secrets: &ListenerSecrets,
-) -> Option<Value> {
-    node_document(config, identity, manager, node_id, secrets, || {
-        node_health(alive, node_id, false)
-    })
-}
-
-fn node_document(
-    config: &Config,
-    identity: &CatalogIdentity,
-    manager: &GroupManager,
-    node_id: Uuid,
-    secrets: &ListenerSecrets,
-    health: impl FnOnce() -> Vec<Value>,
+    include_history: bool,
 ) -> Option<Value> {
     let node = config.nodes.iter().find(|node| node.id == node_id)?;
     let mut groups: Vec<_> = identity
@@ -286,7 +274,14 @@ fn node_document(
         .collect();
     groups.sort_unstable();
     groups.dedup();
-    serde_json::to_value(node_row(node, config, health(), groups, secrets)).ok()
+    serde_json::to_value(node_row(
+        node,
+        config,
+        node_health(alive, node_id, include_history),
+        groups,
+        secrets,
+    ))
+    .ok()
 }
 
 fn node_snapshot(
@@ -426,13 +421,14 @@ pub(super) async fn node(
     Uuid::parse_str(node_id)
         .ok()
         .and_then(|node_id| {
-            node_document(
+            node_value(
                 &config,
                 &identity,
                 &manager,
+                &state.alive_set,
                 node_id,
                 &listener_secrets(state),
-                || node_health(&state.alive_set, node_id, true),
+                true,
             )
         })
         .map(|value| Json(value).into_response())

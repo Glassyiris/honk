@@ -417,6 +417,40 @@ impl GroupFilterTerm {
     }
 }
 
+/// Compare the predicates consumed by group resolution, not their source spelling.
+pub fn group_filters_equivalent(a: &[String], b: &[String]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(a, b)| {
+            if a == b {
+                return true;
+            }
+            let (left, lg, _) = parse_runtime_filter(a);
+            let (right, rg, _) = parse_runtime_filter(b);
+            lg == rg
+                && match (left, right) {
+                    (Some(left), Some(right)) => {
+                        left.len() == right.len()
+                            && left.iter().zip(&right).all(|(a, b)| {
+                                a.negated == b.negated
+                                    && match (&a.matcher, &b.matcher) {
+                                        (
+                                            GroupFilterMatcher::Name(a, an),
+                                            GroupFilterMatcher::Name(b, bn),
+                                        ) => a.as_str() == b.as_str() && an == bn,
+                                        (
+                                            GroupFilterMatcher::SubscriptionTag(a),
+                                            GroupFilterMatcher::SubscriptionTag(b),
+                                        ) => a.as_str() == b.as_str(),
+                                        _ => false,
+                                    }
+                            })
+                    }
+                    (None, None) => true,
+                    _ => false,
+                }
+        })
+}
+
 fn parse_runtime_filter(
     filter: &str,
 ) -> (Option<Vec<GroupFilterTerm>>, Option<bool>, &'static str) {

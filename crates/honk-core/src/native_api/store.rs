@@ -45,7 +45,7 @@ impl Pin {
     pub(super) fn including(self, child: &Path) -> Result<IncludeParent, WriteError> {
         Ok(match self {
             Self::File(parent) => {
-                IncludeParent::File(parent, super::config_write::Target::open(child)?)
+                IncludeParent::File(parent, super::config_write::Target::open_child(child)?)
             }
             Self::Revision(db, pin) => IncludeParent::Db(db, pin),
         })

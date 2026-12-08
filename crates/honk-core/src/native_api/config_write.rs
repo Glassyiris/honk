@@ -18,6 +18,8 @@ pub(crate) enum WriteError {
     Conflict,
     #[error("configuration source already exists")]
     Exists,
+    #[error("requested source directory does not exist")]
+    MissingDirectory,
     #[error("configuration source is unavailable")]
     Unavailable,
     #[error("configuration source exceeds the size limit")]
@@ -299,11 +301,28 @@ pub(super) struct Target {
 }
 
 impl Target {
-    pub(super) fn open(path: &Path) -> Result<Self, WriteError> {
+    pub(super) fn open_child(path: &Path) -> Result<Self, WriteError> {
+        Self::open_with(path, |err| {
+            if err == Errno::ENOENT {
+                WriteError::MissingDirectory
+            } else {
+                path_error(err)
+            }
+        })
+    }
+
+    fn open(path: &Path) -> Result<Self, WriteError> {
+        Self::open_with(path, path_error)
+    }
+
+    fn open_with(
+        path: &Path,
+        directory_error: impl FnOnce(Errno) -> WriteError,
+    ) -> Result<Self, WriteError> {
         let path = std::path::absolute(path).map_err(|_| WriteError::Unavailable)?;
         let parent_path = path.parent().ok_or(WriteError::UnsafePath)?.to_owned();
         let filename = path.file_name().ok_or(WriteError::UnsafePath)?.to_owned();
-        let directory = open_directory(&parent_path).map_err(path_error)?;
+        let directory = open_directory(&parent_path).map_err(directory_error)?;
         Ok(Self {
             directory,
             parent_path,

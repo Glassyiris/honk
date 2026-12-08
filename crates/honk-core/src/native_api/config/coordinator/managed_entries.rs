@@ -105,12 +105,12 @@ impl PreparedOutcome {
 fn plan_manage(
     active: &Config,
     main: &SourceSnapshot,
-    catalog: &crate::observe::catalog::Catalog,
+    identity: &crate::observe::catalog::CatalogIdentity,
     mutation: Mutation,
 ) -> Result<Plan, ApiError> {
     let edit = match mutation {
         Mutation::CreateGroup(group) => {
-            let (content, name, members) = group.append(main, active, &catalog.snapshot())?;
+            let (content, name, members) = group.append(main, active, identity)?;
             PlannedEdit {
                 content,
                 outcome: PlannedOutcome::CreateGroup { name, members },
@@ -187,7 +187,6 @@ fn plan_manage(
             }
             .map_err(|_| management::unsupported())?
             .ok_or_else(management::unsupported)?;
-            let identity = catalog.snapshot();
             let groups: Vec<_> = active
                 .groups
                 .iter()
@@ -331,13 +330,18 @@ impl Worker {
         group_manager: &honk_outbound::group::SharedGroupManager,
         alive_set: &honk_outbound::alive::AliveDialerSet,
     ) -> Result<Completion, ApiError> {
-        let active = self.active.read().await;
-        let accepted = self.service.manage_admission()?;
-        let edit = match plan_manage(&active, &accepted.update.sources[0], catalog, mutation)? {
+        let (active, accepted, identity) = {
+            let active = self.active.read().await;
+            (
+                Arc::clone(&active),
+                self.service.manage_admission()?,
+                catalog.snapshot(),
+            )
+        };
+        let edit = match plan_manage(&active, &accepted.update.sources[0], &identity, mutation)? {
             Plan::AlreadyDeleted => return Ok(Completion::Deleted(0)),
             Plan::Apply(edit) => edit,
         };
-        drop(active);
         self.activate_managed(accepted, edit, catalog, group_manager, alive_set)
             .await
     }
@@ -450,6 +454,7 @@ impl Worker {
                     alive_set,
                     id,
                     &secrets,
+                    false,
                 )
                 .ok_or_else(unavailable_resource)?;
                 Ok(Completion::Created {

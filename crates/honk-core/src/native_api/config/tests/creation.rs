@@ -597,6 +597,25 @@ async fn file_include_in_rechecks_parent_even_for_a_glob_and_never_overwrites() 
 }
 
 #[tokio::test]
+async fn file_include_in_missing_directory_rejects_before_writing() {
+    let fixture = Fixture::new(Access::Admin, false).await;
+    let config = fixture.get(CONFIG).await;
+    let main = &config["sources"][0];
+    let before = disk(fixture.directory.path());
+    let response = fixture
+        .include_in("missing/extra.dae", CONTENT, main)
+        .header("if-match", etag(main))
+        .send()
+        .await
+        .unwrap();
+    let body = error(response, StatusCode::BAD_REQUEST, "invalid_request").await;
+    assert!(body["error"]["details"].get("written").is_none());
+    assert_eq!(disk(fixture.directory.path()), before);
+    assert_eq!(fixture.reloads.load(Ordering::SeqCst), 0);
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
 async fn file_include_in_rejects_directory_aliases_and_indirect_children() {
     let fixture = Fixture::new_custom(Access::Admin, false, |root, files| {
         std::fs::create_dir(root.join("parts")).unwrap();

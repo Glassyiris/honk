@@ -468,10 +468,8 @@ impl DbStore {
         if pending.parent != pin.number {
             return Err(WriteError::Conflict);
         }
-        match self.pin(child) {
-            Ok(_) => return Err(WriteError::Exists),
-            Err(WriteError::Conflict) => (), // No source with this path in the current revision.
-            Err(error) => return Err(error),
+        if self.active_source(child)?.is_some() {
+            return Err(WriteError::Exists);
         }
         recheck()?;
         self.recheck(pin)?;
@@ -584,6 +582,10 @@ impl DbStore {
     }
 
     pub(crate) fn pin(&self, path: &Path) -> Result<RevisionPin, WriteError> {
+        self.active_source(path)?.ok_or(WriteError::Conflict)
+    }
+
+    fn active_source(&self, path: &Path) -> Result<Option<RevisionPin>, WriteError> {
         if self.blocked() {
             return Err(WriteError::Unavailable);
         }
@@ -591,16 +593,18 @@ impl DbStore {
         let (number, _, revision) = active_revision(&connection)
             .map_err(|_| WriteError::Unavailable)?
             .ok_or(WriteError::Unavailable)?;
-        let source = revision
+        let relative = path
+            .strip_prefix(&self.root)
+            .map_err(|_| WriteError::UnsafePath)?;
+        Ok(revision
             .sources
-            .iter()
-            .find(|source| self.root.join(&source.name) == path)
-            .ok_or(WriteError::Conflict)?;
-        Ok(RevisionPin {
-            number,
-            path: path.to_path_buf(),
-            sha256: source.sha256.clone(),
-        })
+            .into_iter()
+            .find(|source| Path::new(&source.name) == relative)
+            .map(|source| RevisionPin {
+                number,
+                path: path.to_owned(),
+                sha256: source.sha256,
+            }))
     }
 
     pub(crate) fn recheck(&self, pin: &RevisionPin) -> Result<(), WriteError> {

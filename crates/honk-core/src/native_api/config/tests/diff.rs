@@ -175,3 +175,112 @@ fn semantic_diff_ignores_generated_and_fetched_state_and_bounds_safe_names() {
     assert_eq!(diff["truncated"], true);
     assert_eq!(diff["dns_upstreams"]["changed_count"], 1);
 }
+
+#[test]
+fn semantic_diff_detects_tls_verification_and_wireguard_tuning() {
+    use crate::native_api::{config::diff::compare, secrets::ListenerSecrets};
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    use honk_config::node::Node;
+    let wg = format!(
+        "wg://{}@peer.test:51820?publickey={}&address=10.0.0.2",
+        URL_SAFE_NO_PAD.encode([1; 32]),
+        URL_SAFE_NO_PAD.encode([2; 32])
+    );
+    for (link, option) in [
+        ("trojan://password@host.test#edge", "tls"),
+        (&wg, "mtu"),
+        (&wg, "keepalive"),
+    ] {
+        let base = Config {
+            nodes: vec![Node::from_share_link(link).unwrap()],
+            ..Default::default()
+        };
+        let mut candidate = base.clone();
+        let node = &mut candidate.nodes[0];
+        match option {
+            "tls" => node.tls_mut().unwrap().skip_cert_verify = true,
+            "mtu" => node.wireguard_mut().unwrap().mtu = 1380,
+            _ => node.wireguard_mut().unwrap().persistent_keepalive = Some(25),
+        }
+        assert_eq!(node.derive_id(), base.nodes[0].derive_id());
+        let diff = compare(
+            &base,
+            &candidate,
+            &ListenerSecrets::empty(),
+            &[],
+            "instance:1",
+            None,
+        );
+        assert_eq!(diff["nodes"]["changed_count"], 1, "{option}");
+        assert_eq!(diff["changed"], true);
+    }
+}
+
+#[test]
+fn semantic_diff_uses_parser_filter_predicates_without_members() {
+    use crate::native_api::{config::diff::compare, secrets::ListenerSecrets};
+    for (left, right, changed) in [
+        ("name(foo: bar)", "name(foo:bar)", true),
+        ("name( 'static' )", "name('static')", false),
+        ("name(keyword: foo)", "name(keyword:foo)", false),
+        ("!subtag(x)", "subtag(x)", true),
+    ] {
+        let mut base = Config::default();
+        base.groups.push(honk_config::group::Group {
+            name: "pool".into(),
+            filters: vec![left.into()],
+            ..Default::default()
+        });
+        let mut candidate = base.clone();
+        candidate.groups[0].filters[0] = right.into();
+        let diff = compare(
+            &base,
+            &candidate,
+            &ListenerSecrets::empty(),
+            &[],
+            "instance:1",
+            None,
+        );
+        assert_eq!(
+            diff["groups"]["changed_count"],
+            usize::from(changed),
+            "{left} vs {right}"
+        );
+        assert_eq!(diff["changed"], changed);
+    }
+}
+
+#[test]
+fn removed_rules_report_exact_count_and_smallest_visible_positions() {
+    use crate::native_api::{config::diff::compare, secrets::ListenerSecrets};
+    let parse = |net: &str, n| {
+        let mut text = "routing {\n".to_owned();
+        for port in 1..=n {
+            use std::fmt::Write;
+            writeln!(text, "{net}({port}) -> block").unwrap();
+        }
+        text.push_str("fallback: direct\n}\n");
+        honk_config::parser::parse_dae_config(&text).unwrap()
+    };
+    let base = parse("dport", 80);
+    for added in [0, 63, 64, 65] {
+        let diff = compare(
+            &base,
+            &parse("sport", added),
+            &ListenerSecrets::empty(),
+            &[],
+            "instance:1",
+            None,
+        );
+        let r = &diff["routing"];
+        assert_eq!(r["added_count"], added);
+        assert_eq!(r["removed_count"], 80);
+        let items = r["items"].as_array().unwrap();
+        assert_eq!(items.len(), 64);
+        assert_eq!(r["truncated"], true);
+        for (index, item) in items.iter().skip(added).enumerate() {
+            assert_eq!(item["kind"], "removed");
+            assert_eq!(item["before"], index);
+        }
+    }
+}

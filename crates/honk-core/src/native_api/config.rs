@@ -110,7 +110,11 @@ impl Accepted {
     }
 }
 
-pub(crate) type LocatedRule = (DeclarationSource, String, String);
+pub(crate) struct LocatedRule {
+    pub(super) declaration: DeclarationSource,
+    pub(super) file: String,
+    pub(super) expression: String,
+}
 
 fn source_path(accepted: &Accepted, index: usize) -> &Path {
     let root = accepted.update.sources[0]
@@ -553,16 +557,16 @@ impl ConfigService {
         let guard = self.sources.accepted.read();
         let accepted = guard.as_ref()?;
         let location = pick(&accepted.index)?;
-        let source = accepted.declaration(location.location);
+        let declaration = accepted.declaration(location.location);
         let secrets = self.secrets(Some(accepted));
         let expression = secrets.mask(&location.expression).0;
-        Some((
-            source,
-            secrets
+        Some(LocatedRule {
+            declaration,
+            file: secrets
                 .mask(&source_path(accepted, location.location.source_index).to_string_lossy())
                 .0,
             expression,
-        ))
+        })
     }
 
     fn source_value(

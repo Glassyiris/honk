@@ -7,7 +7,7 @@ mod diagnostics;
 mod dns;
 mod entries;
 mod experimental;
-mod groups;
+pub mod groups;
 pub mod lexer;
 mod routing;
 

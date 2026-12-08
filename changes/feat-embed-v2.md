@@ -17,3 +17,4 @@ Fixed
 - The native API can create a source and add it to the writable entry with a conditional request; file mode reports partial writes without deleting the child.
 - Node detail shows the ten most recent successful probe latencies per health key without enlarging node lists or group responses.
 - Full native configuration validation can compare a candidate with the live configuration without exposing rule text or credentials or applying the changes.
+- Validation detects node security and tunnel tuning changes; preview hides credentials shared across lines, and creating an included file in a missing directory returns a request error.
