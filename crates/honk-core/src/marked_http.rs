@@ -153,7 +153,7 @@ impl Client {
         Self { tls: None }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, any(feature = "clash-api", feature = "native-api")))]
     pub(crate) fn with_tls(config: rustls::ClientConfig) -> Self {
         Self {
             tls: Some(TlsConnector::from(Arc::new(config))),

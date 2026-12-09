@@ -14,8 +14,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use honk_config::Config;
 use honk_config::diagnostic::{DetailedDiagnostic, DiagnosticSources, SettingPath};
 use honk_config::error::{DetailedConfigError, ErrorCategory};
-use honk_config::parser::source_edit::{inline_sources, restore_listener_secrets};
-use honk_config::parser::{LoadedConfig, SourceLimits, SourceSnapshot};
+use honk_config::parser::source_edit::{SourceIndex, inline_sources, restore_listener_secrets};
+use honk_config::parser::{
+    LoadedConfig, SourceAccess, SourceLimits, SourceSnapshot, load_indexed_dae_sources,
+};
 use parking_lot::Mutex;
 use rusqlite::{Connection, OptionalExtension as _, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -30,6 +32,8 @@ pub(crate) const MAX_REVISIONS: usize = 50;
 /// Of stored JSON, which escaping can make larger than the source bytes.
 const MAX_RETAINED_BYTES: usize = 16 * 1024 * 1024;
 const MAX_NAME_BYTES: usize = 4096;
+
+type SourceTree = HashMap<PathBuf, Arc<str>>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum StoreError {
@@ -141,6 +145,13 @@ impl RevisionInfo {
 pub(crate) struct StoredSecrets {
     pub(crate) native_api: String,
     pub(crate) clash_api: String,
+}
+
+impl StoredSecrets {
+    fn apply(self, config: &mut Config) {
+        config.experimental.native_api.secret = self.native_api;
+        config.experimental.clash_api.secret = self.clash_api;
+    }
 }
 
 /// Head fence for one source of the active revision.
@@ -419,7 +430,7 @@ impl DbStore {
             .into_iter()
             .map(|source| (self.root.join(source.name), Arc::from(source.content)))
             .collect();
-        self.load_sources(&sources, &secrets, diagnostics)
+        self.load_sources(&sources, secrets, diagnostics)
             .map(Some)
             .map_err(Into::into)
     }
@@ -503,8 +514,8 @@ impl DbStore {
 
     fn load_sources(
         &self,
-        sources: &HashMap<PathBuf, Arc<str>>,
-        secrets: &StoredSecrets,
+        sources: &SourceTree,
+        secrets: StoredSecrets,
         diagnostics: &mut Vec<DetailedDiagnostic>,
     ) -> Result<LoadedConfig, DetailedConfigError> {
         let mut loaded = Config::from_dae_sources_in_memory(
@@ -513,8 +524,7 @@ impl DbStore {
             SourceLimits::DEFAULT,
             diagnostics,
         )?;
-        loaded.config.experimental.native_api.secret = secrets.native_api.clone();
-        loaded.config.experimental.clash_api.secret = secrets.clash_api.clone();
+        secrets.apply(&mut loaded.config);
         Ok(loaded)
     }
 
@@ -582,18 +592,45 @@ impl DbStore {
 
     pub(crate) fn load(
         &self,
-        overlay: &HashMap<PathBuf, Arc<str>>,
+        overlay: &SourceTree,
         diagnostics: &mut Vec<DetailedDiagnostic>,
     ) -> Result<LoadedConfig, DetailedConfigError> {
-        let revision = active_revision(&self.state.strict())
-            .ok()
-            .flatten()
-            .map(|(_, _, revision)| revision);
-        let Some(revision) = revision else {
-            return Err(store_unavailable());
+        let (sources, secrets) = self.active_overlay(overlay)?;
+        self.load_sources(&sources, secrets, diagnostics)
+    }
+
+    pub(super) fn load_indexed(
+        &self,
+        overlay: &SourceTree,
+        diagnostics: &mut Vec<DetailedDiagnostic>,
+    ) -> Result<(LoadedConfig, SourceIndex), DetailedConfigError> {
+        let (sources, secrets) = self.active_overlay(overlay)?;
+        let (mut loaded, index) = load_indexed_dae_sources(
+            &self.entry,
+            &sources,
+            SourceAccess::Memory,
+            SourceLimits::DEFAULT,
+            diagnostics,
+        )?;
+        secrets.apply(&mut loaded.config);
+        Ok((loaded, index))
+    }
+
+    fn active_overlay(
+        &self,
+        overlay: &SourceTree,
+    ) -> Result<(SourceTree, StoredSecrets), DetailedConfigError> {
+        let (revision, secrets) = {
+            let connection = self.state.strict();
+            let (_, root, revision) = active_revision(&connection)
+                .map_err(|_| store_unavailable())?
+                .ok_or_else(store_unavailable)?;
+            if root != self.root {
+                return Err(store_unavailable());
+            }
+            (revision, self.listener_secrets())
         };
-        let secrets = self.secrets.lock().clone();
-        let mut sources: HashMap<PathBuf, Arc<str>> = revision
+        let mut sources: HashMap<_, _> = revision
             .sources
             .into_iter()
             .map(|source| (self.root.join(source.name), Arc::from(source.content)))
@@ -603,7 +640,7 @@ impl DbStore {
                 .iter()
                 .map(|(path, content)| (path.clone(), content.clone())),
         );
-        self.load_sources(&sources, &secrets, diagnostics)
+        Ok((sources, secrets))
     }
 
     pub(crate) fn pin(&self, path: &Path) -> Result<RevisionPin, WriteError> {

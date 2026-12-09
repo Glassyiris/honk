@@ -433,7 +433,7 @@ When `resources.groups.can_create` is true, `POST /groups` accepts `name`, `poli
 
 `Node.stream_transport` is an optional nullable string projected from accepted Trojan, VMess or VLESS configuration. Its values are `tcp`, `ws`, `grpc` or `xhttp`, and `splithttp` is accepted as an alias for `xhttp`. honk returns null when the value is unrecognized or inapplicable. The field describes configured transport, not negotiation or health.
 
-`protocol` and the TCP and UDP health transports keep their existing meanings. `stream_transport` exposes no credentials, host, path, extra options or link. The local OpenAPI fixture extends the doona contract; its SHA-256 is `5de0282e8372043b96aaf789cdf145af7592a07484eb2d2f1b19444d5e8bb318`.
+`protocol` and the TCP and UDP health transports keep their existing meanings. `stream_transport` exposes no credentials, host, path, extra options or link. The local OpenAPI fixture extends the doona contract; its SHA-256 is `d7b0737656b5eb58f8da3c24cd607d3b3d8c212c2ecd71c21588b30386b25cdb`.
 
 The fixture pin does not identify a published frontend release.
 

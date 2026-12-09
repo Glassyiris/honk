@@ -59,112 +59,167 @@ async fn full_valid_gate_and_winning_ids_match_accepted_sources() {
 
 #[test]
 fn restart_flags_follow_the_real_effective_value_classifier() {
-    let entry = Path::new("/tree/main.dae");
-    let load = |text: &str| {
-        load_indexed_dae_sources(
-            entry,
-            &HashMap::from([(entry.to_owned(), Arc::from(text))]),
-            SourceAccess::Memory,
-            SourceLimits::DEFAULT,
-            &mut vec![],
-        )
-        .unwrap()
-    };
-    for (before, after, setting) in [
-        (
-            "global { pprof_port: 0 }",
-            "global { pprof_port: 5 }",
-            "global.pprof_port",
-        ),
-        (
-            "global { tproxy_port_protect: true }",
-            "global { tproxy_port_protect: false }",
-            "global.tproxy_port_protect",
-        ),
-        (
-            "global { tproxy_port: 8 }",
-            "global { tproxy_port: 9 }",
-            "global.tproxy_port",
-        ),
-        (
-            "global { so_mark_from_dae: 17 }",
-            "global { so_mark_from_dae: 18 }",
-            "global.so_mark_from_dae",
-        ),
-        (
-            "global { log_file: '' }",
-            "global { log_file: '/tmp/not-opened' }",
-            "global.log_file",
-        ),
-        (
-            "global { shutdown_wait_connections: true }",
-            "global { shutdown_wait_connections: false }",
-            "global.shutdown_wait_connections",
-        ),
-        (
-            "global { tcp_check_url: a.test, b.test }",
-            "global { tcp_check_url: a.test, c.test }",
-            "global.tcp_check_url",
-        ),
-        (
-            "global { mptcp: true }",
-            "global { mptcp: false }",
-            "global.mptcp",
-        ),
-        (
+    use crate::native_api::AdmissionProfile;
+
+    for profile in [
+        AdmissionProfile::Daemon,
+        #[cfg(all(feature = "embedded", packet_datapath))]
+        AdmissionProfile::EmbeddedBareTun,
+    ] {
+        let embedded = profile.in_process();
+        let entry = Path::new("/tree/main.dae");
+        let check = |before: &str,
+                     after: &str,
+                     setting: &str,
+                     override_path: Option<&Path>,
+                     changed: Option<&str>,
+                     reported: Option<Option<bool>>| {
+            let load = |text: &str| {
+                let (mut loaded, index) = load_indexed_dae_sources(
+                    entry,
+                    &HashMap::from([(entry.to_owned(), Arc::from(text))]),
+                    SourceAccess::Memory,
+                    SourceLimits::DEFAULT,
+                    &mut vec![],
+                )
+                .unwrap();
+                profile.configure_listener(&mut loaded.config);
+                (loaded.config, index)
+            };
+            let (old, _) = load(before);
+            let (new, index) = load(after);
+            let files = crate::control::LogFiles {
+                effective: crate::resolved_log_file_path(&old, override_path),
+                cli_override: override_path.map(Path::to_path_buf),
+            };
+            let changes =
+                crate::control::restart_required_fields(&old, &new, &files, &Default::default());
+            assert!(
+                changes.iter().map(|field| field.path).eq(changed),
+                "{profile:?}: {setting}: {changes:?}"
+            );
+            let report = CompatReport::new(&index.compatibility, profile.into()).project(&["main"]);
+            let actual = report["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["setting"] == setting)
+                .map(|row| &row["requires_restart_to_change"]);
+            assert_eq!(
+                actual,
+                reported.map(|r| json!(r)).as_ref(),
+                "{profile:?}: {setting}"
+            );
+        };
+
+        for (field, old, new, retained) in [
+            ("enabled", "false", "true", false),
+            ("config_write", "false", "true", false),
+            ("password_auth", "false", "true", false),
+            ("ui", "''", "panel", false),
+            ("listen", "127.0.0.1:1234", "127.0.0.1:1235", true),
+            ("secret", "a", "b", true),
+            ("allow_anonymous_loopback", "false", "true", true),
+            ("allow_origins", "'http://a.test'", "'http://b.test'", true),
+            ("allowed_hosts", "a.test", "b.test", true),
+        ] {
+            let credential = if matches!(field, "enabled" | "config_write") {
+                "secret: fixture\n"
+            } else {
+                ""
+            };
+            let config =
+                |v| format!("experimental {{ native_api {{\n{credential}{field}: {v}\n}} }}");
+            let key = format!("experimental.native_api.{field}");
+            check(
+                &config(old),
+                &config(new),
+                &key,
+                None,
+                (!embedded || retained).then_some("experimental.native_api"),
+                embedded.then_some(Some(retained)),
+            );
+        }
+        for (key, old, new, embedded_only, restart_key) in [
+            ("pprof_port", "0", "5", false, Some("global.pprof_port")),
+            (
+                "tproxy_port_protect",
+                "true",
+                "false",
+                false,
+                Some("global.tproxy_port_protect"),
+            ),
+            (
+                "auto_config_kernel_parameter",
+                "false",
+                "true",
+                false,
+                Some("global.auto_config_kernel_parameter"),
+            ),
+            ("tproxy_port", "8", "9", true, Some("global.tproxy_port")),
+            (
+                "so_mark_from_dae",
+                "17",
+                "18",
+                true,
+                Some("global.so_mark_from_dae"),
+            ),
+            ("shutdown_wait_connections", "true", "false", true, None),
+            (
+                "tcp_check_url",
+                "a.test, b.test",
+                "a.test, c.test",
+                false,
+                None,
+            ),
+            ("mptcp", "true", "false", false, None),
+        ] {
+            let config = |v| format!("global {{ {key}: {v} }}");
+            check(
+                &config(old),
+                &config(new),
+                &format!("global.{key}"),
+                None,
+                restart_key,
+                (!embedded_only || embedded).then_some(Some(restart_key.is_some())),
+            );
+        }
+        for override_path in [None, Some(Path::new("/cli-log"))] {
+            check(
+                "global { log_file: '' }",
+                "global { log_file: '/new-log' }",
+                "global.log_file",
+                override_path,
+                override_path.is_none().then_some("global.log_file"),
+                embedded.then_some(None),
+            );
+        }
+        for (target, changed) in [("a.test, 192.0.2.2", true), ("z.test, 192.0.2.1", false)] {
+            check(
+                "global { udp_check_dns: a.test, 192.0.2.1 }",
+                &format!("global {{ udp_check_dns: {target} }}"),
+                "global.udp_check_dns",
+                None,
+                changed.then_some("global.udp_check_dns"),
+                Some(None),
+            );
+        }
+        check(
             "dns { bind: 'udp://127.0.0.1:53' }",
             "dns { bind: 'tcp://127.0.0.1:53' }",
             "dns.bind",
-        ),
-        (
-            "experimental { native_api { listen: '127.0.0.1:1234' } }",
-            "experimental { native_api { listen: '127.0.0.1:1235' } }",
-            "experimental.native_api.listen",
-        ),
-        (
+            None,
+            Some("dns.bind"),
+            embedded.then_some(Some(true)),
+        );
+        check(
             "experimental { clash_api { secret: a } }",
             "experimental { clash_api { secret: b } }",
             "experimental.clash_api.secret",
-        ),
-    ] {
-        let (old, _) = load(before);
-        let (new, index) = load(after);
-        // The public-to-the-crate policy entry calls restart_required_changes after resolving the log path.
-        let files = crate::control::LogFiles {
-            effective: crate::resolved_log_file_path(&old.config, None),
-            cli_override: None,
-        };
-        let changes = crate::control::restart_required_fields(
-            &old.config,
-            &new.config,
-            &files,
-            &Default::default(),
+            None,
+            Some("experimental.clash_api.secret"),
+            embedded.then_some(Some(true)),
         );
-        let report = CompatReport::new(&index.compatibility, CompatProfile::EmbeddedBareTun)
-            .project(&["main"]);
-        assert_eq!(report["items"][0]["setting"], setting);
-        assert_eq!(
-            report["items"][0]["requires_restart_to_change"],
-            !changes.is_empty(),
-            "{setting}"
-        );
-    }
-    let (old, _) = load("global { udp_check_dns: a.test, 192.0.2.1 }");
-    for (last, expected) in [("a.test, 192.0.2.2", true), ("z.test, 192.0.2.1", false)] {
-        let (new, index) = load(&format!("global {{ udp_check_dns: {last} }}"));
-        let report =
-            CompatReport::new(&index.compatibility, CompatProfile::Daemon).project(&["main"]);
-        assert_eq!(
-            report["items"][0].get("requires_restart_to_change"),
-            Some(&Value::Null)
-        );
-        let fields = crate::control::restart_required_fields(
-            &old.config,
-            &new.config,
-            &Default::default(),
-            &Default::default(),
-        );
-        assert_eq!(!fields.is_empty(), expected);
     }
 }
 

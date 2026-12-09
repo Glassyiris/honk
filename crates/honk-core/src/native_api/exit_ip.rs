@@ -556,7 +556,7 @@ fn dial_error(e: &anyhow::Error) -> Failure {
     }
 }
 fn trace(reply: marked_http::Reply, index: usize) -> Result<IpAddr, Failure> {
-    if matches!(reply.status.as_u16(), 301 | 302 | 303 | 307 | 308) {
+    if marked_http::followed_redirect(reply.status) {
         return Err(Failure::RedirectRejected);
     }
     if !reply.status.is_success() {

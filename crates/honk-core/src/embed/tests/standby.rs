@@ -399,6 +399,20 @@ fn recovery_validates_without_inventing_a_live_diff() {
                     && i["source_id"] == "source-1")
         );
         assert!(!report.to_string().contains("private-sentinel"));
+        let orphan = |content| json!({"mode":"full","include_diff":true,"sources":[{"id":"main","content":document},{"id":"unused","path":"orphan.dae","content":content}]});
+        for (content, valid) in [("global { mptcp: true }",true), ("global {",false)] {
+            let response = ok(&r,Method::POST,"/api/v1/config/validate",Some(orphan(content))).await;
+            assert_eq!(response["valid"],valid,"{response}");
+            assert_eq!(response.get("diff"),Some(&Value::Null));
+            assert_eq!(response.get("generation_id"),Some(&Value::Null));
+            if valid {
+                let items = response["x-honk"]["compatibility"]["items"].as_array().unwrap();
+                assert!(items.iter().all(|i|i["source_id"]=="main"));
+            } else {
+                assert!(response.get("x-honk").is_none());
+                assert!(response["diagnostics"].as_array().unwrap().iter().any(|d| d["level"]=="error" && d["source_id"]=="unused"));
+            }
+        }
         for (mode, content, valid) in [
             ("syntax", document.as_str(), true),
             ("full", "global { nfqueue_enable: true }", false),

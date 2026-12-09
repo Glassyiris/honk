@@ -23,8 +23,9 @@ pub(crate) async fn recovery_validate(
         let mut compatibility = None;
         let loaded=if request.mode=="syntax" {honk_config::parser::parse_dae_sources(&docs,SourceLimits::DEFAULT,&mut notices)} else {
             let profile = super::AdmissionProfile::EmbeddedBareTun;
-            honk_config::parser::load_indexed_dae_sources(store.entry(), &docs.into_iter().collect(), honk_config::parser::SourceAccess::Memory, SourceLimits::DEFAULT, &mut notices).and_then(|(loaded, index)| {
-                let v = super::offline::validate_for_coordinator(profile,loaded,store.entry().parent(),&Config::default(),&data_dir,SourceLimits::DEFAULT,&mut notices,&[],None,&[])?;
+            honk_config::parser::load_indexed_dae_sources(store.entry(), &docs.iter().cloned().collect(), honk_config::parser::SourceAccess::Memory, SourceLimits::DEFAULT, &mut notices).and_then(|(loaded, index)| {
+                check_unused_sources(&docs, &loaded.sources)?;
+                let v = super::offline::validate_for_coordinator(profile,loaded,store.entry().parent(),&Config::default(),&data_dir,SourceLimits::DEFAULT,&mut notices,&[],None,&docs)?;
                 compatibility = Some(CompatReport::new(&index.compatibility, profile.into()));
                 Ok(honk_config::parser::LoadedConfig {config:v.config,sources:v.sources})
             })
@@ -889,6 +890,18 @@ struct ValidationRequest {
     include_diff: bool,
 }
 
+fn check_unused_sources(
+    submitted: &[(PathBuf, Arc<str>)],
+    loaded: &[SourceSnapshot],
+) -> Result<(), honk_config::error::DetailedConfigError> {
+    for (path, content) in submitted {
+        if !loaded.iter().any(|source| source.path == *path) {
+            honk_config::parser::check_dae_source(path, content)?;
+        }
+    }
+    Ok(())
+}
+
 fn is_limit(error: &honk_config::error::DetailedConfigError) -> bool {
     matches!(
         error.diagnostic.code,
@@ -929,7 +942,6 @@ pub(super) fn config_error(
     }
     diagnostics_error(&all, sources, fallback, ids)
 }
-#[cfg(all(feature = "embedded", packet_datapath))]
 pub(crate) fn revision_error(error: anyhow::Error, diagnostics: &[DetailedDiagnostic]) -> ApiError {
     match error.downcast::<honk_config::error::DetailedConfigError>() {
         Ok(error) => {

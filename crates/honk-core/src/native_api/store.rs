@@ -8,7 +8,10 @@ use std::sync::Arc;
 use honk_config::Config;
 use honk_config::diagnostic::DetailedDiagnostic;
 use honk_config::error::DetailedConfigError;
-use honk_config::parser::{LoadedConfig, SourceLimits, SourceSnapshot};
+use honk_config::parser::{
+    LoadedConfig, SourceAccess, SourceLimits, SourceSnapshot, load_indexed_dae_sources,
+    source_edit::SourceIndex,
+};
 
 use super::ApiError;
 use super::config_write::{SourceFile, WriteError};
@@ -161,6 +164,23 @@ impl SourceStore {
                 diagnostics,
             ),
             Self::Db(db) => db.load(overlay, diagnostics),
+        }
+    }
+
+    pub(crate) fn load_indexed(
+        &self,
+        overlay: &HashMap<PathBuf, Arc<str>>,
+        diagnostics: &mut Vec<DetailedDiagnostic>,
+    ) -> Result<(LoadedConfig, SourceIndex), DetailedConfigError> {
+        match self {
+            Self::File(entry) => load_indexed_dae_sources(
+                entry,
+                overlay,
+                SourceAccess::File,
+                SourceLimits::DEFAULT,
+                diagnostics,
+            ),
+            Self::Db(db) => db.load_indexed(overlay, diagnostics),
         }
     }
 

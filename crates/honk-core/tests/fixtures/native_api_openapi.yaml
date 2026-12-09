@@ -7168,8 +7168,21 @@ paths:
         '415': {$ref: '#/components/responses/UnsupportedMediaType'}
         '429': {$ref: '#/components/responses/RateLimited'}
         '503':
-          $ref: '#/components/responses/Unavailable'
-          description: service_unavailable; not ready, draining or four queries already active
+          description: The engine is not ready, is draining, or already has four active exit IP queries.
+          headers:
+            Retry-After: {schema: {type: integer, minimum: 1}}
+            Cache-Control: {$ref: '#/components/headers/NoStore'}
+            X-Content-Type-Options: {$ref: '#/components/headers/NoSniff'}
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - {$ref: '#/components/schemas/ErrorResponse'}
+                  - properties:
+                      error: {properties: {code: {const: service_unavailable}}}
+              example:
+                error: {code: service_unavailable, message: Exit IP query unavailable, details: null}
+                request_id: request-exit-ip-1
   /api/v1/x-honk/runtime/mode:
     get:
       operationId: getHonkRuntimeMode

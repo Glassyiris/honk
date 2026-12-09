@@ -418,7 +418,7 @@ Score 的 `previous_leaf_node_id` 和 `previous_member_id` 分开记录：仅有
 
 `Node.stream_transport` 是可选、可为 null 的字符串，反映已接受的 Trojan/VMess/VLESS 配置：`tcp`、`ws`、`grpc` 或 `xhttp`，包括 `splithttp` 别名。无法识别或不适用时，honk 返回 null。这个字段表示配置的传输方式，不表示协商结果或健康状态。
 
-`protocol` 和 TCP/UDP 健康传输字段的含义不变。`stream_transport` 不暴露凭据、主机名、路径、额外选项或链接。本地 OpenAPI 文件扩展了 doona 契约，其 SHA-256 为 `5de0282e8372043b96aaf789cdf145af7592a07484eb2d2f1b19444d5e8bb318`。
+`protocol` 和 TCP/UDP 健康传输字段的含义不变。`stream_transport` 不暴露凭据、主机名、路径、额外选项或链接。本地 OpenAPI 文件扩展了 doona 契约，其 SHA-256 为 `d7b0737656b5eb58f8da3c24cd607d3b3d8c212c2ecd71c21588b30386b25cdb`。
 
 这个固定版本不代表已发布的前端版本。
 

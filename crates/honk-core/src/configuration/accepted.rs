@@ -41,29 +41,10 @@ impl std::fmt::Debug for DependencySnapshot {
 }
 
 #[derive(Clone, Debug)]
-struct Reports {
-    daemon: Arc<CompatReport>,
-    #[cfg(all(feature = "embedded", packet_datapath))]
-    embedded: Arc<CompatReport>,
-}
-
-impl Reports {
-    fn new(index: &mut SourceIndex) -> Self {
-        let facts = std::mem::take(&mut index.compatibility);
-        Self {
-            daemon: Arc::new(CompatReport::new(&facts, CompatProfile::Daemon)),
-            #[cfg(all(feature = "embedded", packet_datapath))]
-            embedded: Arc::new(CompatReport::new(&facts, CompatProfile::EmbeddedBareTun)),
-        }
-    }
-}
-
-#[derive(Clone, Debug)]
 pub(crate) struct SourceUpdate {
     pub(crate) sources: Arc<[SourceSnapshot]>,
     pub(crate) dependencies: Arc<[DependencySnapshot]>,
     pub(crate) index: Option<Arc<SourceIndex>>,
-    compatibility: Option<Reports>,
     hashes: Arc<[String]>,
     pub(crate) geo_sources: Option<crate::routing::GeoSourceSet>,
 }
@@ -83,9 +64,10 @@ impl SourceUpdate {
                 .chain(budgeted.map(|d| d.bytes))
                 .try_fold(0usize, usize::checked_add)
                 .is_some_and(|n| n <= MAX_SOURCE_BYTES);
-        let mut index = fits.then(|| SourceIndex::build(&sources).ok()).flatten();
-        let compatibility = index.as_mut().map(Reports::new);
-        let index = index.map(Arc::new);
+        let index = fits
+            .then(|| SourceIndex::build(&sources).ok())
+            .flatten()
+            .map(Arc::new);
         let hashes = if index.is_some() {
             sources
                 .iter()
@@ -99,7 +81,6 @@ impl SourceUpdate {
             dependencies: dependencies.into(),
             geo_sources,
             index,
-            compatibility,
             hashes,
         }
     }
@@ -212,17 +193,6 @@ impl AcceptedSources {
             .as_ref()
             .map(|current| current.config_key.clone())
             .unwrap_or_default();
-        let reports = update
-            .compatibility
-            .as_ref()
-            .expect("indexed updates have compatibility reports");
-        let compatibility = match self.profile {
-            CompatProfile::Daemon => reports.daemon.clone(),
-            #[cfg(all(feature = "embedded", packet_datapath))]
-            CompatProfile::EmbeddedBareTun => reports.embedded.clone(),
-            #[cfg(not(all(feature = "embedded", packet_datapath)))]
-            CompatProfile::EmbeddedBareTun => unreachable!("embedded admission is not compiled"),
-        };
         PreparedAcceptance {
             expected,
             accepted: Some(Accepted {
@@ -231,7 +201,6 @@ impl AcceptedSources {
                     dependencies: update.dependencies.clone(),
                     geo_sources: None,
                     index: Some(Arc::clone(index)),
-                    compatibility: Some(reports.clone()),
                     hashes: Arc::clone(&hashes),
                 }),
                 ids,
@@ -240,7 +209,7 @@ impl AcceptedSources {
                 config_key,
                 generation: 0,
                 index: Arc::clone(index),
-                compatibility,
+                compatibility: Arc::new(CompatReport::new(&index.compatibility, self.profile)),
                 accepted_at: SystemTime::now(),
             }),
         }

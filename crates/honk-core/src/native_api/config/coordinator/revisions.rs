@@ -24,7 +24,7 @@ impl Worker {
             move |database, diagnostics| {
                 database
                     .load_revision(number, diagnostics)
-                    .map_err(|_| unavailable().with_details(json!({"stage":"store"})))?
+                    .map_err(|error| revision_error(error, diagnostics))?
                     .ok_or_else(not_found)
             },
         )

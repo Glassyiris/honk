@@ -1,5 +1,5 @@
 use super::*;
-use honk_config::parser::{check_dae_source, parse_dae_sources};
+use honk_config::parser::parse_dae_sources;
 
 impl Worker {
     pub(super) async fn validate(&self, request: ValidationRequest) -> Result<Value, ApiError> {
@@ -51,13 +51,9 @@ impl Worker {
             let result=if request.mode=="syntax" {parse_dae_sources(&documents,SourceLimits::DEFAULT,&mut diagnostics)}
                 else {(||{
                     let overlay=documents.iter().cloned().collect();
-                    let (loaded, index)=compat::load_candidate(&store,overlay,&mut diagnostics)?;
+                    let (loaded, index)=store.load_indexed(&overlay,&mut diagnostics)?;
                     initial_sources=loaded.sources.clone();
-                    for (path,content) in &documents {
-                        if !loaded.sources.iter().any(|source|source.path==*path) {
-                            check_dae_source(path,content)?;
-                        }
-                    }
+                    check_unused_sources(&documents, &loaded.sources)?;
                     let validated=offline::validate_for_coordinator(profile,loaded,store.dependency_root(),&active,&data_dir,SourceLimits::DEFAULT,&mut diagnostics,&deferred,None,&documents)?;
                     // A save of this candidate would be refused; a dry run only warns.
                     diagnostics.extend(restart_diagnostics(&active,&validated.config,&log_files,&startup_downgrades,&validated.sources[0].source,Severity::Warning));

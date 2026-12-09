@@ -133,18 +133,10 @@ struct StabilityWindow {
     outcome_bits: u16,
     outcome_count: u8,
     recent_rtt: [Duration; 2],
-    last_observed_at: Option<SystemTime>,
 }
 
 impl StabilityWindow {
     fn fold(&mut self, observation: HealthObservation) {
-        if self
-            .last_observed_at
-            .is_some_and(|last| observation.observed_at <= last)
-        {
-            return;
-        }
-        self.last_observed_at = Some(observation.observed_at);
         self.outcome_count = (self.outcome_count + 1).min(HealthAverages::WINDOW);
         self.outcome_bits = (self.outcome_bits << 1) & ((1 << AVG_WINDOW) - 1);
         if let (HealthState::Healthy, Some(rtt)) = (observation.state, observation.latency) {
@@ -280,7 +272,7 @@ impl HealthHistory {
                 && old.member_id == sample.member_id
                 && old.observation.same_key(&sample.observation)
         });
-        if let Some(index) = hit {
+        let advance = if let Some(index) = hit {
             let previous = &self.groups[index];
             if stale(
                 sample.observation.observed_at,
@@ -291,9 +283,16 @@ impl HealthHistory {
             }
             if previous.node_id == sample.node_id {
                 sample.stability = previous.stability;
+                sample.observation.observed_at != previous.observation.observed_at
+            } else {
+                true
             }
+        } else {
+            true
+        };
+        if advance {
+            sample.stability.fold(sample.observation);
         }
-        sample.stability.fold(sample.observation);
         match hit {
             Some(index) => {
                 self.groups[index] = sample;
@@ -686,9 +685,9 @@ impl AliveDialerSet {
             ) {
                 return false;
             }
-            previous.stability.fold(observation);
             // A replay at the same instant must not weigh twice.
             if observation.observed_at != previous.observation.observed_at {
+                previous.stability.fold(observation);
                 previous.averages.fold(observation);
             }
             previous.observation = observation;
@@ -959,8 +958,6 @@ mod tests {
             }
         );
         window.fold(tick(3, Some(2250)));
-        window.fold(tick(3, Some(700_000)));
-        window.fold(tick(2, None));
         assert_eq!(
             window.report(),
             ProbeStability {
@@ -1170,6 +1167,9 @@ mod tests {
         let after_step = at(SystemTime::now(), 200);
         assert!(set.complete_probe(&ticket, Some(context), after_step));
         assert!(set.complete_probe(&ticket, None, after_step));
+        let replay = at(after_step.observed_at, 200);
+        assert!(set.complete_probe(&ticket, Some(context), replay));
+        assert!(set.complete_probe(&ticket, None, replay));
         assert_eq!(set.health_observations(node), [after_step]);
         assert_eq!(
             set.group_health_observations(context.group_id)[0].observation,
@@ -1178,6 +1178,16 @@ mod tests {
         let averages = set.health_samples(node)[0].1;
         let expected = Some(Duration::from_millis(150));
         assert_eq!((averages.moving, averages.avg10), (expected, expected));
+        let stability = ProbeStability {
+            attempts: 2,
+            successes: 2,
+            jitter: Some(Duration::from_millis(100)),
+        };
+        assert_eq!(averages.stability, stability);
+        assert_eq!(
+            set.group_health_observations(context.group_id)[0].stability(),
+            stability
+        );
     }
 
     #[test]

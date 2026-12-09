@@ -376,10 +376,7 @@ fn check_subscription_redirect(
     Ok(())
 }
 
-/// Carries the request headers over a followed redirect, on the direct and
-/// the routed fetch alike. Leaving the previous origin drops credentials and
-/// a configured Host; the previous URL becomes the Referer unless the hop
-/// goes from https to http.
+/// Only admitted redirects inherit headers; credentials and Host must not cross origins.
 fn follow_subscription_redirect(
     previous: &reqwest::Url,
     next: &reqwest::Url,
@@ -402,14 +399,12 @@ fn follow_subscription_redirect(
             headers.remove(name);
         }
     }
-    if previous.scheme() != "https" || next.scheme() == "https" {
-        let mut referer = previous.clone();
-        let _ = referer.set_username("");
-        let _ = referer.set_password(None);
-        referer.set_fragment(None);
-        if let Ok(value) = header::HeaderValue::from_str(referer.as_str()) {
-            headers.insert(header::REFERER, value);
-        }
+    let mut referer = previous.clone();
+    let _ = referer.set_username("");
+    let _ = referer.set_password(None);
+    referer.set_fragment(None);
+    if let Ok(value) = header::HeaderValue::from_str(referer.as_str()) {
+        headers.insert(header::REFERER, value);
     }
 }
 

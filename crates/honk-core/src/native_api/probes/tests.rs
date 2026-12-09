@@ -549,6 +549,7 @@ async fn group_probe_health_keeps_inherited_targets_and_expanded_leaf_scope() {
                     "ip_version":"ipv4", "warmth":"cold", "sample_source":"probe",
                     "state":"healthy", "latency_ms":row.latency_ms, "observed_at":row.observed_at,
                     "moving_avg_ms":null, "avg10_ms":null, "error":null,
+                    "stability":{"window":10,"attempts":1,"successes":1,"jitter_ms":null},
                     "sorting_latency_ms":null, "ranking":null
                 }));
             }

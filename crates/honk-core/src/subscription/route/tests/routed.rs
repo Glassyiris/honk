@@ -682,14 +682,13 @@ async fn each_followed_redirect_sends_the_previous_url_as_referer() {
 /// itself to a plaintext hop.
 #[test]
 fn a_redirect_from_https_to_http_sends_no_referer() {
-    use crate::subscription::follow_subscription_redirect;
+    use crate::subscription::{check_subscription_redirect, follow_subscription_redirect};
     let referer = |previous: &str, next: &str| {
+        let previous = previous.parse().unwrap();
+        let next = next.parse().unwrap();
+        check_subscription_redirect(&previous, &previous, &next, &Default::default()).ok()?;
         let mut headers = http::HeaderMap::new();
-        follow_subscription_redirect(
-            &previous.parse().unwrap(),
-            &next.parse().unwrap(),
-            &mut headers,
-        );
+        follow_subscription_redirect(&previous, &next, &mut headers);
         headers.get(http::header::REFERER).cloned()
     };
     assert_eq!(

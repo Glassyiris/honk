@@ -936,6 +936,121 @@ async fn disconnected_management_and_shutdown_retain_pending_record() {
 }
 
 #[tokio::test]
+async fn historical_content_errors_preserve_the_live_revision() {
+    let fixture = Fixture::new_db(Access::Admin).await;
+    let db = fixture.database.as_ref().unwrap();
+    let loaded = db.load(&HashMap::new(), &mut vec![]).unwrap();
+    let current = db
+        .promote(
+            db.stage(
+                &loaded.sources,
+                "external",
+                crate::native_api::store::db::Origin::Write,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let (_, mut files) = db.revision_detail(1).unwrap().unwrap();
+    let request = || {
+        fixture
+            .request(Method::POST, &format!("{REVISIONS}/1/activate"))
+            .send()
+    };
+    for (content, status, code) in [
+        (
+            "global { nfqueue_enable: 'private-invalid-value' }".to_owned(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "unsupported_value",
+        ),
+        (
+            " ".repeat(crate::configuration::MAX_SOURCE_BYTES + 1),
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "request_too_large",
+        ),
+    ] {
+        files[0].sha256 = crate::configuration::digest(content.as_bytes());
+        files[0].content = content;
+        let bytes = files.iter().map(|f| f.content.len()).sum::<usize>();
+        let sources = serde_json::to_string(&files).unwrap();
+        db.state()
+            .strict()
+            .execute(
+                "UPDATE revision SET sources=?1,content_sha256=?2,bytes=?3 WHERE number=1",
+                rusqlite::params![
+                    sources,
+                    crate::configuration::digest(sources.as_bytes()),
+                    bytes as i64
+                ],
+            )
+            .unwrap();
+        let body = error(request().await.unwrap(), status, code).await;
+        if status == StatusCode::UNPROCESSABLE_ENTITY {
+            let rows = &body["error"]["details"]["diagnostics"];
+            diagnostics(rows, "source-1", "private-invalid-value");
+            assert!(
+                rows.as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|r| r["code"] == "invalid-config-value" && r["line"] == 1)
+            );
+        }
+    }
+    db.state()
+        .strict()
+        .execute(
+            "UPDATE revision SET content_sha256='bad' WHERE number=1",
+            [],
+        )
+        .unwrap();
+    let failure = error(
+        request().await.unwrap(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "temporarily_unavailable",
+    )
+    .await;
+    assert_eq!(failure["error"]["details"]["stage"], "store");
+    assert_eq!(db.head(), Ok(Some(current)));
+    assert_eq!(fixture.reloads.load(Ordering::SeqCst), 0);
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
+async fn full_validation_cannot_accept_a_corrupt_database_root() {
+    let fixture = Fixture::new_db(Access::Admin).await;
+    let db = fixture.database.as_ref().unwrap();
+    db.state()
+        .strict()
+        .execute(
+            "UPDATE revision SET root='invalid-relative-root' WHERE number=1",
+            [],
+        )
+        .unwrap();
+    let result = ok(fixture
+        .validate("full", &fixture.originals["main.dae"])
+        .send()
+        .await
+        .unwrap())
+    .await;
+    assert_eq!(result["valid"], false);
+    assert!(result.get("x-honk").is_none());
+    assert!(
+        result["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "config-store-unavailable")
+    );
+    assert_eq!(
+        db.load(&HashMap::new(), &mut vec![])
+            .unwrap_err()
+            .diagnostic
+            .code,
+        "config-store-unavailable"
+    );
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
 async fn activation_conditions_use_the_durable_head_before_any_noop() {
     let fixture = Fixture::new_db(Access::Admin).await;
     let db = fixture.database.as_ref().unwrap();
