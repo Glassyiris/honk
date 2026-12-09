@@ -842,6 +842,45 @@ impl Drop for EphemeralRuntimeGuard {
     }
 }
 
+/// Uncached private physical hops of a diagnostic group-exit route.
+#[cfg(feature = "owned-tasks")]
+pub struct EphemeralRouteGuard(Option<RouteRuntime>);
+
+#[cfg(feature = "owned-tasks")]
+impl EphemeralRouteGuard {
+    pub fn runtime(&self) -> &RouteRuntime {
+        self.0.as_ref().expect("route guard is open")
+    }
+
+    pub async fn close(&mut self) -> Result<(), RuntimeCleanupError> {
+        let Some(route) = &self.0 else { return Ok(()) };
+        // Stop every protocol before joining their common task owner.
+        for hop in route.hops() {
+            hop.request_close();
+        }
+        let mut result = Ok(());
+        for hop in route.hops() {
+            hop.close().await;
+            if hop.tasks_failed() {
+                result = Err(RuntimeCleanupError);
+            }
+        }
+        self.0.take();
+        result
+    }
+}
+
+#[cfg(feature = "owned-tasks")]
+impl Drop for EphemeralRouteGuard {
+    fn drop(&mut self) {
+        if let Some(route) = &self.0 {
+            for hop in route.hops() {
+                hop.request_close();
+            }
+        }
+    }
+}
+
 /// Full node-config equality for runtime reuse across generations, ignoring
 /// the parse-time `created_at`/`updated_at` stamps (metadata, not dial
 /// configuration).
@@ -971,17 +1010,7 @@ impl OutboundRuntimeRegistry {
         if node.chain_hops().is_some() {
             let admitted = self.admitted_chain_runtime(node)?;
             let owner = Arc::new(tasks::TaskOwner::default());
-            let build = |node: &Node, hops| {
-                NodeRuntime::build(
-                    node,
-                    true,
-                    Some(Arc::clone(&owner)),
-                    Arc::clone(&self.wireguard),
-                    #[cfg(any(feature = "rprx", test))]
-                    Arc::clone(&self.vless_carrier_semaphore),
-                    hops,
-                )
-            };
+            let build = |node: &Node, hops| self.private_runtime(node, &owner, hops);
             let hops = admitted
                 .chain_hops()
                 .iter()
@@ -993,6 +1022,38 @@ impl OutboundRuntimeRegistry {
         }
         NodeRuntime::validate_for_ephemeral(node)?;
         Ok(self.ephemeral_guarded_after_admission(node))
+    }
+
+    #[cfg(feature = "owned-tasks")]
+    fn private_runtime(
+        &self,
+        node: &Node,
+        owner: &Arc<TaskOwner>,
+        hops: Option<Box<[Arc<NodeRuntime>]>>,
+    ) -> Arc<NodeRuntime> {
+        NodeRuntime::build(
+            node,
+            true,
+            Some(Arc::clone(owner)),
+            Arc::clone(&self.wireguard),
+            #[cfg(any(feature = "rprx", test))]
+            Arc::clone(&self.vless_carrier_semaphore),
+            hops,
+        )
+    }
+
+    #[cfg(feature = "owned-tasks")]
+    pub fn try_ephemeral_route_guarded(
+        &self,
+        route: &honk_config::route::Route,
+    ) -> Result<EphemeralRouteGuard, RuntimeRegistryError> {
+        let owner = Arc::new(TaskOwner::default());
+        RouteRuntime::with_hops(route, |id| {
+            self.get_ref(id)
+                .map(|hop| self.private_runtime(&hop.node, &owner, None))
+        })
+        .map(|runtime| EphemeralRouteGuard(Some(runtime)))
+        .ok_or(RuntimeRegistryError::ChainBinding)
     }
 
     pub(crate) fn ephemeral_guarded_after_admission(&self, node: &Node) -> EphemeralRuntimeGuard {

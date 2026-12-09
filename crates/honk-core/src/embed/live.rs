@@ -314,6 +314,7 @@ impl Live {
         stop_result(worker, cleanup, usage, net)
     }
     pub(super) async fn shutdown(mut self) -> anyhow::Result<()> {
+        self.state.observation.exit_ip.shutdown().await;
         let mut result = self.stop().await;
         self.coordinator.shutdown().await;
         result = result.and(self.subscriptions.shutdown().await.map(|_| ()));

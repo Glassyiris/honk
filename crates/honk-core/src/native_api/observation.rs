@@ -18,6 +18,7 @@ pub(crate) struct NativeObservation {
     pub(crate) operations: Arc<super::operations::OperationStore>,
     pub(crate) dns: Arc<super::dns::DnsApi>,
     pub(crate) probes: Arc<super::probes::ProbeService>,
+    pub(crate) exit_ip: super::exit_ip::ExitIpService,
     pub(crate) logs: Arc<super::logs::LogStore>,
     pub(crate) trace_rate: super::security::RequestRate,
     pub(crate) settings: super::settings::Settings,
@@ -128,6 +129,7 @@ impl NativeObservation {
             configuration,
             operations,
             dns,
+            exit_ip: super::exit_ip::ExitIpService::new(),
             probes,
             logs,
             trace_rate: super::security::RequestRate::new(),
@@ -156,6 +158,7 @@ impl Owner for NativeObservation {
 
     fn pause_probes(&self) -> BoxFuture<'_, anyhow::Result<()>> {
         Box::pin(async {
+            self.exit_ip.shutdown().await;
             match self.probes.pause().await {
                 Ok(()) | Err(super::probes::ProbeLifecycleError::Unavailable) => Ok(()),
                 Err(error) => Err(error.into()),

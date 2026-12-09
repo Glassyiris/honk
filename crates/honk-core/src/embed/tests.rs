@@ -16,6 +16,7 @@ use std::{
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+mod exit_ip;
 mod geodata;
 mod standby;
 mod tcp;

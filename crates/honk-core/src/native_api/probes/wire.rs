@@ -211,6 +211,18 @@ impl AttemptOutcome {
         }
     }
 }
+pub(in crate::native_api) async fn pinned_operation<T>(
+    runtime: &honk_outbound::runtime::NodeRuntime,
+    generation: &OutboundRuntimeRegistry,
+    pins: honk_outbound::runtime::PinnedServers,
+    operation: impl Future<Output = anyhow::Result<T>>,
+) -> anyhow::Result<T> {
+    let operation = std::pin::pin!(operation);
+    runtime
+        .scope_tasks(generation.scope_server_pins(pins, operation))
+        .await
+}
+
 async fn attempt_wire(
     plan: &Context,
     attempt: &Attempt,
@@ -295,12 +307,8 @@ async fn attempt_wire(
             .await?
         }
     };
-    let result = runtime
-        .scope_tasks(
-            plan.registry
-                .scope_server_pins(attempt.servers.clone(), operation),
-        )
-        .await;
+    let result =
+        pinned_operation(&runtime, &plan.registry, attempt.servers.clone(), operation).await;
     let mut outcome = AttemptOutcome::completed(result, deadline, &cancel);
     drop(runtime);
     // Never cancel this owner boundary: close must drain every factory/driver

@@ -12,7 +12,7 @@ use serde_json::Value;
 // Derived from api-standardize e6b0dbab5599689d965bc18a71be67c809d99d0f via
 // doona contract/api-standardize/openapi.yaml, with local extensions including
 // read_only_reason and geodata cron schedules.
-// Local fixture SHA-256: 5b34bc8838b25a1396f95a7510153785085ef569b96882eb552c813a9640700c.
+// Local fixture SHA-256: a0741ee15e75a9201478280da10d6be05a6379a1a78e580f3a3adc35abd708dd.
 const CONTRACT: &str = include_str!("../fixtures/native_api_openapi.yaml");
 const CONTRACT_URL: &str = "https://contract.honk.invalid/openapi.json";
 
@@ -628,6 +628,100 @@ async fn include_in_request_and_entry_precondition_match_the_http_contract() {
         std::fs::read_to_string(dir.path().join("extra.dae")).unwrap(),
         "# extra\n"
     );
+    daemon.kill().await.unwrap();
+}
+
+#[tokio::test]
+async fn exit_ip_admission_discovery_and_block_match_the_wire_contract() {
+    use serde_json::json;
+    let ConfigDaemon {
+        mut daemon,
+        addr,
+        client,
+        dir: _dir,
+        ..
+    } = config_daemon().await;
+    let base = format!("http://{addr}");
+    let path = "/api/v1/x-honk/exit-ip";
+    let request = || {
+        client
+            .post(format!("{base}{path}"))
+            .bearer_auth(super::SECRET)
+    };
+    let discovery = client
+        .get(format!("{base}/api"))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert!(discovery.pointer("/links/x-honk/exit_ip").is_none());
+    let discovery = client
+        .get(format!("{base}/api"))
+        .bearer_auth(super::SECRET)
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(discovery["links"]["x-honk"]["exit_ip"], path);
+    let capabilities = client
+        .get(format!("{base}/api/v1/capabilities"))
+        .bearer_auth(super::SECRET)
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(
+        capabilities["resources"]["x-honk"]["exit_ip"]["limits"]["max_active"],
+        4
+    );
+    let target = json!({"type":"node","node_id":honk_config::config::BLOCK_NODE_ID});
+    assert_eq!(request().body("{}").send().await.unwrap().status(), 415);
+    for input in [
+        json!({"target":target,"url":"http://invalid"}),
+        json!({"target":{"type":"node","node_id":"id","host":"invalid"}}),
+    ] {
+        assert_eq!(request().json(&input).send().await.unwrap().status(), 400);
+    }
+    assert_eq!(
+        client
+            .post(format!("{base}{path}?x=1"))
+            .bearer_auth(super::SECRET)
+            .json(&json!({"target":target}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+    for unknown in [
+        json!({"type":"node","node_id":"missing"}),
+        json!({"type":"group","group_id":"missing"}),
+    ] {
+        assert_eq!(
+            request()
+                .json(&json!({"target":unknown}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            404
+        );
+    }
+    let reply = request()
+        .json(&json!({"target":target,"ip_version":"ipv4"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reply.status(), 200);
+    let row = reply.json::<Value>().await.unwrap();
+    assert_eq!(row["ipv4"]["error"], "target_blocked");
+    assert!(row["ipv6"].is_null());
     daemon.kill().await.unwrap();
 }
 

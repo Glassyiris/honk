@@ -565,6 +565,17 @@ pub(super) fn routes() -> Router<Arc<NativeState>> {
             ),
         )
         .route(
+            super::exit_ip::PATH,
+            resource(
+                post(
+                    |State(state): App, Extension(id): Id, request: Request| async move {
+                        respond(super::exit_ip::serve(state, request, &id).await, id)
+                    },
+                ),
+                &["POST"],
+            ),
+        )
+        .route(
             "/api/v1/probes",
             resource(
                 post(

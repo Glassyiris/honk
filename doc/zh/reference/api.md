@@ -418,7 +418,7 @@ Score 的 `previous_leaf_node_id` 和 `previous_member_id` 分开记录：仅有
 
 `Node.stream_transport` 是可选、可为 null 的字符串，反映已接受的 Trojan/VMess/VLESS 配置：`tcp`、`ws`、`grpc` 或 `xhttp`，包括 `splithttp` 别名。无法识别或不适用时，honk 返回 null。这个字段表示配置的传输方式，不表示协商结果或健康状态。
 
-`protocol` 和 TCP/UDP 健康传输字段的含义不变。`stream_transport` 不暴露凭据、主机名、路径、额外选项或链接。本地 OpenAPI 文件扩展了 doona 契约，其 SHA-256 为 `5b34bc8838b25a1396f95a7510153785085ef569b96882eb552c813a9640700c`。
+`protocol` 和 TCP/UDP 健康传输字段的含义不变。`stream_transport` 不暴露凭据、主机名、路径、额外选项或链接。本地 OpenAPI 文件扩展了 doona 契约，其 SHA-256 为 `a0741ee15e75a9201478280da10d6be05a6379a1a78e580f3a3adc35abd708dd`。
 
 这个固定版本不代表已发布的前端版本。
 
@@ -891,6 +891,14 @@ JSON 转义会让修订比源文件本身更大。单个修订的 JSON 超过 16
 2. 停止 honk。
 3. 执行 `mv <data_dir>/state <data_dir>/state.bad`，移走整个目录，确保 `honk.db-wal` 与主文件一起移动。
 4. 以 `--store db -c exported.dae` 启动。
+
+### 出口 IP
+
+`POST /api/v1/x-honk/exit-ip` 只接受 JSON，不接受查询参数：`{"target":{"type":"node","node_id":"…"},"ip_version":"auto"}`。查询组时改用 `{"type":"group","group_id":"…"}`。内外层均拒绝未知字段。已获准的 Live 发现响应和 `capabilities.resources["x-honk"].exit_ip` 公布此端点，Recovery 不提供。
+
+`ipv4`、`ipv6` 只查指定地址族。默认 `auto` 先查 IPv4，失败且未超时或取消才查 IPv6；`both` 在同一个 8 秒 I/O 期限内查询两族。HTTP 200 返回 `observed_at`、`target`、`ip_version`、`ipv4` 和 `ipv6`。未查询的地址族为 null；每个已查询行含 `ip`、本族实际末跳 `resolved_node_id`、固定 `target` URL、可空的静态 `error` 和真实首跳 `socket_error`。允许部分成功；冷启动时有歧义或负载均衡未固定时不猜出口。响应不含原始正文或错误文本。
+
+此显式请求会向 Cloudflare 的 `https://1.1.1.1/cdn-cgi/trace` 或 `https://[2606:4700:4700::1111]/cdn-cgi/trace` 披露出口 IP。客户端验证证书的 IP SAN，不跟随重定向，响应正文上限为 4096 字节。查询不推进选择或写入健康数据；各跳使用临时会话，WireGuard 共享控制平面的隧道注册表，查询不会关闭生产隧道。Standby 不自动查询。未知 ID 返回 404；4 个名额已满、正在排空或引擎不可用时返回 503。限速为每分钟 30 次，超限返回 429 及 `Retry-After`。
 
 ### 有界探测
 

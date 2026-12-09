@@ -69,6 +69,8 @@ struct Life {
 }
 struct Inner {
     life: Mutex<Life>,
+    // Orders start, stop and terminal close while an exit-IP drain runs outside `life`.
+    capture_transition: Mutex<()>,
     main: tokio::runtime::Handle,
     live: parking_lot::RwLock<Option<Router>>,
     tracker: Arc<crate::connection_tracker::ConnectionTracker>,
@@ -116,15 +118,20 @@ fn invalid() -> ApiError {
 }
 impl Inner {
     async fn close(&self) -> anyhow::Result<()> {
+        let _transition = self.capture_transition.lock().await;
         let mut life = self.life.lock().await;
         self.tunnel.state.send_replace(TunnelState::Idle);
         self.live.write().take();
-        let result = match std::mem::replace(&mut life.mode, Mode::Closed) {
+        let mode = std::mem::replace(&mut life.mode, Mode::Closed);
+        let logging = life.logging.take();
+        let lease = life.lease.take();
+        drop(life);
+        let result = match mode {
             Mode::Live(l) => l.shutdown().await,
             _ => Ok(()),
         };
-        life.logging.take();
-        life.lease.take();
+        drop(logging);
+        drop(lease);
         result
     }
     async fn route(self: Arc<Self>, request: Request) -> Response {
@@ -327,6 +334,7 @@ impl EmbeddedEngine {
         };
         Ok(Self {
             inner: Arc::new(Inner {
+                capture_transition: Mutex::new(()),
                 life: Mutex::new(Life {
                     mode,
                     logging: Some(logging),
@@ -354,9 +362,10 @@ impl EmbeddedEngine {
                     return unavailable().into_response();
                 };
                 let main = inner.main.clone();
-                main.spawn(inner.route(request))
-                    .await
-                    .unwrap_or_else(|_| unavailable().into_response())
+                let cancel_on_drop = request.uri().path() == native_api::exit_ip::PATH;
+                let job = main.spawn(inner.route(request));
+                let _cancel = cancel_on_drop.then(|| CancelRequest(job.abort_handle()));
+                job.await.unwrap_or_else(|_| unavailable().into_response())
             }
         })
     }
@@ -377,6 +386,7 @@ impl EmbeddedEngine {
         self.inner
             .main
             .spawn(async move {
+                let _transition = inner.capture_transition.lock().await;
                 match &mut inner.life.lock().await.mode {
                     Mode::Live(l) => l.start(cfg, inner.tunnel.clone()).await,
                     Mode::Recovery(_, e) => Err(e.clone()),
@@ -391,12 +401,20 @@ impl EmbeddedEngine {
         self.inner
             .main
             .spawn(async move {
+                let _transition = inner.capture_transition.lock().await;
+                let state = match &inner.life.lock().await.mode {
+                    Mode::Live(l) => Arc::clone(&l.state),
+                    Mode::Recovery(..) | Mode::Closed => return Ok(()),
+                };
+                state.observation.exit_ip.cancel_and_drain().await;
                 let mut life = inner.life.lock().await;
                 inner.tunnel.state.send_replace(TunnelState::Idle);
-                match &mut life.mode {
-                    Mode::Live(l) => l.stop().await,
-                    Mode::Recovery(..) | Mode::Closed => Ok(()),
-                }
+                let Mode::Live(live) = &mut life.mode else {
+                    unreachable!("capture transition holds the live owner")
+                };
+                let result = live.stop().await;
+                state.observation.exit_ip.resume();
+                result
             })
             .await?
     }
@@ -463,6 +481,13 @@ impl EmbeddedEngine {
             .main
             .spawn(async move { inner.close().await })
             .await?
+    }
+}
+
+struct CancelRequest(tokio::task::AbortHandle);
+impl Drop for CancelRequest {
+    fn drop(&mut self) {
+        self.0.abort();
     }
 }
 

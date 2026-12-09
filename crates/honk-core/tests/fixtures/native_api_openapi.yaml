@@ -7125,6 +7125,43 @@ paths:
         '422': {$ref: '#/components/responses/Unprocessable'}
         '429': {$ref: '#/components/responses/RateLimited'}
         '503': {$ref: '#/components/responses/Unavailable'}
+  /api/v1/x-honk/exit-ip:
+    post:
+      operationId: queryHonkExitIp
+      summary: Observe the public IP of an isolated TCP egress to a fixed HTTPS trace peer
+      tags: [Runtime]
+      x-permission: control
+      security: [{bearerAuth: []}, {}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [target]
+              properties:
+                target: {$ref: '#/components/schemas/ProbeTarget'}
+                ip_version: {$ref: '#/components/schemas/HonkExitIpVersion'}
+      responses:
+        '200':
+          description: Per-family observations, including failed and partially successful queries
+          headers:
+            Cache-Control: {$ref: '#/components/headers/NoStore'}
+            X-Content-Type-Options: {$ref: '#/components/headers/NoSniff'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/HonkExitIpResult'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+        '415': {$ref: '#/components/responses/UnsupportedMediaType'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '503':
+          $ref: '#/components/responses/Unavailable'
+          description: service_unavailable; not ready, draining or four queries already active
   /api/v1/x-honk/runtime/mode:
     get:
       operationId: getHonkRuntimeMode
@@ -8051,6 +8088,7 @@ components:
         - precondition_required
         - rate_limited
         - temporarily_unavailable
+        - service_unavailable
         - setup_required
         - setup_already_completed
         - invalid_credentials
@@ -8160,6 +8198,7 @@ components:
                 - dns_upstreams
                 - runtime_usage
                 - runtime_mode
+                - exit_ip
               properties:
                 config_export:
                   const: /api/v1/x-honk/config/export
@@ -8183,6 +8222,8 @@ components:
                   const: /api/v1/x-honk/runtime/usage
                 runtime_mode:
                   const: /api/v1/x-honk/runtime/mode
+                exit_ip:
+                  const: /api/v1/x-honk/exit-ip
             version:
               type: string
               const: /api/v1/version
@@ -8467,6 +8508,7 @@ components:
                 - dns_upstreams
                 - runtime_usage
                 - runtime_mode
+                - exit_ip
               properties:
                 config_export:
                   $ref: '#/components/schemas/AvailableResource'
@@ -8517,6 +8559,14 @@ components:
                   properties:
                     available: {type: boolean, description: A runtime mode owner is installed.}
                     writable: {type: boolean, description: The running engine can currently accept a mode write.}
+                exit_ip:
+                  type: object
+                  required: [available, targets, ip_versions, limits]
+                  properties:
+                    available: {type: boolean}
+                    targets: {const: [node, group]}
+                    ip_versions: {const: [auto, ipv4, ipv6, both]}
+                    limits: {const: {max_active: 4, timeout_ms: 8000, max_response_bytes: 4096, per_principal_requests_per_minute: 30, global_requests_per_minute: 30}}
             config:
               type: object
               required:
@@ -13716,6 +13766,42 @@ components:
       type: string
       description: '`*` or a comma-separated list of entity tags, strong or weak (W/ prefix), as RFC 9110 §8.8.3 and §13.1.1 define. An entity tag contains no space, tab or inner double quote. Empty list elements are ignored, as §5.6.1.2 requires of recipients.'
       pattern: ^(\*|((W/)?"[!#-~\u0080-\u00ff]*")?([ \t]*,[ \t]*((W/)?"[!#-~\u0080-\u00ff]*")?)*)$
+    HonkExitIpVersion:
+      type: string
+      enum: [auto, ipv4, ipv6, both]
+      default: auto
+    HonkExitIpRow:
+      type: object
+      additionalProperties: false
+      required: [ip, resolved_node_id, target, error, socket_error]
+      properties:
+        ip: {oneOf: [{$ref: '#/components/schemas/IpAddress'}, {type: 'null'}]}
+        resolved_node_id: {type: [string, 'null'], format: uuid}
+        target: {type: string, format: uri}
+        error:
+          enum: [null, target_ambiguous, target_blocked, protocol_unsupported, timeout, cancelled, local_refusal, dial_failed, tls_failed, http_failed, http_status_rejected, redirect_rejected, response_too_large, invalid_trace]
+        socket_error: {oneOf: [{$ref: '#/components/schemas/HonkSocketError'}, {type: 'null'}]}
+      if: {properties: {error: {type: 'null'}}}
+      then: {properties: {ip: {type: string}, socket_error: {type: 'null'}}}
+      else: {properties: {ip: {type: 'null'}}}
+    HonkExitIpResult:
+      type: object
+      additionalProperties: false
+      required: [observed_at, target, ip_version, ipv4, ipv6]
+      properties:
+        observed_at: {$ref: '#/components/schemas/Timestamp'}
+        target: {$ref: '#/components/schemas/ProbeTarget'}
+        ip_version: {$ref: '#/components/schemas/HonkExitIpVersion'}
+        ipv4:
+          oneOf:
+            - {type: 'null'}
+            - $ref: '#/components/schemas/HonkExitIpRow'
+              properties: {ip: {format: ipv4}, target: {const: 'https://1.1.1.1/cdn-cgi/trace'}}
+        ipv6:
+          oneOf:
+            - {type: 'null'}
+            - $ref: '#/components/schemas/HonkExitIpRow'
+              properties: {ip: {format: ipv6}, target: {const: 'https://[2606:4700:4700::1111]/cdn-cgi/trace'}}
     HonkSocketError:
       type: object
       additionalProperties: false

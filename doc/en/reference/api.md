@@ -433,7 +433,7 @@ When `resources.groups.can_create` is true, `POST /groups` accepts `name`, `poli
 
 `Node.stream_transport` is an optional nullable string projected from accepted Trojan, VMess or VLESS configuration. Its values are `tcp`, `ws`, `grpc` or `xhttp`, and `splithttp` is accepted as an alias for `xhttp`. honk returns null when the value is unrecognized or inapplicable. The field describes configured transport, not negotiation or health.
 
-`protocol` and the TCP and UDP health transports keep their existing meanings. `stream_transport` exposes no credentials, host, path, extra options or link. The local OpenAPI fixture extends the doona contract; its SHA-256 is `5b34bc8838b25a1396f95a7510153785085ef569b96882eb552c813a9640700c`.
+`protocol` and the TCP and UDP health transports keep their existing meanings. `stream_transport` exposes no credentials, host, path, extra options or link. The local OpenAPI fixture extends the doona contract; its SHA-256 is `a0741ee15e75a9201478280da10d6be05a6379a1a78e580f3a3adc35abd708dd`.
 
 The fixture pin does not identify a published frontend release.
 
@@ -948,6 +948,14 @@ To recover from a damaged database:
 2. Stop honk.
 3. Move the whole directory aside with `mv <data_dir>/state <data_dir>/state.bad`, keeping `honk.db-wal` with the main file.
 4. Start with `--store db -c exported.dae`.
+
+### Exit IP
+
+`POST /api/v1/x-honk/exit-ip` accepts JSON, no query parameters: `{"target":{"type":"node","node_id":"…"},"ip_version":"auto"}`. For a group, use `{"type":"group","group_id":"…"}`. No other fields are accepted. The admitted Live discovery link and `capabilities.resources["x-honk"].exit_ip` describe this operation; Recovery does not offer it.
+
+`ipv4` and `ipv6` query only that family. `auto` (default) tries IPv4 first, then IPv6 only after failure and while time remains. `both` queries both under one 8-second I/O deadline. HTTP 200 returns `observed_at`, `target`, `ip_version`, `ipv4`, and `ipv6`. An unqueried family is null. Each queried row has `ip`, `resolved_node_id` (the terminal hop for that family), the fixed `target` URL, a nullable static `error`, and a nullable first-hop `socket_error`. Partial success is reported; cold ambiguous choices and unpinned load balancing do not fall back. The response never contains the peer's body or raw errors.
+
+This explicit query reveals the egress IP to Cloudflare at `https://1.1.1.1/cdn-cgi/trace` or `https://[2606:4700:4700::1111]/cdn-cgi/trace`. The client verifies the IP SAN, refuses redirects and accepts at most 4096 response bytes. It neither advances group selection nor writes probe health. Hop sessions are private; WireGuard uses the plane's shared tunnel registry and a query never shuts down a production tunnel. No background query runs in Standby. Unknown IDs return 404; four active queries, a draining epoch or an unavailable engine return 503. The rate limit is 30 requests per minute (429 with `Retry-After`).
 
 ### Bounded probes
 

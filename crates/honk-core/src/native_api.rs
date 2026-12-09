@@ -9,6 +9,7 @@ mod connections;
 mod datapath;
 pub(crate) mod dns;
 pub(crate) mod events;
+pub(crate) mod exit_ip;
 pub(crate) mod flows;
 pub(crate) mod geodata;
 mod groups;
@@ -920,7 +921,10 @@ mod tests {
     }
 
     pub(super) async fn state() -> Arc<NativeState> {
-        let mut config = Config::default();
+        configured_state(Config::default()).await
+    }
+
+    pub(super) async fn configured_state(mut config: Config) -> Arc<NativeState> {
         config.global.nfqueue_enable = false;
         config.experimental.native_api.enabled = true;
         config.experimental.native_api.allow_anonymous_loopback = true;

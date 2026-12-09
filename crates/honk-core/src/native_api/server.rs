@@ -465,6 +465,7 @@ async fn supervise(
     if let Some(auth) = &state.auth {
         auth.close();
     }
+    observation.exit_ip.shutdown().await;
     let _ = probes_stop.send(true);
     if probes_running {
         let _ = probes.await;

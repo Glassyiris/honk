@@ -33,7 +33,13 @@ enum RouteHops {
 impl RouteRuntime {
     /// `None` when any hop is missing from `nodes`.
     fn build(route: &Route, nodes: &HashMap<uuid::Uuid, Arc<NodeRuntime>>) -> Option<Self> {
-        let get = |id: &uuid::Uuid| nodes.get(id).cloned();
+        Self::with_hops(route, |id| nodes.get(id).cloned())
+    }
+
+    pub(super) fn with_hops(
+        route: &Route,
+        get: impl Fn(&uuid::Uuid) -> Option<Arc<NodeRuntime>>,
+    ) -> Option<Self> {
         let hops = match route.hops() {
             [a, b] => RouteHops::Two([get(a)?, get(b)?]),
             [a, b, c] => RouteHops::Three([get(a)?, get(b)?, get(c)?]),

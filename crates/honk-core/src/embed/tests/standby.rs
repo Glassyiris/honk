@@ -366,6 +366,15 @@ fn recovery_validates_without_inventing_a_live_diff() {
     rt.handle().block_on(async {
         assert_eq!(rt.engine().state().await, "recovery");
         let r = rt.engine().api_router();
+        for (method, path) in [
+            (Method::POST, crate::native_api::exit_ip::PATH),
+            (Method::GET, "/api"),
+            (Method::GET, "/api/v1/capabilities"),
+        ] {
+            let (status, body) = send(&r, method, path, None, None).await;
+            assert!(!status.is_success());
+            assert!(!body.to_string().contains("exit_ip"));
+        }
         let result = ok(
             &r,
             Method::POST,

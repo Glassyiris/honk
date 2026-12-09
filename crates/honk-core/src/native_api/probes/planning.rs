@@ -525,6 +525,13 @@ fn missing_entry() -> ApiError {
     )
 }
 
+pub(in crate::native_api) async fn physical_server_pins(
+    dns: &PinnedNameResolver,
+    entry: &Node,
+) -> Result<Option<PinnedServers>, ApiError> {
+    resolve_servers(dns, &mut ResolvedHosts::default(), entry).await
+}
+
 async fn resolve_servers(
     dns: &PinnedNameResolver,
     resolved: &mut ResolvedHosts,
