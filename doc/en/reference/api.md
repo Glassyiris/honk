@@ -433,7 +433,7 @@ When `resources.groups.can_create` is true, `POST /groups` accepts `name`, `poli
 
 `Node.stream_transport` is an optional nullable string projected from accepted Trojan, VMess or VLESS configuration. Its values are `tcp`, `ws`, `grpc` or `xhttp`, and `splithttp` is accepted as an alias for `xhttp`. honk returns null when the value is unrecognized or inapplicable. The field describes configured transport, not negotiation or health.
 
-`protocol` and the TCP and UDP health transports keep their existing meanings. `stream_transport` exposes no credentials, host, path, extra options or link. The local OpenAPI fixture extends the doona contract; its SHA-256 is `cfa64a13fded623d97d850054c386797b4821b16d2c284e0e34420bf17fba81f`.
+`protocol` and the TCP and UDP health transports keep their existing meanings. `stream_transport` exposes no credentials, host, path, extra options or link. The local OpenAPI fixture extends the doona contract; its SHA-256 is `5b34bc8838b25a1396f95a7510153785085ef569b96882eb552c813a9640700c`.
 
 The fixture pin does not identify a published frontend release.
 
@@ -483,6 +483,10 @@ A health row is a completed, qualified observation from the producer. It is not 
 A health row has `transport` (`tcp`, `udp`), `purpose` (`data`, `dns`), `ip_version` (`ipv4`, `ipv6`), `warmth` (`cold`, `warm`, `unknown`), `measurement` (`tcp_connect`, `http_headers`, `dns_round_trip`, `quic_handshake`, `mixed`), `sample_source: "probe"`, `state` (`healthy`, `unavailable`), nullable `latency_ms`, `moving_avg_ms` and `avg10_ms`, `observed_at` and nullable `error`. Group rows add `member_id`, `resolved_leaf_node_id`, and null `sorting_latency_ms` and `ranking`.
 
 Only `GET /api/v1/nodes/{node_id}` adds `health[].history`: up to ten successful probes for that health key, oldest first, each with `observed_at` and `latency_ms`. Failures do not enter or clear this history. Node lists and group responses omit it.
+
+Node and group health rows report `stability` after the first completed round. `window` is 10; `attempts` counts retained rounds and `successes` counts healthy rounds among them. `jitter_ms` is the absolute RTT difference between the two latest successes in that window, or null if there are fewer than two. A window of failures still reports zero successes. Duplicate or older timestamps do not advance it. Switching the measured leaf or replacing a custom group row starts a new window.
+
+Trying several HTTP addresses counts once per family for a node, or once per custom group check. A network warm-up failure has `error: "warm_failed"`; a UDP dial failure carries the intended DNS or QUIC measurement with null latency. Cancellation and local refusal produce no failure sample.
 
 Node rows carry two averages per measurement key. Only successful native probes update them. A restart clears them.
 

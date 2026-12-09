@@ -343,6 +343,38 @@ fn score_counters_sum_both_networks_without_losing_full_width() {
 }
 
 #[test]
+fn stability_survives_failure_without_exposing_healthy_only_averages() {
+    use honk_outbound::alive::{HealthMeasurement, ProbeDomain};
+    let alive = AliveDialerSet::new();
+    alive.enable_health_history();
+    let node = honk_config::config::DIRECT_NODE_ID;
+    let ticket = alive.probe_ticket(node);
+    for (i, latency) in [None, Some(750), None, Some(3000), None]
+        .into_iter()
+        .enumerate()
+    {
+        let sample = HealthObservation::probe(
+            ProbeDomain::Tcp,
+            HealthMeasurement::HttpHeaders,
+            IpVersion::V4,
+            latency.map(Duration::from_micros),
+            SystemTime::UNIX_EPOCH + Duration::from_secs(i as u64),
+        );
+        assert!(alive.complete_probe(&ticket, None, sample));
+        let rows = node_health(&alive, node, false);
+        let row = &rows[0];
+        assert_eq!(row["stability"]["attempts"], i + 1);
+        assert_eq!(row["stability"]["successes"], [0, 1, 1, 2, 2][i]);
+        assert_eq!(
+            row["stability"]["jitter_ms"],
+            if i < 3 { Value::Null } else { json!(2.25) }
+        );
+        assert_eq!(row["moving_avg_ms"].is_null(), latency.is_none());
+        assert_eq!(row["avg10_ms"].is_null(), latency.is_none());
+    }
+}
+
+#[test]
 fn group_health_falls_back_by_member_and_full_measurement_key() {
     use honk_outbound::alive::{
         GroupProbeContext, HealthMeasurement, HealthPurpose, HealthState, HealthTransport,
@@ -409,9 +441,39 @@ fn group_health_falls_back_by_member_and_full_measurement_key() {
     for sample in global {
         assert!(alive.complete_probe(&ticket, None, sample));
     }
+    assert!(
+        health(tcp, HealthAverages::default())
+            .get("stability")
+            .is_none()
+    );
+    let snapshot = node_snapshot(
+        &config,
+        &manager,
+        &identity,
+        &alive,
+        None,
+        &RequestId("test".into()),
+        &ListenerSecrets::empty(),
+    )
+    .unwrap();
+    let listed = snapshot
+        .nodes
+        .iter()
+        .map(|row| serde_json::from_str::<Value>(row).unwrap())
+        .find(|row| row["id"] == node.id.to_string())
+        .unwrap();
     let detailed = node_health(&alive, node.id, true);
     assert!(detailed.iter().all(|row| row["history"]
         == json!([{"latency_ms":12.0,"observed_at":timestamp(tcp.observed_at)}])));
+    for (compact, detail) in listed["health"].as_array().unwrap().iter().zip(&detailed) {
+        assert_eq!(
+            compact["stability"],
+            json!({"window":10,"attempts":1,"successes":1,"jitter_ms":null})
+        );
+        assert_eq!(compact["stability"], detail["stability"]);
+        assert!(compact.get("history").is_none());
+    }
+    assert_eq!(listed["health"].as_array().unwrap().len(), detailed.len());
     assert!(
         node_health(&alive, node.id, false)
             .iter()
@@ -448,6 +510,10 @@ fn group_health_falls_back_by_member_and_full_measurement_key() {
             && (row["measurement"] == "http_headers"
                 || row["transport"] == "udp" && row["purpose"] == "dns");
         assert_eq!(row["state"], if scoped { "unavailable" } else { "healthy" });
+        assert_eq!(
+            row["stability"],
+            json!({"window":10,"attempts":1,"successes":u8::from(!scoped),"jitter_ms":null})
+        );
         assert_eq!(
             row["latency_ms"],
             if scoped { Value::Null } else { json!(12.0) }

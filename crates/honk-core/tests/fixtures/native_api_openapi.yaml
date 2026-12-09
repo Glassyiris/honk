@@ -10545,6 +10545,33 @@ components:
             - number
             - 'null'
           minimum: 0
+        stability:
+          type: object
+          additionalProperties: false
+          required: [window, attempts, successes, jitter_ms]
+          properties:
+            window:
+              const: 10
+            attempts:
+              type: integer
+              minimum: 1
+              maximum: 10
+            successes:
+              type: integer
+              minimum: 0
+              maximum: 10
+            jitter_ms:
+              type: [number, 'null']
+              minimum: 0
+          if:
+            properties:
+              successes: { maximum: 1 }
+          then:
+            properties:
+              jitter_ms: { type: 'null' }
+          else:
+            properties:
+              jitter_ms: { type: number }
         observed_at:
           $ref: '#/components/schemas/Timestamp'
         error:

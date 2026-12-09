@@ -113,7 +113,7 @@ fn millis(duration: Option<std::time::Duration>) -> Option<f64> {
 }
 
 fn health(observation: HealthObservation, averages: HealthAverages) -> Value {
-    json!({
+    let mut row = json!({
         "transport": observation.transport,
         "purpose": observation.purpose,
         "ip_version": crate::observe::flows::producer::ip_family(observation.ip_version),
@@ -126,7 +126,13 @@ fn health(observation: HealthObservation, averages: HealthAverages) -> Value {
         "avg10_ms": millis(averages.avg10),
         "observed_at": timestamp(observation.observed_at),
         "error": observation.error,
-    })
+    });
+    let stability = averages.stability;
+    if stability.attempts != 0 {
+        row["stability"] = json!({ "window": HealthAverages::WINDOW, "attempts": stability.attempts,
+            "successes": stability.successes, "jitter_ms": millis(stability.jitter) });
+    }
+    row
 }
 
 #[derive(serde::Serialize)]
@@ -342,14 +348,18 @@ fn node_snapshot(
             }
         }
     }
-    for node in nodes {
+    let reports = alive.health_samples_batch(nodes.iter().map(|node| node.id));
+    for (node, samples) in nodes.into_iter().zip(reports) {
         let mut group_ids = membership.remove(&node.id).unwrap_or_default();
         group_ids.sort_unstable();
         group_ids.dedup();
         let value = node_row(
             node,
             config,
-            node_health(alive, node.id, false),
+            samples
+                .into_iter()
+                .map(|(sample, averages)| health(sample, averages))
+                .collect(),
             group_ids,
             secrets,
         );
@@ -537,7 +547,10 @@ fn group_health(
                 sample.member_id.to_string(),
                 sample.node_id,
                 sample.observation,
-                HealthAverages::default(),
+                HealthAverages {
+                    stability: sample.stability(),
+                    ..Default::default()
+                },
             )
         })
         .collect();

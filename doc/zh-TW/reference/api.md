@@ -416,7 +416,7 @@ flow 清單接受 `network/state/connection_id/detail/limit/cursor`。最多保�
 
 `Node.stream_transport` 是可選、可為 null 的字串，反映已接受的 Trojan/VMess/VLESS 設定：`tcp`、`ws`、`grpc` 或 `xhttp`，包括 `splithttp` 別名。無法識別或不適用時，honk 回傳 null。這個欄位表示設定中的傳輸方式，不表示協商結果或健康狀態。
 
-`protocol` 與 TCP/UDP 健康傳輸欄位的意義不變。`stream_transport` 不揭露憑證、主機名稱、路徑、額外選項或連結。本機 OpenAPI 檔案擴充了 doona 契約，其 SHA-256 為 `cfa64a13fded623d97d850054c386797b4821b16d2c284e0e34420bf17fba81f`。
+`protocol` 與 TCP/UDP 健康傳輸欄位的意義不變。`stream_transport` 不揭露憑證、主機名稱、路徑、額外選項或連結。本機 OpenAPI 檔案擴充了 doona 契約，其 SHA-256 為 `5b34bc8838b25a1396f95a7510153785085ef569b96882eb552c813a9640700c`。
 
 這個固定版本不代表已發行的前端版本。
 
@@ -457,6 +457,10 @@ warning。
 健康列含 `transport`（`tcp`、`udp`）、`purpose`（`data`、`dns`）、`ip_version`（`ipv4`、`ipv6`）、`warmth`（`cold`、`warm`、`unknown`）、`measurement`（`tcp_connect`、`http_headers`、`dns_round_trip`、`quic_handshake`、`mixed`）、`sample_source: "probe"`、`state`（`healthy`、`unavailable`）、可空的 `latency_ms`、`moving_avg_ms` 與 `avg10_ms`、`observed_at` 以及可空的 `error`。群組健康列另含 `member_id`、`resolved_leaf_node_id`，以及為 `null` 的 `sorting_latency_ms` 與 `ranking`。
 
 僅 `GET /api/v1/nodes/{node_id}` 回傳 `health[].history`：每個健康狀態鍵最多保留最近 10 次成功探測，依舊到新列出 `observed_at` 與 `latency_ms`。失敗不會寫入或清除紀錄。節點清單與群組回應不含此欄位。
+
+節點與群組的健康列從第一輪完成後開始回傳 `stability`。`window` 固定為 10，`attempts` 是視窗內已完成的輪數，`successes` 是其中的成功輪數。`jitter_ms` 是視窗內最近兩次成功 RTT 差值的絕對值，不足兩次時為 null。即使全部失敗，仍回報零次成功。相同或更早的時間戳記不推進視窗。自訂群組探測改用另一個葉節點或替換紀錄時重新計數。
+
+HTTP 嘗試多個位址時，節點依位址族每輪計一次，自訂群組檢查每輪計一次。網路預熱失敗回報 `error: "warm_failed"`；UDP 撥號失敗依選定的 DNS 或 QUIC 測量類型回報，延遲為 null。取消與本機拒絕不產生失敗樣本。
 
 原始 TCP、HTTP 回應 header、DNS 交換與 QUIC 握手測量會保留實際的目標位址族與完成時間。節點列還帶每個測量維度的兩個平均值；它們只累計成功的原生探測，重啟後歸零：
 
