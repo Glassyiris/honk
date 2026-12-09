@@ -45,11 +45,14 @@ async fn send(
     } else {
         Body::empty()
     };
-    let res = router
-        .clone()
-        .oneshot(req.body(body).unwrap())
-        .await
-        .unwrap();
+    call(router, req.body(body).unwrap()).await
+}
+
+async fn call(router: &Router, request: HttpRequest<Body>) -> (StatusCode, Value) {
+    decode(router.clone().oneshot(request).await.unwrap()).await
+}
+
+async fn decode(res: Response) -> (StatusCode, Value) {
     let s = res.status();
     let b = to_bytes(res.into_body(), 1 << 20).await.unwrap();
     (
@@ -595,6 +598,103 @@ fn corrupt_head_recovers_without_reimport() {
                 .iter()
                 .all(|r| r.get("restored_from") == Some(&Value::Null))
         );
+        let store = match &e.inner.life.lock().await.mode {
+            Mode::Recovery(store, _) => store.clone(),
+            _ => panic!("expected recovery"),
+        };
+        let activate = |n| HttpRequest::post(format!("{REVS}/{n}/activate"));
+        for request in [
+            activate(99).header("idempotency-key", ""),
+            activate(99)
+                .header("idempotency-key", "a")
+                .header("idempotency-key", "b"),
+            activate(99).header(
+                "idempotency-key",
+                axum::http::HeaderValue::from_bytes(&[0xff]).unwrap(),
+            ),
+        ] {
+            let (status, body) = call(&r, request.body(Body::empty()).unwrap()).await;
+            assert_eq!(
+                (status, &body["error"]["code"]),
+                (StatusCode::BAD_REQUEST, &json!("invalid_request"))
+            );
+        }
+        for (n, code, status) in [
+            (99, "resource_not_found", StatusCode::NOT_FOUND),
+            (
+                2,
+                "temporarily_unavailable",
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
+        ] {
+            let (actual, body) = call(&r, activate(n).body(Body::empty()).unwrap()).await;
+            assert_eq!((actual, &body["error"]["code"]), (status, &json!(code)));
+        }
+        let (_, files) = store.revision_detail(1).unwrap().unwrap();
+        for (doc, code) in [
+            (
+                files[0]
+                    .content
+                    .replace("nfqueue_enable: false", "nfqueue_enable: true"),
+                "unsupported-embedded-tun-setting",
+            ),
+            (
+                "global { nfqueue_enable: 'secret-sentinel' }".to_owned(),
+                "invalid-config-value",
+            ),
+        ] {
+            let mut files = files.clone();
+            files[0].sha256 = crate::configuration::digest(doc.as_bytes());
+            files[0].content = doc;
+            let bytes = files.iter().map(|s| s.content.len()).sum::<usize>();
+            let sources = serde_json::to_string(&files).unwrap();
+            store
+                .state()
+                .strict()
+                .execute(
+                    "UPDATE revision SET sources=?1,content_sha256=?2,bytes=?3 WHERE number=2",
+                    rusqlite::params![
+                        sources,
+                        crate::configuration::digest(sources.as_bytes()),
+                        i64::try_from(bytes).unwrap()
+                    ],
+                )
+                .unwrap();
+            let (status, body) = call(&r, activate(2).body(Body::empty()).unwrap()).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+            assert_eq!(body["error"]["code"], "unsupported_value");
+            let diagnostics = body["error"]["details"]["diagnostics"].as_array().unwrap();
+            let mut errors = diagnostics.iter().filter(|row| row["level"] == "error");
+            let row = errors.next().unwrap();
+            assert_eq!(row["source_id"], "source-1");
+            assert_eq!(row["code"], code, "{body}");
+            if code == "invalid-config-value" {
+                assert_eq!(row["line"], 1);
+            }
+            assert!(
+                errors.next().is_none(),
+                "duplicated terminal diagnostic: {body}"
+            );
+            assert!(!body.to_string().contains("secret-sentinel"));
+        }
+        store
+            .state()
+            .strict()
+            .execute(
+                "INSERT OR REPLACE INTO subscription_settings (id, record) VALUES (1,'invalid')",
+                [],
+            )
+            .unwrap();
+        let (status, body) = call(&r, activate(1).body(Body::empty()).unwrap()).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert_eq!(body["error"]["code"], "temporarily_unavailable");
+        assert_eq!(e.state().await, "recovery");
+        assert_eq!(store.head(), Ok(Some(2)));
+        store
+            .state()
+            .strict()
+            .execute("DELETE FROM subscription_settings", [])
+            .unwrap();
         assert_eq!(
             send(&r, Method::GET, "/api/v1/groups", None, None).await.0,
             StatusCode::SERVICE_UNAVAILABLE
@@ -610,11 +710,28 @@ fn corrupt_head_recovers_without_reimport() {
         let (cfg, mut peer) = pair(Protect::new());
         assert!(e.start_tunnel(cfg).await.is_err());
         assert_eq!(peer.read(&mut [0; 1]).unwrap(), 0);
-        terminal(
-            &r,
-            ok(&r, Method::POST, &format!("{REVS}/1/activate"), None).await,
-        )
-        .await;
+        let request = || {
+            activate(1)
+                .header("idempotency-key", "restore")
+                .body(Body::empty())
+                .unwrap()
+        };
+        let lock = e.inner.life.lock().await;
+        let mut first = std::pin::pin!(e.inner.clone().route(request()));
+        let mut second = std::pin::pin!(e.inner.clone().route(request()));
+        assert!(futures::poll!(&mut first).is_pending());
+        assert!(futures::poll!(&mut second).is_pending());
+        drop(lock);
+        let (first, second) = tokio::join!(first, second);
+        let (status, first) = decode(first).await;
+        let (replayed, second) = decode(second).await;
+        assert_eq!(
+            (status, replayed),
+            (StatusCode::ACCEPTED, StatusCode::ACCEPTED)
+        );
+        assert!(first["operation_id"].is_string());
+        assert_eq!(first["operation_id"], second["operation_id"]);
+        terminal(&r, first).await;
         assert_eq!(e.state().await, "standby");
         assert_eq!(
             ok(

@@ -114,14 +114,6 @@ fn invalid() -> ApiError {
         None,
     )
 }
-fn admission() -> ApiError {
-    ApiError::new(
-        StatusCode::UNPROCESSABLE_ENTITY,
-        ErrorCode::UnsupportedValue,
-        "Revision failed embedded admission",
-        None,
-    )
-}
 impl Inner {
     async fn close(&self) -> anyhow::Result<()> {
         let mut life = self.life.lock().await;
@@ -157,10 +149,15 @@ async fn recovery(
 ) -> Result<Response, ApiError> {
     let inner = inner.upgrade().ok_or_else(unavailable)?;
     let mut life = inner.life.lock().await;
-    let Mode::Recovery(store, _) = &life.mode else {
-        return Err(unavailable());
+    let store = match &life.mode {
+        Mode::Recovery(store, _) => store.clone(),
+        Mode::Live(live) => {
+            let router = live.router.clone();
+            drop(life);
+            return Ok(router.oneshot(request).await.unwrap());
+        }
+        Mode::Closed => return Err(unavailable()),
     };
-    let store = store.clone();
     if request.uri().query().is_some() {
         return Err(invalid());
     }
@@ -197,6 +194,7 @@ async fn recovery(
             };
             let key =
                 native_api::config::request_header(&request, "idempotency-key")?.map(str::to_owned);
+            native_api::operations::validate_idempotency_key(key.as_deref())?;
             if axum::body::HttpBody::size_hint(request.body()).upper() != Some(0) {
                 native_api::config::json_type(&request)?;
             }
@@ -205,19 +203,20 @@ async fn recovery(
             let dir = life.options.data_dir.clone();
             let db = store.clone();
             let (startup, notices, expected) =
-                tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
-                    let expected = db.head()?;
+                tokio::task::spawn_blocking(move || -> Result<_, ApiError> {
+                    let expected = db.head().map_err(|_| unavailable())?;
                     let mut notices = vec![];
                     let startup =
-                        DatabaseStartup::embedded_revision(&db, number, &dir, &mut notices)?;
+                        DatabaseStartup::embedded_revision(&db, number, &dir, &mut notices)
+                            .map_err(|e| native_api::config::revision_error(e, &notices))?
+                            .ok_or_else(native_api::config::not_found)?;
                     Ok((startup, notices, expected))
                 })
                 .await
-                .map_err(|_| unavailable())?
-                .map_err(|_| admission())?;
+                .map_err(|_| unavailable())??;
             let live = Live::new(startup, notices, &life.options, inner.tracker.clone())
                 .await
-                .map_err(|_| admission())?;
+                .map_err(|_| unavailable())?;
             let operation = live.state.observation.operations.clone();
             let reservation = match operation.reserve(
                 "control",

@@ -225,7 +225,8 @@ impl DatabaseStartup {
         }
         let error = match head {
             Some(n) => match Self::embedded_revision(&store, n, data_dir, diagnostics) {
-                Ok(ready) => return Ok(EmbeddedStartup::Ready(Box::new(ready))),
+                Ok(Some(ready)) => return Ok(EmbeddedStartup::Ready(Box::new(ready))),
+                Ok(None) => anyhow!("active configuration revision does not exist"),
                 Err(e) => e,
             },
             None => anyhow!("configuration database has no active revision"),
@@ -233,7 +234,10 @@ impl DatabaseStartup {
         for row in rows {
             if Some(row.number) != head
                 && !row.sources.is_empty()
-                && Self::embedded_revision(&store, row.number, data_dir, &mut Vec::new()).is_ok()
+                && matches!(
+                    Self::embedded_revision(&store, row.number, data_dir, &mut Vec::new()),
+                    Ok(Some(_))
+                )
             {
                 return Ok(EmbeddedStartup::Recovery(
                     store,
@@ -250,23 +254,42 @@ impl DatabaseStartup {
         number: i64,
         data_dir: &Path,
         diagnostics: &mut Vec<DetailedDiagnostic>,
-    ) -> anyhow::Result<Self> {
-        let loaded = store
-            .load_revision(number, diagnostics)?
-            .ok_or(StoreError::Invalid)?;
+    ) -> anyhow::Result<Option<Self>> {
+        let Some(loaded) = store.load_revision(number, diagnostics)? else {
+            return Ok(None);
+        };
         let profile = AdmissionProfile::EmbeddedBareTun;
         let config =
             profile.admit_operator(loaded.config, loaded.sources[0].source.clone(), diagnostics)?;
-        same_data_dir(&config, data_dir, profile)?;
-        no_clash_api(&config)?;
+        let source = &loaded.sources[0].source;
+        same_data_dir(&config, data_dir, profile).map_err(|_| {
+            DetailedConfigError::new(
+                honk_config::error::ErrorCategory::Validation,
+                "invalid-config-value",
+                source.clone(),
+                honk_config::diagnostic::SettingPath::new("global").field("data_dir"),
+                "The configuration data directory differs from the embedded data directory",
+            )
+        })?;
+        no_clash_api(&config).map_err(|_| {
+            DetailedConfigError::new(
+                honk_config::error::ErrorCategory::Validation,
+                "invalid-config-value",
+                source.clone(),
+                honk_config::diagnostic::SettingPath::new("experimental")
+                    .field("clash_api")
+                    .field("external_controller"),
+                "Database mode runs without the Clash API",
+            )
+        })?;
         Self::check_embedded_sources(&config, &loaded.sources, data_dir, diagnostics)?;
-        Ok(Self {
+        Ok(Some(Self {
             store: store.clone(),
             config,
             sources: SourceUpdate::new(loaded.sources, Vec::new(), None),
             import: None,
             head: Some(number),
-        })
+        }))
     }
 
     #[cfg(all(feature = "embedded", packet_datapath))]

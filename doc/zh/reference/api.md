@@ -416,7 +416,7 @@ Score 的 `previous_leaf_node_id` 和 `previous_member_id` 分开记录：仅有
 
 `Node.stream_transport` 是可选、可为 null 的字符串，反映已接受的 Trojan/VMess/VLESS 配置：`tcp`、`ws`、`grpc` 或 `xhttp`，包括 `splithttp` 别名。无法识别或不适用时，honk 返回 null。这个字段表示配置的传输方式，不表示协商结果或健康状态。
 
-`protocol` 和 TCP/UDP 健康传输字段的含义不变。`stream_transport` 不暴露凭据、主机名、路径、额外选项或链接。本地 OpenAPI 文件扩展了 doona 契约，其 SHA-256 为 `ffaae4d8d10b3bb9979dc08cd5889123ef9328bd7748aebb9e7c810f680235b2`。
+`protocol` 和 TCP/UDP 健康传输字段的含义不变。`stream_transport` 不暴露凭据、主机名、路径、额外选项或链接。本地 OpenAPI 文件扩展了 doona 契约，其 SHA-256 为 `8a9086b6203730a681b49aed52141ff7fd6b4ecbb92ee94ba13e869c8b5e9f64`。
 
 这个固定版本不代表已发布的前端版本。
 
@@ -498,6 +498,8 @@ GET 不会推进 URLTest、轮询或 Score 状态。`icon` 返回通过配置校
 `If-Match` 的列表和多个 header 字段行按合并处理。弱标签永远不匹配；`*` 匹配已存在的组。条件不匹配时返回 412。
 
 如果检测到并发源或依赖变化、但条件仍然匹配，返回 409。
+
+多源替换若在修改文件后中断，会返回 `503 temporarily_unavailable`，`error.details` 为 `stage: "partial_replace", written: true, committed: false`，不带 `Retry-After`。请先检查文件再重试。
 
 操作对象里 `op`、`path`、`from`、`value` 以外的成员一律忽略。请求体错误（400、413）先于过期的 `If-Match`（412）上报。`add`、`replace`、`remove`、`test`、`copy`、`move` 都限于下面这些路径：
 
@@ -855,12 +857,14 @@ JSON 转义会让修订比源文件本身更大。单个修订的 JSON 超过 16
 - `GET /config/revisions` 用于数据库模式，返回 `{active, max_revisions, revisions:[{revision, parent, restored_from, name, created_at, principal, origin, content_sha256, bytes, sources:[{path, sha256}]}]}`，从新到旧排列，不含正文。`active` 和各行来自同一个数据库快照。`parent` 是上一个生效修订，`restored_from` 是恢复时选中的历史修订。各自的目标被清理后，相应字段变为 `null`；旧记录与普通写入没有恢复来源。
 - `GET /config/revisions/{number}` 在该修订的元数据上增加 `files:[{path,parent,sha256,content}]`。文件的 `parent` 是父文件从 0 开始的索引，主文件为 `null`。响应遮蔽监听密钥。`PATCH` 接受 `{"name":"备份"}` 或 `{"name":null}`。名称长 1–128 个字符，不含控制字符。成功返回更新后的元数据，修订号与 head 保持不变。
 - `POST /config/revisions/{n}/activate` 用于数据库模式，要求可写。它接受空正文或 `{}`，`Idempotency-Key` 可选。它会校验并激活修订 `n`，再记录成 origin 为 `activate` 的新修订。`store.recorded` 为 true 时，激活当前修订不会产生变更。未知的 `n` 返回 `404 resource_not_found`。
+  嵌入式 Recovery 会拒绝空值、重复或非文本的 `Idempotency-Key`（400）。配置准入失败返回 `422 unsupported_value`；`error.details.diagnostics[].code` 可为 `unsupported-embedded-tun-setting`，写入配置源时也可能遇到。存储或运行期故障返回 503，仍处于 Recovery，活动修订不变。
 - `PATCH /providers/{provider_id}` 编辑主源 HTTP(S) 订阅，至少提交 `name`、`user_agent`、`route`、`update_interval`（秒）或 `cache` 中的一项。`user_agent:null` 恢复配置的默认值；`route:null` 移除下载路由覆盖，恢复继承 `assets.route`。拉取身份改变可能更换 provider ID，并清空节点或从缓存恢复。以 `200 {provider,nodes_cleared}` 响应中的 `provider.id` 和 `nodes_cleared` 为准。改名保留其他源中的 `subtag(...)` 引用原文。
 - `GET /dns/stats` 返回 `{counter_since,observed_at,counters}`。这 27 个十进制字符串统计当前原生 API 实例创建以来整个进程的 DNS 事件，不依赖 DNS 日志，配置重载不清零。
 - `GET /runtime/usage` 读取状态数据库保留 90 天的 UTC 小时流量桶。`granularity` 为 `hour` 或 `day`（默认）。按日查询时，按小时桶起点在 `tz_offset_minutes`（−840 至 840，默认 0）下的日期归并整桶。每项含 `bucket_start`、`date`（按小时时为 `null`），以及十进制字符串 `upload_bytes`、`download_bytes`。无可用存储时返回 `404 capability_not_supported`。未启动 `NativeServer` 的嵌入端需定时调用 `sample_usage_now()`，关闭时等待 `flush_usage()` 完成。
   `connections` 以十进制字符串表示用户态出站连接的登记次数，包括零字节连接，按采样时刻归入 UTC 小时桶，并非连接的精确开始时间。升级到 v5 前的旧桶以 `0` 兼容，不表示当时确实没有连接。
 - `GET /nodes/{node_id}/share-link` 为可无损表示的单跳代理节点返回 `{link}`。内置节点、链式节点或明文 Trojan 等无法无损往返的配置返回 `422 unsupported_value`。显示名会遮蔽监听密钥。若链接仍包含受保护的监听密钥，返回 `403 permission_denied`。
 - `POST /api/v1/x-honk/nodes/preview` 接受 `{text}`（整个 JSON 最多 64 KiB，最多 1,024 个物理行）。空行不产生结果。`importable` 含原行号、安全名称、协议和警告代码；`skipped` 只含行号和错误代码。兼容性警告仍计入可导入行数。每行最多保留 8 个警告，每次最多 128 个；有省略时 `warnings_truncated` 为真。不安全的名称替换为“协议-行号”。预览不联网、不写配置，只读、Standby 和 Recovery 模式也可使用。
+  `skipped[].code` 的终态码为 `config-parse`、`unknown-protocol`、`invalid-config-value`、`removed-vless-mode`、`unsupported-vless-parameter`、`duplicate-vless-parameter`、`unsupported-wireguard-peers`。`legacy-*` 警告属于可导入的行。
 - `GET` 和 `PUT /runtime/mode` 读写当前模式及目标。[模式与数据面生命周期](#连接关闭模式与数据面生命周期)
 
 文件模式下，import 和修订路由返回 `404 capability_not_supported`。
@@ -1091,6 +1095,8 @@ action 是 `upstream` 或 `requery` 时，`upstream` 是引擎实际使用的小
 只有真的失败、且没有可用节点时，状态才是 `error`；保留了旧节点或缓存节点时是 `stale`。订阅条目还带 `download`，也就是由 `download_detour` 决定的拉取路由，结构和 geodata 路由相同：`route` 为 `routing`、`direct` 或 `group`，`group_id` 是该组在 `GET /groups` 里的 ID，其他路由或组已不存在时为 `null`。内联条目的 `download` 为 `null`。没有文件 provider 这种类型。
 
 拉取失败时，`last_error.code` 为 `fetch_failed`。订阅的下载路由暂时没有可用节点时为 `route_unavailable`，见[订阅参考](./subscription.md#拉取持久化与恢复)。已分类的 `fetch_failed` 错误会用 `details` 给出失败阶段 `stage`，例如 `connection_failed`、`download_timeout`、`tls_failed`、`parse_failed`，以及选中的节点 `node` 和选中该节点的组 `group_id`。无效 URL、重定向之类没分类的失败返回 `details: null`。直连下载、选中节点之前就失败，以及解析失败到无法保留下载归属时，`node` 为 null；没有组归属，或对应的组已经不在目录里时，`group_id` 为 null。配置校验拒绝发布时，例如节点和静态节点重复，`last_error.code` 为 `publication_rejected`，诊断代码写在 `details.diagnostic_code` 里，例如 `duplicate-node-id`。
+
+`Provider.last_error.details.socket_error` 是可选的首跳物理套接字证据，仅保存在内存中，重启后不保留。
 
 发布被拒时，刷新操作返回同样的 `details.diagnostic_code`。拉取失败且有首跳物理套接字证据时，操作错误详情包含 `stage` 和 `socket_error`，不含 `node`、`group_id`、URL 或原始错误。路由归属见订阅的 `last_error`。列表的 `limit` 默认 100，范围 1–1000；快照上限是 8 份、30 秒、4 MiB，容量不足时返回 `503 snapshot_unavailable`，带 `Retry-After`。游标无法识别时返回 `410 snapshot_expired`；可识别但过滤器或 `limit` 不同的游标返回 `400 invalid_request`。
 

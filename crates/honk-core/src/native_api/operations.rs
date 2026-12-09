@@ -219,6 +219,18 @@ impl Drop for Reservation {
     }
 }
 
+pub(crate) fn validate_idempotency_key(key: Option<&str>) -> Result<(), ApiError> {
+    if key == Some("") {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            ErrorCode::InvalidRequest,
+            "Idempotency-Key must not be empty.",
+            None,
+        ));
+    }
+    Ok(())
+}
+
 impl OperationStore {
     pub(crate) fn new(instance_id: String, events: Arc<EventHub>) -> Self {
         Self {
@@ -259,14 +271,7 @@ impl OperationStore {
         body: &[u8],
         kind: OperationKind,
     ) -> Result<Reservation, ApiError> {
-        if key == Some("") {
-            return Err(ApiError::new(
-                StatusCode::BAD_REQUEST,
-                ErrorCode::InvalidRequest,
-                "Idempotency-Key must not be empty.",
-                None,
-            ));
-        }
+        validate_idempotency_key(key)?;
         let replay =
             key.map(|key| Replay::new(&self.instance_id, principal, method, path, key, body));
         let mut state = self.state.lock();

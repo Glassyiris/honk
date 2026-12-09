@@ -12,7 +12,7 @@ use serde_json::Value;
 // Derived from api-standardize e6b0dbab5599689d965bc18a71be67c809d99d0f via
 // doona contract/api-standardize/openapi.yaml, with local extensions including
 // read_only_reason and geodata cron schedules.
-// Local fixture SHA-256: ffaae4d8d10b3bb9979dc08cd5889123ef9328bd7748aebb9e7c810f680235b2.
+// Local fixture SHA-256: 8a9086b6203730a681b49aed52141ff7fd6b4ecbb92ee94ba13e869c8b5e9f64.
 const CONTRACT: &str = include_str!("../fixtures/native_api_openapi.yaml");
 const CONTRACT_URL: &str = "https://contract.honk.invalid/openapi.json";
 
@@ -376,6 +376,53 @@ fn provider_route_requests_match_the_create_and_patch_schemas() {
         patch,
         &serde_json::json!({"route":null}),
     );
+}
+
+#[tokio::test]
+async fn preview_reports_the_terminal_code_for_each_skipped_line() {
+    let app = super::TestApp::new(|_| {}).await;
+    let cases = [
+        ("invalid", "config-parse"),
+        ("unknown://example.test", "unknown-protocol"),
+        (
+            "vless://b831381d-6324-4d53-ad4f-8cda48b30811@example.test:443?mux=off&padding=false",
+            "invalid-config-value",
+        ),
+        (
+            "vless://b831381d-6324-4d53-ad4f-8cda48b30811@example.test:443?vless_mode=",
+            "removed-vless-mode",
+        ),
+        (
+            "vless://b831381d-6324-4d53-ad4f-8cda48b30811@example.test:443?packet-encoding=xudp",
+            "unsupported-vless-parameter",
+        ),
+        (
+            "vless://b831381d-6324-4d53-ad4f-8cda48b30811@example.test:443?packetEncoding=xudp&packetEncoding=xudp",
+            "duplicate-vless-parameter",
+        ),
+        (
+            "wg://example.test:443?peers=two",
+            "unsupported-wireguard-peers",
+        ),
+    ];
+    let text = cases.map(|(line, _)| line).join("\n");
+    let response = app
+        .client
+        .post(app.url("/api/v1/x-honk/nodes/preview"))
+        .bearer_auth(super::SECRET)
+        .json(&serde_json::json!({"text":text}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let value: Value = response.json().await.unwrap();
+    let expected: Vec<_> = cases
+        .iter()
+        .enumerate()
+        .map(|(i, (_, code))| serde_json::json!({"line": i + 1, "code": code}))
+        .collect();
+    assert_eq!(value["skipped"], Value::Array(expected));
+    app.shutdown().await;
 }
 
 struct ConfigDaemon {

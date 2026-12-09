@@ -18,7 +18,7 @@ use crate::control::{ControlCommand, LogFiles, StartupDowngrades};
 use crate::subscription::SubscriptionSupervisorHandle;
 use honk_config::parser::LoadedConfig;
 use tokio::sync::watch;
-use validation::{config_error, not_included};
+use validation::not_included;
 
 pub(crate) struct ConfigCoordinator {
     service: Arc<ConfigService>,

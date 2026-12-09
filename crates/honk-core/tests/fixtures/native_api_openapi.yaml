@@ -1251,7 +1251,7 @@ paths:
         '415':
           $ref: '#/components/responses/UnsupportedMediaType'
         '422':
-          description: Non-entry include_in, nonliteral or indirectly included target, or failed validation (including source-not-included and restart-required); nothing stored
+          description: Invalid include target or failed validation; nothing stored. error.details.diagnostics[].code may be source-not-included, restart-required or unsupported-embedded-tun-setting.
           headers:
             Cache-Control:
               $ref: '#/components/headers/NoStore'
@@ -1580,7 +1580,7 @@ paths:
         '415':
           $ref: '#/components/responses/UnsupportedMediaType'
         '422':
-          description: Full validation found error diagnostics, including restart-required; nothing is stored and no reload starts
+          description: Full validation found error diagnostics, including restart-required or unsupported-embedded-tun-setting in error.details.diagnostics[].code; nothing is stored and no reload starts.
           headers:
             Cache-Control:
               $ref: '#/components/headers/NoStore'
@@ -3831,7 +3831,7 @@ paths:
         '428':
           $ref: '#/components/responses/PreconditionRequired'
         '503':
-          description: A pre-write unavailability may be retried. If source replacement already began, details.written is true and committed is false; inspect the files instead of retrying automatically.
+          description: 'Pre-write unavailability may be retried. A partial multi-source replacement reports details {stage: partial_replace, written: true, committed: false}, without Retry-After. Inspect the files before retrying.'
           headers:
             Cache-Control: {$ref: '#/components/headers/NoStore'}
             X-Content-Type-Options: {$ref: '#/components/headers/NoSniff'}
@@ -7904,7 +7904,7 @@ components:
             required: [line, code]
             properties:
               line: {type: integer, minimum: 1, maximum: 1024}
-              code: {type: string}
+              code: {type: string, enum: [config-parse, unknown-protocol, invalid-config-value, removed-vless-mode, unsupported-vless-parameter, duplicate-vless-parameter, unsupported-wireguard-peers]}
     HonkDnsUpstreams:
       type: object
       required: [generation_id, upstreams]
@@ -9487,7 +9487,7 @@ components:
         code:
           type: string
           minLength: 1
-          description: Engine-defined diagnostic code, independent of the HTTP ErrorCode catalogue.
+          description: Engine-defined diagnostic code, independent of the HTTP ErrorCode catalogue. unsupported-embedded-tun-setting identifies a setting the embedded bare TUN cannot apply.
         message:
           type: string
           minLength: 1
@@ -10755,7 +10755,7 @@ components:
           oneOf:
             - type: 'null'
             - $ref: '#/components/schemas/SafeError'
-          description: The last failure, or null. A subscription fetch whose download route has no usable node yet reports code route_unavailable; other fetch failures report fetch_failed.
+          description: The last failure, or null. An unavailable subscription download route reports route_unavailable; other fetch failures report fetch_failed. Optional details.socket_error is in-memory evidence from the physical first-hop socket and is not retained across restarts.
         download:
           description: The route a subscription's fetches take, with the values of the geodata download route. routing follows the routing rules like user traffic, group always goes through the group in group_id, and direct connects straight to the host. group_id is null for routing and direct and for a group that no longer exists. Null for file and inline providers. Engines that fetch subscriptions only directly omit it.
           oneOf:

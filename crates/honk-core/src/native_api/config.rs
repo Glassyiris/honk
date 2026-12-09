@@ -700,7 +700,7 @@ pub(super) fn denied() -> ApiError {
         None,
     )
 }
-fn not_found() -> ApiError {
+pub(crate) fn not_found() -> ApiError {
     ApiError::new(
         StatusCode::NOT_FOUND,
         ErrorCode::ResourceNotFound,
@@ -867,6 +867,65 @@ struct ValidationRequest {
     mode: String,
     #[serde(default)]
     include_diff: bool,
+}
+
+fn is_limit(error: &honk_config::error::DetailedConfigError) -> bool {
+    matches!(
+        error.diagnostic.code,
+        "config-source-limit"
+            | "config-byte-limit"
+            | "dependency-byte-limit"
+            | "dependency-source-limit"
+    )
+}
+pub(super) fn diagnostics_error(
+    diagnostics: &[DetailedDiagnostic],
+    sources: &[SourceSnapshot],
+    fallback: Option<&str>,
+    accepted_ids: Option<&HashMap<PathBuf, String>>,
+) -> ApiError {
+    let generated = sources
+        .iter()
+        .enumerate()
+        .map(|(index, source)| (source.path.clone(), format!("source-{}", index + 1)))
+        .collect();
+    let ids = accepted_ids.unwrap_or(&generated);
+    ApiError::new(StatusCode::UNPROCESSABLE_ENTITY,ErrorCode::UnsupportedValue,"Configuration validation failed",None)
+        .with_details(json!({"diagnostics":diagnostics.iter().map(|diagnostic|project_diagnostic(diagnostic,sources,ids,fallback)).collect::<Vec<_>>()}))
+}
+pub(super) fn config_error(
+    error: honk_config::error::DetailedConfigError,
+    diagnostics: &[DetailedDiagnostic],
+    sources: &[SourceSnapshot],
+    fallback: Option<&str>,
+    ids: Option<&HashMap<PathBuf, String>>,
+) -> ApiError {
+    if is_limit(&error) {
+        return too_large();
+    }
+    let mut all = diagnostics.to_vec();
+    if !all.iter().any(|row| row == error.diagnostic.as_ref()) {
+        all.push(*error.diagnostic);
+    }
+    diagnostics_error(&all, sources, fallback, ids)
+}
+#[cfg(all(feature = "embedded", packet_datapath))]
+pub(crate) fn revision_error(error: anyhow::Error, diagnostics: &[DetailedDiagnostic]) -> ApiError {
+    match error.downcast::<honk_config::error::DetailedConfigError>() {
+        Ok(error) => {
+            let ids = error
+                .diagnostic
+                .source
+                .sources()
+                .metadata()
+                .into_iter()
+                .enumerate()
+                .filter_map(|(i, source)| Some((source.path?, format!("source-{}", i + 1))))
+                .collect();
+            config_error(error, diagnostics, &[], Some("source-1"), Some(&ids))
+        }
+        Err(_) => unavailable().with_details(json!({"stage":"store"})),
+    }
 }
 
 fn diagnostic_span(

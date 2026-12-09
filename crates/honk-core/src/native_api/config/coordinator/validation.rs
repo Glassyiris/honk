@@ -314,49 +314,9 @@ pub(super) fn restart_diagnostics(
         .collect()
 }
 
-fn is_limit(error: &honk_config::error::DetailedConfigError) -> bool {
-    matches!(
-        error.diagnostic.code,
-        "config-source-limit"
-            | "config-byte-limit"
-            | "dependency-byte-limit"
-            | "dependency-source-limit"
-    )
-}
-pub(super) fn diagnostics_error(
-    diagnostics: &[DetailedDiagnostic],
-    sources: &[SourceSnapshot],
-    fallback: Option<&str>,
-    accepted_ids: Option<&HashMap<PathBuf, String>>,
-) -> ApiError {
-    let generated = sources
-        .iter()
-        .enumerate()
-        .map(|(index, source)| (source.path.clone(), format!("source-{}", index + 1)))
-        .collect();
-    let ids = accepted_ids.unwrap_or(&generated);
-    ApiError::new(StatusCode::UNPROCESSABLE_ENTITY,ErrorCode::UnsupportedValue,"Configuration validation failed",None)
-        .with_details(json!({"diagnostics":diagnostics.iter().map(|diagnostic|project_diagnostic(diagnostic,sources,ids,fallback)).collect::<Vec<_>>()}))
-}
 /// A created path that no include pattern of the candidate loads.
 pub(super) fn not_included(main: &str) -> ApiError {
     ApiError::new(StatusCode::UNPROCESSABLE_ENTITY,ErrorCode::UnsupportedValue,"Configuration validation failed",None)
         .with_details(json!({"diagnostics":[{"level":"error","source_id":main,"line":null,"column":null,"span":null,
             "code":"source-not-included","message":"No include pattern loads this path."}]}))
-}
-pub(super) fn config_error(
-    error: honk_config::error::DetailedConfigError,
-    diagnostics: &[DetailedDiagnostic],
-    sources: &[SourceSnapshot],
-    fallback: Option<&str>,
-    ids: Option<&HashMap<PathBuf, String>>,
-) -> ApiError {
-    if is_limit(&error) {
-        return too_large();
-    }
-    let mut all = diagnostics.to_vec();
-    if !all.iter().any(|row| row == error.diagnostic.as_ref()) {
-        all.push(*error.diagnostic);
-    }
-    diagnostics_error(&all, sources, fallback, ids)
 }

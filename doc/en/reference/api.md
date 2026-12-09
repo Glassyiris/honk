@@ -431,7 +431,7 @@ When `resources.groups.can_create` is true, `POST /groups` accepts `name`, `poli
 
 `Node.stream_transport` is an optional nullable string projected from accepted Trojan, VMess or VLESS configuration. Its values are `tcp`, `ws`, `grpc` or `xhttp`, and `splithttp` is accepted as an alias for `xhttp`. honk returns null when the value is unrecognized or inapplicable. The field describes configured transport, not negotiation or health.
 
-`protocol` and the TCP and UDP health transports keep their existing meanings. `stream_transport` exposes no credentials, host, path, extra options or link. The local OpenAPI fixture extends the doona contract; its SHA-256 is `ffaae4d8d10b3bb9979dc08cd5889123ef9328bd7748aebb9e7c810f680235b2`.
+`protocol` and the TCP and UDP health transports keep their existing meanings. `stream_transport` exposes no credentials, host, path, extra options or link. The local OpenAPI fixture extends the doona contract; its SHA-256 is `8a9086b6203730a681b49aed52141ff7fd6b4ecbb92ee94ba13e869c8b5e9f64`.
 
 The fixture pin does not identify a published frontend release.
 
@@ -524,6 +524,8 @@ Selection errors are `404 resource_not_found` for an unknown group or member. `4
 Lists and multiple header field lines are combined. Weak tags never match. `*` matches the existing group.
 
 A nonmatching condition returns 412. A detected concurrent source or dependency change returns 409 if the condition still matches.
+
+If a multi-source replacement stops after changing a file, the response is `503 temporarily_unavailable` with `stage: "partial_replace", written: true, committed: false` in `error.details` and no `Retry-After`. Inspect the files before retrying.
 
 Operation members other than `op`, `path`, `from` and `value` are ignored. A body error returns 400 or 413 before a stale `If-Match` returns 412. The operations `add`, `replace`, `remove`, `test`, `copy` and `move` must stay within these paths:
 
@@ -912,12 +914,14 @@ Admitted discovery lists these links under `links.x-honk`. All paths here are re
 - `GET /config/revisions` (db mode) returns `{active, max_revisions, revisions:[{revision, parent, restored_from, name, created_at, principal, origin, content_sha256, bytes, sources:[{path, sha256}]}]}`, newest first and without content. `active` and rows share one database snapshot. `parent` is the previous head; `restored_from` is the historical revision selected for an activation. Each link becomes null if its target is pruned. Older revisions and ordinary writes have no recorded restoration source.
 - `GET /config/revisions/{number}` adds `files:[{path,parent,sha256,content}]` to that revision's metadata. `parent` in a file is the zero-based index of its parent file, or null for the main file. Listener secrets are masked in the response. `PATCH` accepts `{"name":"backup"}` or `{"name":null}`. A name is 1–128 characters without control characters. Success returns the updated metadata and keeps the same revision and head.
 - `POST /config/revisions/{n}/activate` (db mode, writable) takes an empty body or `{}` and an optional `Idempotency-Key`. It validates revision `n`, activates it and records it as a new revision with origin `activate`. Activating the active revision is a no-op unless `store.recorded` is false. An unknown `n` returns `404 resource_not_found`.
+  Embedded Recovery rejects an empty, repeated or non-text `Idempotency-Key` with 400. Rejected configurations return `422 unsupported_value`; `error.details.diagnostics[].code` can be `unsupported-embedded-tun-setting`, also on source writes. A storage or runtime failure returns 503 and leaves Recovery and the active revision unchanged.
 - `PATCH /providers/{provider_id}` edits a main-source HTTP(S) subscription. Send at least one of `name`, `user_agent`, `route`, `update_interval` (seconds) or `cache`. `user_agent:null` restores the configured default; `route:null` removes the download override and inherits `assets.route`. A change in fetch identity can change the provider ID and clear or restore cached nodes. Use `provider.id` and `nodes_cleared` from the `200 {provider,nodes_cleared}` response. Renaming leaves `subtag(...)` references as written.
 - `GET /dns/stats` returns `{counter_since,observed_at,counters}`. The 27 decimal-string counters measure process-wide DNS events since this native API instance was created, independently of DNS log recording. A configuration reload does not reset them.
 - `GET /runtime/usage` reads the state db's 90-day hourly UTC byte totals. `granularity` is `hour` or `day` (default). Daily totals group whole UTC hours by their start in `tz_offset_minutes` (−840 to 840, default 0). Each bucket has `bucket_start`, `date` (null for hours), and decimal-string `upload_bytes` and `download_bytes`. Without usage storage the route returns `404 capability_not_supported`. Embedders without `NativeServer` drive `sample_usage_now()` on their timer and await `flush_usage()` at shutdown.
   `connections` is a decimal-string count of userspace outbound guards opened, including zero-byte connections. Counts are assigned to the UTC hour of the sample, not the exact connection start. Pre-v5 buckets start at zero because no count was collected.
 - `GET /nodes/{node_id}/share-link` returns `{link}` for a single-hop proxy node whose settings the link can reproduce. Builtins, chains and lossy encodings such as plaintext Trojan return `422 unsupported_value`. Display names mask listener secrets. A link that still contains a protected listener secret returns `403 permission_denied`.
 - `POST /api/v1/x-honk/nodes/preview` accepts `{text}` (64 KiB of JSON, at most 1,024 physical lines). Blank lines are ignored. `importable` rows contain the original line number, safe name, protocol and warning codes; `skipped` rows contain line and error code. Counts include all nonblank lines; a legacy warning is not a rejection. At most 8 warnings per line and 128 per response are retained; `warnings_truncated` reports omissions. Unsafe names become `protocol-line`. Preview does no network or configuration writes and works in read-only, Standby and Recovery modes.
+  The terminal `skipped[].code` values are `config-parse`, `unknown-protocol`, `invalid-config-value`, `removed-vless-mode`, `unsupported-vless-parameter`, `duplicate-vless-parameter` and `unsupported-wireguard-peers`. `legacy-*` warnings belong to importable rows.
 - `GET` and `PUT /runtime/mode` read and publish the active mode and target. [Mode and datapath lifecycle](#connection-closing-mode-and-datapath-lifecycle)
 
 In file mode, import and the revision routes return `404 capability_not_supported`.
@@ -1188,6 +1192,8 @@ Subscription rows carry `download`, derived from `download_detour` and shaped li
 Inline rows report `download: null`. There is no file-provider kind.
 
 A failed fetch reports `last_error.code` `fetch_failed`. It reports `route_unavailable` when the subscription's download route has no usable node yet. See the [subscription reference](./subscription.md#fetch-persistence-and-recovery). For a classified `fetch_failed` error, `details` gives the failing `stage`, the selected `node`, and its selecting group's `group_id`. Stages include `connection_failed`, `download_timeout`, `tls_failed` and `parse_failed`. Unclassified failures, such as invalid URLs or redirects, have `details: null`. `node` is null for direct downloads, failures before node selection, and parse failures whose download attribution is unavailable. `group_id` is null when attribution has no group, or when that group no longer exists in the catalog. A publication that configuration validation rejects, such as a node that duplicates a static node, reports `publication_rejected` with the diagnostic in `details.diagnostic_code`, for example `duplicate-node-id`.
+
+`Provider.last_error.details.socket_error` is optional, in-memory evidence from a physical first-hop socket; it does not survive a restart.
 
 A rejected publication carries the same `details.diagnostic_code` on the refresh operation. When a fetch fails with evidence from a physical first-hop socket, the operation's error details contain `stage` and `socket_error`; they do not include `node`, `group_id`, the URL or the raw cause. See the provider's `last_error` for route attribution.
 

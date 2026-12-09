@@ -390,14 +390,14 @@ impl DbStore {
         &self,
         number: i64,
         diagnostics: &mut Vec<DetailedDiagnostic>,
-    ) -> Result<Option<LoadedConfig>, StoreError> {
+    ) -> anyhow::Result<Option<LoadedConfig>> {
         let (revision, secrets) = {
             let connection = self.state.strict();
             let Some((root, revision)) = revision(&connection, number)? else {
                 return Ok(None);
             };
             if root != self.root {
-                return Err(StoreError::Invalid);
+                return Err(StoreError::Invalid.into());
             }
             (revision, self.secrets.lock().clone())
         };
@@ -408,7 +408,7 @@ impl DbStore {
             .collect();
         self.load_sources(&sources, &secrets, diagnostics)
             .map(Some)
-            .map_err(|_| StoreError::Invalid)
+            .map_err(Into::into)
     }
 
     #[cfg(all(feature = "embedded", packet_datapath))]
