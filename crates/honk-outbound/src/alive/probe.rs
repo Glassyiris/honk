@@ -381,13 +381,11 @@ impl AliveDialerSet {
 
             let mut family_ok = false;
             let mut family_failed = false;
+            let mut last_failure = None;
             for a in family_addrs {
                 let outcome = prober
                     .probe_http(node_id, *a, &check_url, timeout, cancel.clone())
                     .await;
-                if let Some(observation) = outcome.observation {
-                    self.record_health_observation(node_id, Some(registered), observation);
-                }
                 match outcome.result {
                     HttpProbeResult::Cancelled => {
                         if family_failed {
@@ -402,6 +400,9 @@ impl AliveDialerSet {
                         return any_ok;
                     }
                     HttpProbeResult::WarmSuccess(elapsed) => {
+                        if let Some(sample) = outcome.observation {
+                            self.record_health_observation(node_id, Some(registered), sample);
+                        }
                         tracing::debug!(
                             "HTTP health check succeeded for node '{}' via {} ({}ms)",
                             node_name,
@@ -442,8 +443,12 @@ impl AliveDialerSet {
                         );
                     }
                 }
+                last_failure = outcome.observation.or(last_failure);
             }
             if !family_ok {
+                if let Some(sample) = last_failure.filter(|_| !cancel.is_cancelled()) {
+                    self.record_health_observation(node_id, Some(registered), sample);
+                }
                 self.apply_probe_result(node_id, Some(registered), ProbeDomain::Tcp, ipver, None);
             }
         }
@@ -520,19 +525,22 @@ impl AliveDialerSet {
 
         let mut any_ok = false;
         let mut failed = false;
-        for a in addrs.into_iter().take(3) {
-            let outcome = prober
-                .probe_http(leaf, a, url, timeout, cancel.clone())
-                .await;
-            if let (Some(observation), Some((context, epoch))) = (outcome.observation, native) {
+        let mut last_failure = None;
+        let record = |sample| {
+            if let (Some(sample), Some((context, epoch))) = (sample, native) {
                 self.record_group_health_observation(
                     leaf,
                     registration.as_ref(),
                     context,
                     epoch,
-                    observation,
+                    sample,
                 );
             }
+        };
+        for a in addrs.into_iter().take(3) {
+            let outcome = prober
+                .probe_http(leaf, a, url, timeout, cancel.clone())
+                .await;
             match outcome.result {
                 HttpProbeResult::Cancelled => {
                     if failed {
@@ -541,6 +549,7 @@ impl AliveDialerSet {
                     return any_ok;
                 }
                 HttpProbeResult::WarmSuccess(elapsed) => {
+                    record(outcome.observation);
                     tracing::debug!(
                         "HTTP health check succeeded for member '{}' (leaf '{}') via {} ({}ms, url={})",
                         tag,
@@ -580,8 +589,12 @@ impl AliveDialerSet {
                     );
                 }
             }
+            last_failure = outcome.observation.or(last_failure);
         }
         if !any_ok {
+            if !cancel.is_cancelled() {
+                record(last_failure);
+            }
             tracing::debug!(
                 "Member '{}' (leaf '{}') failed HTTP health check against custom URL '{}'",
                 tag,

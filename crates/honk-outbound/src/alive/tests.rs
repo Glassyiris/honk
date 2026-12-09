@@ -2252,6 +2252,120 @@ async fn native_udp_observations_precede_legacy_family_fanout() {
 }
 
 #[tokio::test]
+async fn multi_address_http_cycle_publishes_only_winner_or_last_failure() {
+    struct TwoAddresses {
+        set: std::sync::Weak<AliveDialerSet>,
+        last: HttpProbeResult,
+    }
+    impl HttpProber for TwoAddresses {
+        fn probe_http(
+            &self,
+            node: Uuid,
+            addr: SocketAddr,
+            _: &str,
+            _: Duration,
+            _: ProbeCancellation,
+        ) -> Pin<Box<dyn Future<Output = HttpProbeOutcome> + Send + 'static>> {
+            let first = addr.ip() == std::net::Ipv4Addr::LOCALHOST;
+            let result = if first {
+                HttpProbeResult::ExchangeFailure("first".into())
+            } else {
+                let set = self.set.upgrade().unwrap();
+                assert!(
+                    set.health_observations(node).is_empty(),
+                    "partial node round"
+                );
+                assert!(
+                    set.group_health_observations(id(3)).is_empty(),
+                    "partial group round"
+                );
+                self.last.clone()
+            };
+            Box::pin(async move {
+                let latency = match &result {
+                    HttpProbeResult::WarmSuccess(ms) => Some(*ms),
+                    HttpProbeResult::Cancelled => return result.into(),
+                    _ => None,
+                };
+                let at = std::time::SystemTime::UNIX_EPOCH
+                    + Duration::from_secs(if first { 1 } else { 2 });
+                HttpProbeOutcome {
+                    result,
+                    observation: Some(HealthObservation::probe(
+                        ProbeDomain::Tcp,
+                        HealthMeasurement::HttpHeaders,
+                        IpVersion::V4,
+                        latency,
+                        at,
+                    )),
+                }
+            })
+        }
+    }
+    for custom in [false, true] {
+        for last in [
+            HttpProbeResult::WarmSuccess(Duration::from_millis(7)),
+            HttpProbeResult::ExchangeFailure("last".into()),
+            HttpProbeResult::Cancelled,
+        ] {
+            let set = Arc::new(AliveDialerSet::new());
+            let node = id(1);
+            set.register_node(node, "node".into(), None);
+            set.enable_health_history();
+            let url = "http://127.0.0.1/,127.0.0.1,127.0.0.2";
+            set.set_http_probe(
+                Arc::new(TwoAddresses {
+                    set: Arc::downgrade(&set),
+                    last: last.clone(),
+                }),
+                url.into(),
+                "HEAD".into(),
+            )
+            .await;
+            let timeout = Duration::from_secs(1);
+            let (ok, samples) = if custom {
+                let context = GroupProbeContext {
+                    group_id: id(3),
+                    member_id: node,
+                };
+                let ok = set
+                    .probe_node_with_url(
+                        "node",
+                        node,
+                        url,
+                        timeout,
+                        Some((context, set.health_epoch().unwrap())),
+                    )
+                    .await;
+                (
+                    ok,
+                    set.group_health_observations(id(3))
+                        .into_iter()
+                        .map(|row| row.observation)
+                        .collect(),
+                )
+            } else {
+                (
+                    set.probe_node(node, timeout).await,
+                    set.health_observations(node),
+                )
+            };
+            assert_eq!(ok, matches!(last, HttpProbeResult::WarmSuccess(_)));
+            if last == HttpProbeResult::Cancelled {
+                assert!(samples.is_empty());
+            } else {
+                assert_eq!(samples.len(), 1);
+                assert_eq!(
+                    samples[0].observed_at,
+                    std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(2)
+                );
+                assert_eq!(samples[0].latency, ok.then_some(Duration::from_millis(7)));
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn native_custom_probe_retains_sampled_leaf_and_rejects_old_config() {
     for reload in [false, true] {
         let set = Arc::new(AliveDialerSet::new());

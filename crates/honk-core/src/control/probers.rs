@@ -40,7 +40,7 @@ fn probe_finish(reporter: &ProbeReporter, outcome: ScoreOutcome) {
     }
 }
 
-fn udp_probe_local_refusal(error: &anyhow::Error) -> bool {
+fn probe_local_refusal(error: &anyhow::Error) -> bool {
     use honk_outbound::proxy::{DialFailureScope, dial_failure_scope};
 
     dial_failure_scope(error.as_ref()) == DialFailureScope::LocalRejection
@@ -48,7 +48,7 @@ fn udp_probe_local_refusal(error: &anyhow::Error) -> bool {
 
 fn finish_udp_probe_error(reporter: &ProbeReporter, error: anyhow::Error) -> Option<anyhow::Error> {
     // Packet refusals are consumed by the existing neutral probe outcome path.
-    if udp_probe_local_refusal(&error) && !honk_outbound::proxy::is_packet_rejection(&error) {
+    if probe_local_refusal(&error) && !honk_outbound::proxy::is_packet_rejection(&error) {
         probe_finish(reporter, ScoreOutcome::Rejected);
         return None;
     }
@@ -402,7 +402,6 @@ impl honk_outbound::alive::UdpProber for ProxyUdpProber {
                     probe_interval,
                 );
                 let start = std::time::Instant::now();
-                let mut measurement = HealthMeasurement::Mixed;
                 let attempt = async {
                     let transport = runtime
                         .scope_tasks(generation.scope_dials(packet.dial_udp_transport_runtime(
@@ -412,7 +411,6 @@ impl honk_outbound::alive::UdpProber for ProxyUdpProber {
                             connect_timeout,
                         )))
                         .await?;
-                    measurement = HealthMeasurement::DnsRoundTrip;
                     let elapsed = crate::dns::forwarder::udp_dns_probe(&*transport).await?;
                     drop(transport);
                     Ok::<ProbeMeasurement, anyhow::Error>(elapsed)
@@ -421,11 +419,11 @@ impl honk_outbound::alive::UdpProber for ProxyUdpProber {
                     .run(tokio::time::timeout_at(dns_deadline, attempt))
                     .await
                 {
-                    if !matches!(&result, Ok(Err(error)) if udp_probe_local_refusal(error)) {
+                    if !matches!(&result, Ok(Err(error)) if probe_local_refusal(error)) {
                         let sample = result.as_ref().ok().and_then(|result| result.as_ref().ok());
                         dns_observation = Some(HealthObservation::probe(
                             ProbeDomain::DnsUdp,
-                            measurement,
+                            HealthMeasurement::DnsRoundTrip,
                             target_family(*dns_target),
                             sample.map(|sample| sample.latency),
                             sample.map_or_else(std::time::SystemTime::now, |sample| {
@@ -543,7 +541,6 @@ async fn score_quic_probe(
     };
     let start = std::time::Instant::now();
     let deadline = tokio::time::Instant::now() + timeout;
-    let mut measurement = HealthMeasurement::Mixed;
     let attempt = async {
         let Some(transport) = cancel
             .run(tokio::time::timeout_at(
@@ -563,7 +560,6 @@ async fn score_quic_probe(
             std::io::Error::new(std::io::ErrorKind::TimedOut, "QUIC probe dial timed out")
         })??;
         let dial_elapsed = start.elapsed();
-        measurement = HealthMeasurement::QuicHandshake;
         honk_outbound::quic::quic_handshake_probe(
             transport,
             target.addr,
@@ -586,11 +582,11 @@ async fn score_quic_probe(
         }
         Err(error) => Err(error),
     };
-    if !matches!(&result, Err(error) if udp_probe_local_refusal(error)) {
+    if !matches!(&result, Err(error) if probe_local_refusal(error)) {
         let sample = result.as_ref().ok().map(|(sample, _)| sample);
         *observation = Some(HealthObservation::probe(
             ProbeDomain::DataUdp,
-            measurement,
+            HealthMeasurement::QuicHandshake,
             target_family(target.addr),
             sample.map(|sample| sample.latency),
             sample.map_or_else(std::time::SystemTime::now, |sample| sample.observed_at),

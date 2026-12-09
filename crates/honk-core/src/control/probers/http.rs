@@ -205,14 +205,30 @@ impl honk_outbound::alive::HttpProber for ProxyHttpProber {
                 return honk_outbound::alive::HttpProbeResult::Cancelled.into();
             };
             if let Err(error) = warm {
-                close_ephemeral(ephemeral, &cancel).await;
                 if let Some(rejection) = honk_outbound::proxy::packet_rejection(&error) {
+                    close_ephemeral(ephemeral, &cancel).await;
                     return honk_outbound::alive::HttpProbeResult::LocalRefusal(rejection).into();
                 }
-                return honk_outbound::alive::HttpProbeResult::SetupFailure(format!(
-                    "warm failed: {error:#}"
-                ))
-                .into();
+                let observation =
+                    (entry.warmable.is_some() && !probe_local_refusal(&error)).then(|| {
+                        HealthObservation {
+                            error: Some("warm_failed"),
+                            ..HealthObservation::probe(
+                                ProbeDomain::Tcp,
+                                HealthMeasurement::HttpHeaders,
+                                target_family(addr),
+                                None,
+                                std::time::SystemTime::now(),
+                            )
+                        }
+                    });
+                close_ephemeral(ephemeral, &cancel).await;
+                return honk_outbound::alive::HttpProbeOutcome {
+                    result: honk_outbound::alive::HttpProbeResult::SetupFailure(format!(
+                        "warm failed: {error:#}"
+                    )),
+                    observation,
+                };
             }
 
             let feedback = group_manager
@@ -449,7 +465,7 @@ impl RouteHttpProber for ProxyHttpProber {
         let success = match &result {
             Ok(Some(())) => true,
             Ok(None) => return Ok(()),
-            Err(error) if udp_probe_local_refusal(error) => return Ok(()),
+            Err(error) if probe_local_refusal(error) => return Ok(()),
             Err(_) => false,
         };
         let notifications = {
