@@ -957,6 +957,8 @@ HTTP `cold` 從撥號開始計時，包含適用的目標 TLS 交握，以及一
 
 `POST /dns/query` 要求嚴格的 JSON 請求內容，`Content-Type` 必須是 `application/json`；其他媒體型別回傳 415。
 
+嵌入式 `TunnelConfig.disable_ipv6` 只影響通道用戶端，不影響這個診斷端點。因此，這裡的 AAAA 回應可能與通道內的回應不同。
+
 請求內容上限 4096 位元組，超出回傳 `413 request_too_large`。
 
 | 欄位 | 位置 | 要求或預設值 |

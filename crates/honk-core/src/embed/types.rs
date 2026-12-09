@@ -106,6 +106,8 @@ pub struct TunnelConfig {
     pub mtu: u16,
     pub protector: Arc<dyn honk_outbound::util::SocketProtector>,
     pub fallback_dns: Vec<SocketAddr>,
+    /// If true, answer tunnel clients' AAAA questions with NODATA. Does not disable IPv6 sockets.
+    pub disable_ipv6: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]

@@ -220,6 +220,19 @@ pub(crate) async fn resolve_with_owner(
     let engine = forwarder.engine().await?;
     let parsed = DnsEngine::parse_query(raw_query, ingress)?;
     let qtype = parsed.qtype();
+    #[cfg(all(feature = "embedded", packet_datapath))]
+    if options.suppress_client_aaaa
+        && qtype == 28
+        && !options.node_host
+        && matches!(ingress, IngressProfile::Udp { .. } | IngressProfile::Tcp)
+    {
+        return forwarder.local_outcome_from_wire(
+            engine,
+            &parsed,
+            crate::dns::forwarder::make_empty_response(raw_query, parsed.query()),
+            mode,
+        );
+    }
     if !is_filtered_qtype(qtype, &forwarder.strategy)
         && let Some(hosts) = forwarder.resolve_hosts(engine, &parsed, raw_query, mode)?
     {

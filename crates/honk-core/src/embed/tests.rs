@@ -148,6 +148,7 @@ pub(super) fn pair(p: Arc<Protect>) -> (TunnelConfig, UnixStream) {
             mtu: 1500,
             protector: p,
             fallback_dns: vec![],
+            disable_ipv6: false,
         },
         b.into(),
     )
@@ -182,6 +183,137 @@ async fn traffic(peer: UnixStream) -> UnixStream {
     task.await.unwrap();
     peer
 }
+async fn tun_dns(peer: &UnixStream, name: &str, qtype: u16) -> Vec<u8> {
+    let mut peer = peer.try_clone().unwrap();
+    let request = crate::dns::forwarder::build_dns_query(name, qtype);
+    tokio::task::spawn_blocking(move || {
+        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut buf = [0; 1500];
+        let len = honk_netstack::wire::udp::emit_packet(
+            &mut buf,
+            "192.0.2.7:34211".parse().unwrap(),
+            "198.51.100.53:53".parse().unwrap(),
+            &request,
+        )
+        .unwrap();
+        peer.write_all(&buf[..len]).unwrap();
+        let n = peer.read(&mut buf).unwrap();
+        let ip = honk_netstack::wire::parse_ip(&buf[..n]).unwrap();
+        let udp = &buf[ip.payload];
+        let (from, to, payload) = honk_netstack::wire::udp::parse(udp).unwrap();
+        assert_eq!((from, to), (53, 34211));
+        let reply = &udp[payload];
+        assert_ne!(reply[2] & 0x80, 0);
+        assert_eq!(&reply[12..request.len()], &request[12..]);
+        reply.to_vec()
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn embedded_aaaa_policy_is_owned_by_one_tunnel_epoch() {
+    if crate::test_support::run_exact_in_child(
+        "HONK_EMBED_CHILD",
+        "embed::tests::embedded_aaaa_policy_is_owned_by_one_tunnel_epoch",
+    ) {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let opts = options(dir.path());
+    std::fs::write(dir.path().join("hosts.rules"), "full:dual.test 192.0.2.19 2001:db8::19\nfull:alias.test dual.test\nfull:v6only.test 2001:db8::19\n").unwrap();
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&opts.initial_config)
+        .unwrap();
+    writeln!(
+        file,
+        "dns {{ use_host: 'hosts.rules'\n routing {{ request {{ fallback: reject }} }} }}"
+    )
+    .unwrap();
+    drop(file);
+    let engine = EmbeddedEngine::open(opts).await.unwrap();
+    let router = engine.api_router();
+    let (mut cfg, peer) = pair(Protect::new());
+    cfg.disable_ipv6 = true;
+    cfg.tun_fd = std::fs::File::open("/dev/null").unwrap().into();
+    assert!(matches!(
+        engine.start_tunnel(cfg).await,
+        Err(EmbedStartError::TunnelIo { .. })
+    ));
+    drop(peer);
+    let flag = match &engine.inner.life.lock().await.mode {
+        Mode::Live(live) => live.suppress_client_aaaa.clone(),
+        _ => unreachable!(),
+    };
+    assert!(!flag.load(Ordering::Relaxed));
+    let (mut cfg, peer) = pair(Protect::new());
+    cfg.disable_ipv6 = true;
+    engine.start_tunnel(cfg).await.unwrap();
+    for name in ["dual.test", "alias.test"] {
+        let reply = tun_dns(&peer, name, 28).await;
+        assert_eq!((reply[3] & 15, &reply[6..8]), (0, &[0, 0][..]));
+    }
+    assert!(
+        tun_dns(&peer, "dual.test", 1)
+            .await
+            .ends_with(&[192, 0, 2, 19])
+    );
+    let source = &ok(&router, Method::GET, "/api/v1/config", None).await["sources"][0];
+    let content = source["content"].as_str().unwrap().replace(
+        "fallback: direct",
+        "dip(192.0.2.77) -> block\n fallback: direct",
+    );
+    let (status, op) = send(
+        &router,
+        Method::PUT,
+        &format!("/api/v1/config/sources/{}", source["id"].as_str().unwrap()),
+        Some(json!({"content":content})),
+        source["content_sha256"].as_str(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{op}");
+    terminal(&router, op).await;
+    assert_eq!(&tun_dns(&peer, "dual.test", 28).await[6..8], &[0, 0]);
+    let diagnostic = ok(
+        &router,
+        Method::POST,
+        "/api/v1/dns/query?detail=full",
+        Some(json!({"domain":"v6only.test","type":["AAAA"]})),
+    )
+    .await;
+    assert_eq!(
+        diagnostic["results"][0]["answers"][0]["data"], "2001:db8::19",
+        "{diagnostic}"
+    );
+    engine.stop_tunnel().await.unwrap();
+    drop(peer);
+    let (cfg, peer) = pair(Protect::new());
+    engine.start_tunnel(cfg).await.unwrap();
+    let ip = "2001:db8::19"
+        .parse::<std::net::Ipv6Addr>()
+        .unwrap()
+        .octets();
+    assert!(tun_dns(&peer, "alias.test", 28).await.ends_with(&ip));
+    engine.stop_tunnel().await.unwrap();
+    drop(peer);
+    let (mut cfg, peer) = pair(Protect::new());
+    cfg.disable_ipv6 = true;
+    engine.start_tunnel(cfg).await.unwrap();
+    let mut state = engine.subscribe_tunnel_state();
+    drop(peer);
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        state.wait_for(|s| matches!(s, TunnelState::Failed { .. })),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(!flag.load(Ordering::Relaxed));
+    assert!(engine.stop_tunnel().await.unwrap_err().is::<WorkerExited>());
+    engine.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn dns_log_demand_survives_reload_and_expires_on_the_next_read() {
     if crate::test_support::run_exact_in_child(
@@ -192,33 +324,6 @@ async fn dns_log_demand_survives_reload_and_expires_on_the_next_read() {
     }
     const LOG: &str = "/api/v1/dns/log";
     const SETTINGS: &str = "/api/v1/runtime/settings";
-    async fn query(peer: UnixStream, name: &'static str) -> UnixStream {
-        tokio::task::spawn_blocking(move || {
-            let mut peer = peer;
-            peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-            let request = crate::dns::forwarder::build_dns_query(name, 1);
-            let mut buf = [0; 1500];
-            let len = honk_netstack::wire::udp::emit_packet(
-                &mut buf,
-                "192.0.2.7:34211".parse().unwrap(),
-                "198.51.100.53:53".parse().unwrap(),
-                &request,
-            )
-            .unwrap();
-            peer.write_all(&buf[..len]).unwrap();
-            let n = peer.read(&mut buf).unwrap();
-            let ip = honk_netstack::wire::parse_ip(&buf[..n]).unwrap();
-            let udp = &buf[ip.payload];
-            let (from, to, payload) = honk_netstack::wire::udp::parse(udp).unwrap();
-            assert_eq!((from, to), (53, 34211));
-            let reply = &udp[payload];
-            assert_ne!(reply[2] & 0x80, 0);
-            assert_eq!(&reply[12..], &request[12..]);
-            peer
-        })
-        .await
-        .unwrap()
-    }
     let dir = tempfile::tempdir().unwrap();
     let opts = options(dir.path());
     let mut config = std::fs::OpenOptions::new()
@@ -243,7 +348,7 @@ async fn dns_log_demand_survives_reload_and_expires_on_the_next_read() {
     );
     let (cfg, peer) = pair(Protect::new());
     engine.start_tunnel(cfg).await.unwrap();
-    let peer = query(peer, "before.test").await;
+    assert_eq!(&tun_dns(&peer, "before.test", 1).await[6..8], &[0, 0]);
     ok(
         &router,
         Method::PATCH,
@@ -255,7 +360,7 @@ async fn dns_log_demand_survives_reload_and_expires_on_the_next_read() {
     let recorder = &ok(&router, Method::GET, SETTINGS, None).await["recording"]["dns_log"];
     assert_eq!(recorder["mode"], "auto");
     assert_eq!(recorder["active"], true);
-    let peer = query(peer, "after.test").await;
+    assert_eq!(&tun_dns(&peer, "after.test", 1).await[6..8], &[0, 0]);
     engine.stop_tunnel().await.unwrap();
     drop(peer);
     let page = ok(&router, Method::GET, LOG, None).await;

@@ -116,6 +116,8 @@ pub(crate) struct ResolveOptions {
     /// which may requery through a proxy whose own dial would need this very
     /// lookup, and family preference, which its caller applies itself.
     pub(crate) node_host: bool,
+    #[cfg(all(feature = "embedded", packet_datapath))]
+    pub(crate) suppress_client_aaaa: bool,
 }
 
 impl ResolveOptions {
@@ -128,6 +130,9 @@ impl ResolveOptions {
             },
             forced_upstream: self.forced_upstream.clone(),
             node_host: self.node_host,
+            // A preference lookup inherits the wire profile, not the client's answer policy.
+            #[cfg(all(feature = "embedded", packet_datapath))]
+            suppress_client_aaaa: false,
         }
     }
 }

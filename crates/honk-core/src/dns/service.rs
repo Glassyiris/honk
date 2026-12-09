@@ -22,6 +22,8 @@ pub(crate) use name_resolution::PinnedNameResolver;
 pub struct DnsService {
     backend: Arc<DnsServiceBackend>,
     flush_generation: watch::Sender<u64>,
+    #[cfg(all(feature = "embedded", packet_datapath))]
+    pub(crate) suppress_client_aaaa: Arc<std::sync::atomic::AtomicBool>,
     pub(crate) observer: crate::observe::DnsObserver,
     pub(crate) audit: crate::audit::DnsAudit,
 }
@@ -88,6 +90,8 @@ impl DnsService {
         Self {
             backend: Arc::new(DnsServiceBackend::Standalone(forwarder)),
             flush_generation,
+            #[cfg(all(feature = "embedded", packet_datapath))]
+            suppress_client_aaaa: Arc::default(),
             observer: Default::default(),
             audit: Default::default(),
         }
@@ -98,6 +102,8 @@ impl DnsService {
         Self {
             backend: Arc::new(DnsServiceBackend::Runtime(provider)),
             flush_generation,
+            #[cfg(all(feature = "embedded", packet_datapath))]
+            suppress_client_aaaa: Arc::default(),
             observer: Default::default(),
             audit: Default::default(),
         }
@@ -151,13 +157,20 @@ impl DnsService {
         evidence: Option<&mut crate::dns::outcome::RouteSource>,
     ) -> anyhow::Result<DnsOutcome> {
         let mut operation = self.operation();
+        let options = crate::dns::forwarder::ResolveOptions {
+            #[cfg(all(feature = "embedded", packet_datapath))]
+            suppress_client_aaaa: self
+                .suppress_client_aaaa
+                .load(std::sync::atomic::Ordering::Relaxed),
+            ..Default::default()
+        };
         operation
             .run(
                 runtime.run(std::pin::pin!(runtime.runtime().forwarder().resolve_inner(
                     raw_query,
                     metadata,
                     ingress,
-                    &crate::dns::forwarder::ResolveOptions::default(),
+                    &options,
                     crate::dns::forwarder::ResolveMode::Strict,
                     evidence,
                 ))),

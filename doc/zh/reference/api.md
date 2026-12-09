@@ -963,6 +963,8 @@ HTTP `cold` 从拨号开始计时，包含适用的目标 TLS 握手，以及一
 
 `POST /dns/query` 要求严格的 JSON 请求体，`Content-Type` 必须是 `application/json`；其他媒体类型返回 415。
 
+嵌入式 `TunnelConfig.disable_ipv6` 仅影响隧道客户端，不影响这个诊断接口。因此，此处的 AAAA 应答可以与隧道中的应答不同。
+
 请求体上限 4096 字节，超出返回 `413 request_too_large`。
 
 | 字段 | 位置 | 要求或默认值 |

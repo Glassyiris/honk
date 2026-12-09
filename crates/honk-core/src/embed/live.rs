@@ -43,6 +43,7 @@ pub(super) struct Live {
     pub(super) router: axum::Router,
     fallback: Vec<std::net::SocketAddr>,
     gate: Arc<AtomicBool>,
+    pub(super) suppress_client_aaaa: Arc<AtomicBool>,
     udp_capacity: usize,
     limit: usize,
     store: Arc<crate::native_api::store::DbStore>,
@@ -142,9 +143,8 @@ impl Live {
                 return Err(e);
             }
         };
-        bootstrap::set_node_host_resolver(Some(crate::dns::node_host::resolver(
-            &plane.dns_service(),
-        )));
+        let dns_service = plane.dns_service();
+        bootstrap::set_node_host_resolver(Some(crate::dns::node_host::resolver(&dns_service)));
         subscriptions.route_through(crate::download_route::SharedOutbounds {
             router: plane.traffic_router(),
             config: plane.config_handle(),
@@ -180,6 +180,7 @@ impl Live {
             router,
             commands,
             gate,
+            suppress_client_aaaa: dns_service.suppress_client_aaaa,
             fallback: options.fallback_dns.clone(),
             store: database.store,
             background,
@@ -266,8 +267,9 @@ impl Live {
             );
             let start = Tunnel::start(
                 &mut plane,
-                cfg.tun_fd,
-                cfg.mtu,
+                (cfg.tun_fd, cfg.mtu),
+                cfg.disable_ipv6
+                    .then(|| Arc::clone(&self.suppress_client_aaaa)),
                 self.udp_capacity,
                 self.limit,
                 self.gate.clone(),

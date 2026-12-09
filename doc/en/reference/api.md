@@ -1026,6 +1026,8 @@ The target group still has the 64-member and 256-row limits. To probe larger gro
 
 `POST /dns/query` requires a strict JSON body with `Content-Type: application/json`. Other media types return 415.
 
+Embedded `TunnelConfig.disable_ipv6` affects tunnel clients, not this diagnostic endpoint. An AAAA answer here can therefore differ from the answer received through the tunnel.
+
 The body is limited to 4096 bytes. A larger body returns `413 request_too_large`.
 
 | Field | Location | Requirement or default |

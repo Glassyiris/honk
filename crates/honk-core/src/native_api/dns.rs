@@ -255,6 +255,8 @@ pub(super) async fn query(
             .transpose()
             .map_err(|_| invalid())?,
         node_host: false,
+        #[cfg(all(feature = "embedded", packet_datapath))]
+        suppress_client_aaaa: false,
     };
     state.require_running().map_err(|_| unavailable(id))?;
     state.observation.dns.rate.admit(id)?;

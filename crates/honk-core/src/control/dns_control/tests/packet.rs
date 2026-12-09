@@ -30,6 +30,96 @@ async fn packet_dns_admission_requires_a_registered_nonhost_scope() {
     );
 }
 
+#[cfg(all(feature = "embedded", target_os = "linux"))]
+#[tokio::test]
+async fn embedded_aaaa_withdraws_only_the_client_scopes_ipv6_fact() {
+    use crate::dns::runtime::{
+        DnsRuntime, DnsRuntimeParts, RoutingProjectionSnapshot, RuntimeGeneration,
+    };
+    let query = crate::dns::forwarder::build_dns_query("example.com", 28);
+    let v6: std::net::Ipv6Addr = "2001:db8::17".parse().unwrap();
+    let v4: std::net::IpAddr = [192, 0, 2, 17].into();
+    let mut answer = query.clone();
+    answer[2..4].copy_from_slice(&[0x81, 0x80]);
+    answer[7] = 1;
+    answer.extend_from_slice(&[0xc0, 12, 0, 28, 0, 1, 0, 0, 0, 60, 0, 16]);
+    answer.extend_from_slice(&v6.octets());
+    let (controller, upstream) = test_controller(answer, Duration::ZERO);
+    let router = host_dns_test_router();
+    let snapshot = Arc::new(RoutingProjectionSnapshot::new(1, router.clone()));
+    controller
+        .runtime_provider()
+        .publish(DnsRuntime::new(DnsRuntimeParts {
+            generation: RuntimeGeneration::new(1),
+            forwarder: controller.forwarder(),
+            routing_projection: snapshot.clone(),
+            outbound_runtime: None,
+            transport: Arc::new(NoopRuntimeTransport),
+        }));
+    let projection = controller.routing_projection();
+    let scopes = [ScopeId::allocate().unwrap(), ScopeId::allocate().unwrap()];
+    let budget = honk_netstack::MemoryBudget::new(2 << 20);
+    projection
+        .register_packet_scopes(scopes.into_iter(), &budget)
+        .unwrap();
+    projection
+        .prepare_snapshot_publication()
+        .commit(snapshot.clone(), None);
+    let fact = |scope, ip| {
+        projection
+            .packet_domain_bitmap(scope, ip, &router, 1)
+            .unwrap()
+            .bitmap
+    };
+    for scope in scopes {
+        let admission = controller.try_admit_packet_query(false, scope).unwrap();
+        let ips = [v4];
+        assert!(projection.try_submit(
+            admission.projection_scope,
+            &snapshot,
+            crate::dns::projection::ProjectionObservation::Positive {
+                domain: "example.com",
+                family: honk_outbound::alive::IpVersion::V4,
+                ips: &ips,
+                expires_at: tokio::time::Instant::now() + Duration::from_secs(60),
+                source: crate::dns::outcome::ProjectionSource::Fresh,
+            }
+        ));
+        let result = controller
+            .answer_query(
+                &admission,
+                &query,
+                DnsRequestMeta::EMPTY,
+                IngressProfile::Tcp,
+            )
+            .await;
+        assert!(result.wire().ends_with(&v6.octets()));
+        assert!(fact(scope, v6.into()).is_some());
+        assert!(fact(scope, v4).is_some());
+    }
+    let before = upstream.calls.load(Ordering::Relaxed);
+    controller
+        .dns_service()
+        .suppress_client_aaaa
+        .store(true, Ordering::Relaxed);
+    let admission = controller.try_admit_packet_query(false, scopes[0]).unwrap();
+    let result = controller
+        .answer_query(
+            &admission,
+            &query,
+            DnsRequestMeta::EMPTY,
+            IngressProfile::Tcp,
+        )
+        .await;
+    assert_eq!(&result.wire()[6..8], &[0, 0]);
+    assert!(fact(scopes[0], v6.into()).is_none());
+    assert!(fact(scopes[1], v6.into()).is_some());
+    assert!(scopes.into_iter().all(|scope| fact(scope, v4).is_some()));
+    assert_eq!(upstream.calls.load(Ordering::Relaxed), before);
+    drop(admission);
+    controller.shutdown(Duration::from_secs(1)).await;
+}
+
 #[tokio::test]
 async fn packet_dns_answers_do_not_enter_the_kernel_projection() {
     struct Answers;

@@ -33,6 +33,149 @@ fn qtype_mock(a: Vec<u8>, aaaa: Vec<u8>) -> Arc<QtypeMock> {
     })
 }
 
+#[cfg(all(feature = "embedded", packet_datapath))]
+#[tokio::test]
+async fn embedded_aaaa_answers_precede_cache_and_do_not_change_other_query_purposes() {
+    let upstream = qtype_mock(
+        make_a_response([192, 0, 2, 1], 60),
+        make_aaaa_response(TEST_V6, 60),
+    );
+    let forwarder = DnsForwarder::new(upstream.clone(), test_cache(), test_router());
+    let query = build_dns_query("example.com", 28);
+    let client = ResolveOptions {
+        suppress_client_aaaa: true,
+        ..Default::default()
+    };
+    let resolve = |ingress, options| {
+        forwarder.resolve_inner(
+            &query,
+            DnsRequestMeta::EMPTY,
+            ingress,
+            options,
+            ResolveMode::Strict,
+            None,
+        )
+    };
+    let ordinary = ResolveOptions::default();
+    assert_eq!(
+        resolve(IngressProfile::Tcp, &ordinary)
+            .await
+            .unwrap()
+            .response_class(),
+        ResponseClass::Positive
+    );
+    let before = upstream.call_count.load(Ordering::Relaxed);
+    for ingress in [
+        IngressProfile::Tcp,
+        IngressProfile::Udp {
+            advertised_size: 512,
+        },
+    ] {
+        let answer = resolve(ingress, &client).await.unwrap();
+        assert_eq!(
+            (
+                answer.status(),
+                answer.provenance(),
+                answer.response_class()
+            ),
+            (
+                OutcomeStatus::Accepted,
+                Provenance::Fresh,
+                ResponseClass::Nodata
+            )
+        );
+        assert!(!answer.expiry().is_cacheable());
+        assert!(answer.final_upstream().is_none());
+        assert_eq!(answer.rendered()[3] & 15, 0);
+    }
+    let cached = resolve(IngressProfile::Tcp, &ordinary).await.unwrap();
+    assert!(cached.is_cached());
+    assert_eq!(cached.response_class(), ResponseClass::Positive);
+    assert_eq!(upstream.call_count.load(Ordering::Relaxed), before);
+    let udp = IngressProfile::Udp {
+        advertised_size: 512,
+    };
+    assert_eq!(
+        resolve(udp, &ordinary).await.unwrap().response_class(),
+        ResponseClass::Positive
+    );
+    assert_eq!(upstream.call_count.load(Ordering::Relaxed), before + 1);
+    for ingress in [IngressProfile::Api, IngressProfile::Internal] {
+        assert_eq!(
+            resolve(ingress, &client).await.unwrap().response_class(),
+            ResponseClass::Positive
+        );
+    }
+    let node = ResolveOptions {
+        node_host: true,
+        cache: CacheAccess::Bypass,
+        ..client.clone()
+    };
+    assert_eq!(
+        resolve(IngressProfile::Tcp, &node)
+            .await
+            .unwrap()
+            .response_class(),
+        ResponseClass::Positive
+    );
+    let mut edns = query.clone();
+    edns[10..12].copy_from_slice(&1u16.to_be_bytes());
+    let opt = [0, 0, 41, 4, 208, 0, 0, 0, 0, 0, 0];
+    edns.extend_from_slice(&opt);
+    let answer = forwarder
+        .resolve_inner(
+            &edns,
+            DnsRequestMeta::EMPTY,
+            IngressProfile::Tcp,
+            &client,
+            ResolveMode::Strict,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(answer_count(answer.rendered()), 0);
+    assert_eq!(&answer.rendered()[10..12], &[0, 1]);
+    assert!(answer.rendered().ends_with(&opt));
+    for qtype in [1, 64, 65] {
+        let before = upstream.call_count.load(Ordering::Relaxed);
+        let answer = forwarder
+            .resolve_inner(
+                &build_dns_query("example.com", qtype),
+                DnsRequestMeta::EMPTY,
+                IngressProfile::Tcp,
+                &client,
+                ResolveMode::Strict,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(upstream.call_count.load(Ordering::Relaxed), before + 1);
+        if qtype == 1 {
+            assert_eq!(answer.response_class(), ResponseClass::Positive);
+        }
+    }
+    let preferred = DnsForwarder::new(upstream.clone(), test_cache(), test_router())
+        .with_strategy(DnsStrategy::PreferIpv6);
+    let before = upstream.call_count.load(Ordering::Relaxed);
+    let a = preferred
+        .resolve_inner(
+            &make_a_query(),
+            DnsRequestMeta::EMPTY,
+            IngressProfile::Tcp,
+            &client,
+            ResolveMode::Strict,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        a.response_class(),
+        ResponseClass::Nodata,
+        "PreferIpv6 must still see the real sibling AAAA answer"
+    );
+    assert_eq!(upstream.call_count.load(Ordering::Relaxed), before + 2);
+}
+
 #[tokio::test]
 async fn test_only_strategy_filters_at_request_time() {
     let mock = qtype_mock(

@@ -19,6 +19,7 @@ use tokio::sync::oneshot;
 // socket protection only after joining the autonomous work of this capture.
 struct UnexpectedExit<'a> {
     gate: &'a AtomicBool,
+    suppress_client_aaaa: Option<&'a AtomicBool>,
     events: &'a TunnelEvents,
     epoch: Option<u64>,
     reason: &'static str,
@@ -26,6 +27,9 @@ struct UnexpectedExit<'a> {
 impl Drop for UnexpectedExit<'_> {
     fn drop(&mut self) {
         self.gate.store(false, Ordering::Release);
+        if let Some(policy) = self.suppress_client_aaaa {
+            policy.store(false, Ordering::Relaxed);
+        }
         if let Some(epoch) = self.epoch {
             self.events.state.send_if_modified(|state| {
                 if *state != (TunnelState::Running { epoch }) {
@@ -59,8 +63,8 @@ impl Tunnel {
 
     pub(super) async fn start(
         plane: &mut Option<ControlPlane>,
-        fd: std::os::fd::OwnedFd,
-        mtu: u16,
+        (fd, mtu): (std::os::fd::OwnedFd, u16),
+        suppress_client_aaaa: Option<Arc<AtomicBool>>,
         capacity: usize,
         limit: usize,
         gate: Arc<AtomicBool>,
@@ -98,7 +102,10 @@ impl Tunnel {
         let worker = thread::Builder::new().name("honk-tun-pump".into()).spawn(move || -> anyhow::Result<()> {
             tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async move {
                 let mut pump = TunPump::<false, _, Vec<_>>::from_drivers(fd, mtu, drivers, worker_ep.clone(), id, admission.clone(), &memory)?;
-                let mut unexpected = UnexpectedExit { gate: &admission, events: &events, epoch: None, reason: "tunnel I/O failed" };
+                let mut unexpected = UnexpectedExit { gate: &admission, suppress_client_aaaa: suppress_client_aaaa.as_deref(), events: &events, epoch: None, reason: "tunnel I/O failed" };
+                if let Some(policy) = unexpected.suppress_client_aaaa {
+                    policy.store(true, Ordering::Relaxed);
+                }
                 let _ = armed.send(());
                 let timer = None;
                 tokio::pin!(timer);
