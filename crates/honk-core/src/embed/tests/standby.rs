@@ -240,6 +240,33 @@ async fn watch_retains_fatal_epoch_until_stop_or_shutdown() {
     let dir = tempfile::tempdir().unwrap();
     let engine = EmbeddedEngine::open(options(dir.path())).await.unwrap();
     let mut events = engine.subscribe_tunnel_state();
+    use futures::{FutureExt, StreamExt};
+    let response = engine
+        .api_router()
+        .oneshot(
+            HttpRequest::get("/api/v1/logs?target=honk_core::embed::tunnel")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut logs = response.into_body().into_data_stream();
+    assert!(
+        std::str::from_utf8(&logs.next().await.unwrap().unwrap())
+            .unwrap()
+            .starts_with("event: stream.ready")
+    );
+    macro_rules! assert_epoch_log {
+        ($phase:literal, $reason:expr) => {{
+            let frame = tokio::time::timeout(Duration::from_secs(2), logs.next()).await.unwrap().unwrap().unwrap();
+            let payload = std::str::from_utf8(&frame).unwrap().lines().find_map(|l| l.strip_prefix("data: ")).unwrap();
+            let row: Value = serde_json::from_str(payload).unwrap();
+            assert!(payload.len() < 512);
+            assert_eq!(row["message"], "Embedded tunnel state changed");
+            assert_eq!(row["fields"], json!({"phase":$phase, "reason":$reason}));
+        }};
+    }
     assert_eq!(*events.borrow_and_update(), TunnelState::Idle);
     let (cfg, _peer) = pair(Protect::new());
     engine.start_tunnel(cfg).await.unwrap();
@@ -250,6 +277,9 @@ async fn watch_retains_fatal_epoch_until_stop_or_shutdown() {
     engine.stop_tunnel().await.unwrap();
     events.changed().await.unwrap();
     assert_eq!(*events.borrow_and_update(), TunnelState::Idle);
+    assert_epoch_log!("started", "activated");
+    assert_epoch_log!("stopped", "requested");
+    assert!(logs.next().now_or_never().is_none());
     for epoch in [2, 3, 4] {
         let (cfg, mut peer) = pair(Protect::new());
         if epoch == 4 {
@@ -298,6 +328,16 @@ async fn watch_retains_fatal_epoch_until_stop_or_shutdown() {
             assert!(error.downcast_ref::<WorkerExited>().is_some(), "{error:#}");
         }
         assert_eq!(*events.borrow_and_update(), TunnelState::Idle);
+        assert_epoch_log!("started", "activated");
+        assert_epoch_log!(
+            "failed",
+            if epoch == 4 {
+                "worker_panic"
+            } else {
+                "io_error"
+            }
+        );
+        assert!(logs.next().now_or_never().is_none());
     }
     let (cfg, _peer) = pair(Protect::new());
     engine.start_tunnel(cfg).await.unwrap();
@@ -305,6 +345,7 @@ async fn watch_retains_fatal_epoch_until_stop_or_shutdown() {
         *events.borrow_and_update(),
         TunnelState::Running { epoch: 5 }
     );
+    assert_epoch_log!("started", "activated");
     engine.shutdown().await.unwrap();
     events.changed().await.unwrap();
     assert_eq!(*events.borrow(), TunnelState::Idle);

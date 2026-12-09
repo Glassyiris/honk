@@ -772,6 +772,13 @@ async fn shutdown_cancels_periodic_and_explicit_fetches_without_losing_replay() 
 
 #[tokio::test]
 async fn shutdown_preserves_a_completed_http_failure() {
+    use tracing::instrument::WithSubscriber;
+    if crate::test_support::run_exact_in_child(
+        "HONK_REFRESH_WARN_CHILD",
+        "subscription::supervisor::tests::shutdown_preserves_a_completed_http_failure",
+    ) {
+        return;
+    }
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let subscription = authorized(
         uuid::Uuid::new_v4(),
@@ -807,7 +814,26 @@ async fn shutdown_preserves_a_completed_http_failure() {
         .await
         .unwrap();
     completion.await.unwrap();
-    state.shutdown().await.unwrap();
+    let output = tempfile::NamedTempFile::new().unwrap();
+    let subscriber = tracing_subscriber::fmt()
+        .json()
+        .without_time()
+        .with_writer(Arc::new(output.reopen().unwrap()))
+        .finish();
+    state.shutdown().with_subscriber(subscriber).await.unwrap();
+    let log = std::fs::read_to_string(output.path()).unwrap();
+    let fields = log
+        .lines()
+        .map(|s| serde_json::from_str::<serde_json::Value>(s).unwrap()["fields"].take())
+        .find(|f| f["message"] == "Subscription refresh failed; keeping active nodes")
+        .unwrap();
+    assert_eq!(fields["subscription"], "provider");
+    assert!(
+        fields["cause"].as_str().unwrap().contains("500"),
+        "{fields}"
+    );
+    assert_eq!(fields["stage"], "http_status_rejected");
+    assert_eq!(fields["code"], "fetch_failed");
     assert_eq!(
         state.observations.read()[&id].load.error,
         Some("fetch_failed")

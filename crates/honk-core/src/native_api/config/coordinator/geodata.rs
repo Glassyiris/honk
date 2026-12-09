@@ -118,14 +118,17 @@ impl Worker {
                     && details["stage"]
                         .as_str()
                         .is_some_and(|stage| stage.starts_with("checksum_"));
-                if checksum {
-                    tracing::warn!(
-                        %details,
-                        "geodata update failed; for a mirror that publishes no usable .sha256sum, setting geodata.verify_checksum to false turns the check off"
-                    );
+                let diagnostic_code = if checksum {
+                    "checksum_failed"
                 } else {
-                    tracing::warn!(%details, "geodata update failed");
-                }
+                    "geodata_update_failed"
+                };
+                tracing::warn!(
+                    diagnostic_code,
+                    %details,
+                    hint = checksum.then_some("For a mirror that publishes no usable .sha256sum, setting geodata.verify_checksum to false turns the check off"),
+                    message = "Geodata update failed"
+                );
                 if let Some(sources) = &plan.sources {
                     sources.record(Err((
                         details["stage"]

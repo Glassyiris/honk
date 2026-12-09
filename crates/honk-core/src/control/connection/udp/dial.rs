@@ -353,7 +353,10 @@ impl ControlPlaneHandle {
                         }
                         Err(error) => {
                             #[cfg(feature = "native-api")]
-                            stats.report_socket_error(error.as_ref());
+                            {
+                                crate::native_api::logs::audit_dial_failure("udp", &error);
+                                stats.report_socket_error(error.as_ref());
+                            }
                             #[cfg(feature = "native-api")]
                             if let Some(attempt) = &mut native_attempt {
                                 attempt.tcp_finished(Some(&error), node);

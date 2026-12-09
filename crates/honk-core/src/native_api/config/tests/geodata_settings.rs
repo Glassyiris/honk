@@ -159,6 +159,19 @@ async fn custom_port_override_verifies_and_activates_after_failed_mirrors() {
 
 #[tokio::test]
 async fn a_failed_download_names_its_asset_and_the_rejected_status() {
+    if crate::test_support::run_exact_in_child(
+        "HONK_GEO_UPDATE_WARN_CHILD",
+        "native_api::config::tests::geodata_settings::a_failed_download_names_its_asset_and_the_rejected_status",
+    ) {
+        return;
+    }
+    let output = tempfile::NamedTempFile::new().unwrap();
+    tracing_subscriber::fmt()
+        .json()
+        .without_time()
+        .with_writer(Arc::new(output.reopen().unwrap()))
+        .try_init()
+        .unwrap();
     let site = geosite("new.example");
     let mirror = Mirror::new(vec![
         ("/geosite.dat", "200 OK", site),
@@ -185,6 +198,23 @@ async fn a_failed_download_names_its_asset_and_the_rejected_status() {
     assert_eq!(details["asset"], "geoip");
     assert_eq!(details["http_status"], 403);
     assert_eq!(details["committed"], false);
+    let log = std::fs::read_to_string(output.path()).unwrap();
+    let fields = log
+        .lines()
+        .map(|s| serde_json::from_str::<Value>(s).unwrap()["fields"].take())
+        .find(|f| f["message"] == "Geodata update failed")
+        .unwrap();
+    assert_eq!(fields["diagnostic_code"], "checksum_failed");
+    assert_eq!(
+        serde_json::from_str::<Value>(fields["details"].as_str().unwrap()).unwrap(),
+        *details
+    );
+    assert!(
+        fields["hint"]
+            .as_str()
+            .unwrap()
+            .contains("geodata.verify_checksum")
+    );
     fixture.shutdown().await;
     mirror.close().await;
 }

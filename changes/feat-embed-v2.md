@@ -25,3 +25,4 @@ Fixed
 - Subscription downloads refuse an HTTPS-to-HTTP redirect even after starting over HTTP. The provider and refresh operation both identify the downgrade without disclosing the URL.
 - Embedded hosts can suppress AAAA answers for tunnel clients without disabling IPv6 node connections or changing native DNS diagnostics.
 - Node and group health now count completed probe rounds, including network warm and UDP dial failures. A ten-round window reports successes and the RTT difference between the last two successes without affecting routing or ranking.
+- Native log streams expose bounded dial, subscription and geodata failure reasons and TUN lifecycle events without peer addresses or raw errors. TCP and UDP dial audits share a 500 ms cooldown.

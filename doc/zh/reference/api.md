@@ -1129,6 +1129,10 @@ action 是 `upstream` 或 `requery` 时，`upstream` 是引擎实际使用的小
 
 `GET /logs` 接受 `level` 和 `target`。`level` 是小写的 `error`、`warn`、`info`、`debug` 或 `trace`，默认 `trace`；`target` 是 1–256 字节的模块路径前缀。过滤只是从已捕获的记录里挑，不会提高捕获级别。每个 `log` 事件的数据是 `{ts,level,target,message,fields}`，`fields` 可空。不会输出的消息显示为 `[message withheld: not audited for native disclosure]`。
 
+`Outbound dial failed` 是 debug 记录，包含 `protocol`、`reason`，有物理套接字错误时还包含 `os_error`。所有线程的 TCP 和 UDP 共用 500 ms 冷却期，这不是失败计数器。订阅刷新告警报告 `code`，并在已知时附上 `stage` 和 `os_error`。Geo 告警报告 `reason` 或 `diagnostic_code`。TUN 所有者因故障关闭与嵌入隧道状态转换（`phase`、`reason`）分别记录。这些审计记录的 JSON 均小于 512 字节，不含对端地址、URL、订阅名或原始错误。
+
+嵌入宿主可在打开引擎前将 `EmbedOptions.logging.extra_layer`（`EmbedLogging::extra_layer`）设为 `Some(Box::new(layer))`，例如接入平台日志。此层按宿主日志级别接收普通引擎事件，不继承原生 SSE 的披露规则。
+
 每条流最多 16 个客户端，每个客户端最多排队 64 个事件，每 15 秒发一次心跳注释。16 个名额用满后，新连接返回 `503 temporarily_unavailable`，带 `Retry-After`。游标过期、属于别的流或实例、或过滤器不同时，在 HTTP 200 之前返回 `409 event_cursor_expired`；队列已满或重放记录丢失时直接断流。
 
 与 Clash `/logs` 相同，捕获排除 `boringtun`：其握手重试和会话过期日志不带节点名，WireGuard 驱动会报告带节点名的事件。

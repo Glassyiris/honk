@@ -47,6 +47,28 @@ impl RefreshState {
     }
 }
 
+fn log_fetch_failure(
+    subscription: &str,
+    error: &anyhow::Error,
+    code: &'static str,
+    failure: Option<&FetchFailure>,
+) {
+    #[cfg(feature = "native-api")]
+    let os_error = failure
+        .and_then(|f| f.socket_error)
+        .map(|s| crate::native_api::logs::os_error_code(s.os_error));
+    #[cfg(not(feature = "native-api"))]
+    let os_error: Option<&str> = None;
+    warn!(
+        subscription = %subscription,
+        cause = %error,
+        stage = failure.map(|f| f.stage),
+        code,
+        os_error,
+        message = "Subscription refresh failed; keeping active nodes"
+    );
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct ProviderLoad {
     pub(crate) updated_at: Option<SystemTime>,
@@ -657,16 +679,14 @@ impl SupervisorState {
             }
             Some(Err(error)) => {
                 let subscription = &completion.authorized.subscription;
+                let code = super::failure_code(&error);
+                let failure = super::failure_stage(&error);
                 if self
                     .providers
                     .get(&id)
                     .is_some_and(|provider| provider.failures == 0)
                 {
-                    warn!(
-                        subscription = %subscription.name,
-                        %error,
-                        "Subscription refresh failed; keeping active nodes"
-                    );
+                    log_fetch_failure(&subscription.name, &error, code, failure.as_ref());
                 } else {
                     debug!(
                         subscription = %subscription.name,
@@ -674,15 +694,20 @@ impl SupervisorState {
                         "Subscription refresh retry failed; keeping active nodes"
                     );
                 }
-                self.finish_fetch_failure(id, &error, super::failure_code(&error));
+                self.finish_fetch_failure(id, failure, code);
             }
             None => self.finish(id, Err("supervisor_stopped")),
         }
     }
 
-    fn finish_fetch_failure(&mut self, id: uuid::Uuid, error: &anyhow::Error, code: &'static str) {
+    fn finish_fetch_failure(
+        &mut self,
+        id: uuid::Uuid,
+        failure: Option<FetchFailure>,
+        code: &'static str,
+    ) {
         if let Some(flight) = self.flights.get_mut(&id) {
-            flight.failure = super::failure_stage(error);
+            flight.failure = failure;
         }
         self.finish(id, Err(code));
     }
@@ -798,12 +823,14 @@ impl SupervisorState {
                     let id = completion.authorized.subscription.id;
                     match completion.result {
                         Some(Err(error)) => {
-                            warn!(
-                                subscription = %completion.authorized.subscription.name,
-                                %error,
-                                "Subscription refresh failed; keeping active nodes"
+                            let failure = super::failure_stage(&error);
+                            log_fetch_failure(
+                                &completion.authorized.subscription.name,
+                                &error,
+                                "fetch_failed",
+                                failure.as_ref(),
                             );
-                            self.finish_fetch_failure(id, &error, "fetch_failed");
+                            self.finish_fetch_failure(id, failure, "fetch_failed");
                         }
                         Some(Ok(_)) | None => self.finish(id, Err("supervisor_stopped")),
                     }

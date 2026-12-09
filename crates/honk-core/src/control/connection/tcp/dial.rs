@@ -184,6 +184,7 @@ impl ControlPlaneHandle {
                     };
                     #[cfg(feature = "native-api")]
                     if let Err(e) = &result {
+                        crate::native_api::logs::audit_dial_failure("tcp", e);
                         ctx.stats.report_socket_error(e.as_ref());
                     }
                     let elapsed = start.elapsed();

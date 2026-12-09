@@ -1123,6 +1123,10 @@ action 是 `upstream` 或 `requery` 時，`upstream` 是引擎實際使用的小
 
 `GET /logs` 接受 `level` 與 `target`。`level` 是小寫的 `error`、`warn`、`info`、`debug` 或 `trace`，預設 `trace`；`target` 是 1–256 位元組的模組路徑字首。過濾只是從已擷取的記錄中挑選，不會提高擷取等級。每個 `log` 事件的資料是 `{ts,level,target,message,fields}`，`fields` 可空。不會輸出的訊息顯示為 `[message withheld: not audited for native disclosure]`。
 
+`Outbound dial failed` 是 debug 紀錄，包含 `protocol`、`reason`；已知實體通訊端錯誤時也包含 `os_error`。所有執行緒的 TCP 與 UDP 共用 500 ms 冷卻期，不能以此計算失敗總數。訂閱重新整理警告回報 `code`，並在已知時附上 `stage` 與 `os_error`。Geo 警告回報 `reason` 或 `diagnostic_code`。TUN 擁有者因故障關閉與嵌入式通道狀態轉換（`phase`、`reason`）分別記錄。這些稽核紀錄的 JSON 均小於 512 位元組，不含對端位址、URL、訂閱名稱或原始錯誤。
+
+嵌入端可在開啟引擎前，將 `EmbedOptions.logging.extra_layer`（`EmbedLogging::extra_layer`）設為 `Some(Box::new(layer))`，例如接上平台日誌。此層依宿主日誌層級接收一般引擎事件，不沿用原生 SSE 的揭露規則。
+
 每條串流最多 16 個用戶端，每個用戶端最多排隊 64 個事件，每 15 秒送一次心跳註解。16 個名額用滿後，新連線回傳 `503 temporarily_unavailable`，帶 `Retry-After`。游標過期、屬於別的串流或實例、或過濾器不同時，在 HTTP 200 之前回傳 `409 event_cursor_expired`；佇列已滿或重放記錄遺失時直接斷流。
 
 縮容會讓被淘汰記錄的游標失效。

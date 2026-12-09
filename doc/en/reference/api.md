@@ -1502,6 +1502,10 @@ For fonts, UI installation and packaging, see the [doona manual](https://daeuniv
 
 Only audited static messages and bounded typed fields are disclosed. Unaudited messages are explicitly withheld, and arbitrary Debug, error and config fields are not formatted into the native buffer. `record_logs` defaults true and permits capture while its independent `/logs` SSE demand is active, retaining up to 512 records for 60 seconds.
 
+`Outbound dial failed` is a debug record with `protocol`, `reason` and, when a physical socket error is known, `os_error`. TCP and UDP share one 500 ms cooldown across threads; these records are not a failure counter. Subscription refresh warnings report `code` and, when known, `stage` and `os_error`. Geo warnings report `reason` or `diagnostic_code`. A TUN owner closing on failure and embedded tunnel transitions (`phase`, `reason`) are separate events. These audit records are under 512 bytes of JSON and contain no peer address, URL, subscription name or raw error.
+
+An embedded host can set `EmbedOptions.logging.extra_layer` (`EmbedLogging::extra_layer`) to `Some(Box::new(layer))` before opening the engine, for example to use a platform log sink. This host tracing layer receives ordinary engine events under the host log filter; it does not inherit the native SSE disclosure rules.
+
 The logs capability advertises these limits as `max_buffered_records` and `retention_seconds`, and lists `filters: [level, target]`. An explicit runtime `record_logs: "on"` keeps capture enabled without clients. Configuration false prohibits it until changed and restarted.
 
 When effective recording stops, retained logs are released and resume cursors expire.
