@@ -22,3 +22,4 @@ Fixed
 - Source creation never replaces a stored child, and reports whether a path was occupied or a concurrent change invalidated the request.
 - Revision activation accepts an optional condition on the active database revision; a retry of an admitted request still returns the same operation.
 - Embedded runtime settings and DNS log reads expire idle recorder demand even when the host does not sample traffic.
+- Subscription downloads refuse an HTTPS-to-HTTP redirect even after starting over HTTP. The provider and refresh operation both identify the downgrade without disclosing the URL.

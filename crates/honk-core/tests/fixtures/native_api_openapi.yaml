@@ -10765,7 +10765,7 @@ components:
           oneOf:
             - type: 'null'
             - $ref: '#/components/schemas/SafeError'
-          description: The last failure, or null. An unavailable subscription download route reports route_unavailable; other fetch failures report fetch_failed. Optional details.socket_error is in-memory evidence from the physical first-hop socket and is not retained across restarts.
+          description: The last failure, or null. An unavailable subscription download route reports route_unavailable; other fetch failures report fetch_failed. A redirect from HTTPS to HTTP at any hop reports details.stage redirect_downgrade here and on the failed refresh operation, without contacting the plaintext destination. Optional details.socket_error is in-memory evidence from the physical first-hop socket and is not retained across restarts.
         download:
           description: The route a subscription's fetches take, with the values of the geodata download route. routing follows the routing rules like user traffic, group always goes through the group in group_id, and direct connects straight to the host. group_id is null for routing and direct and for a group that no longer exists. Null for file and inline providers. Engines that fetch subscriptions only directly omit it.
           oneOf:

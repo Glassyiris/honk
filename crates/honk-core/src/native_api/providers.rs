@@ -698,9 +698,12 @@ impl RefreshReport for RefreshOperation {
                     code,
                     error_message(code)
                         .unwrap_or("Provider refresh did not complete successfully."),
-                    load.fetch.as_ref().and_then(|f| {
-                        f.socket_error
-                            .map(|fact| json!({"stage": f.stage, "socket_error": fact}))
+                    load.fetch.as_ref().and_then(|f| match f.socket_error {
+                        Some(fact) => Some(json!({"stage": f.stage, "socket_error": fact})),
+                        None if f.stage == crate::subscription::REDIRECT_DOWNGRADE => {
+                            Some(json!({"stage":f.stage}))
+                        }
+                        None => None,
                     }),
                 );
             }

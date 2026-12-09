@@ -876,6 +876,71 @@ async fn download_through_environment_proxy_reports_only_its_physical_ip() {
     );
 }
 
+#[tokio::test]
+async fn refused_redirect_reports_its_stage_on_the_provider_and_refresh_operation() {
+    let state = crate::native_api::tests::state().await;
+    let operations = &state.observation.operations;
+    let subscription = Subscription {
+        url: "https://secret.invalid/token".into(),
+        ..Default::default()
+    };
+    let failure = FetchFailure {
+        stage: "redirect_downgrade",
+        via: None,
+        socket_error: None,
+    };
+    let provider = failed_fetch(&Config::default(), Some(failure.clone()));
+    assert_eq!(provider["last_error"]["code"], "fetch_failed");
+    assert_eq!(
+        provider["last_error"]["details"],
+        json!({"stage":"redirect_downgrade", "node":null, "group_id":null})
+    );
+    let reservation = operations
+        .reserve(
+            state.principal(),
+            "POST",
+            "/api/v1/providers/test/refresh",
+            None,
+            b"",
+            OperationKind::ProviderRefresh,
+        )
+        .unwrap();
+    let id = reservation.id.clone();
+    let operation = Box::new(RefreshOperation {
+        reservation,
+        operations: Arc::clone(operations),
+        instance: state.instance_id.clone(),
+        display_name: subscription.name.clone(),
+        display_url: subscription.url.clone(),
+        display_user_agent: None,
+        display_download: None,
+    });
+    operation.accept(subscription.id);
+    operation.running();
+    operation.finish(
+        &subscription,
+        ProviderLoad {
+            error: Some("fetch_failed"),
+            fetch: Some(failure),
+            ..Default::default()
+        },
+        Err("fetch_failed"),
+    );
+    let response = operations.get(&id).unwrap();
+    let body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), 65536)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(body["error"]["code"], "fetch_failed");
+    assert_eq!(
+        body["error"]["details"],
+        json!({"stage":"redirect_downgrade"})
+    );
+    assert!(!body.to_string().contains("secret.invalid"));
+}
+
 #[test]
 fn a_failed_fetch_names_its_stage_node_and_group_without_changing_the_code() {
     let config = Config::default();
