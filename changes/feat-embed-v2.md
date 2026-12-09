@@ -19,3 +19,4 @@ Fixed
 - Full native configuration validation can compare a candidate with the live configuration without exposing rule text or credentials or applying the changes.
 - Validation detects node security and tunnel tuning changes; preview hides credentials shared across lines, and creating an included file in a missing directory returns a request error.
 - Embedded recovery activation distinguishes missing revisions, configuration diagnostics and runtime failures; concurrent retries share the original operation.
+- Source creation never replaces a stored child, and reports whether a path was occupied or a concurrent change invalidated the request.

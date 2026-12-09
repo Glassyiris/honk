@@ -246,15 +246,9 @@ impl SourceStore {
                 super::config_write::create_new(path, content.as_bytes(), mode, before)
                     .map(|()| Committed::Written)
             }
-            Self::Db(db) => {
-                // The entry's pin fences `head`; commit then checks the new path's content.
-                let pin = db::RevisionPin {
-                    path: path.to_owned(),
-                    ..db.pin(db.entry())?
-                };
-                db.commit(pin, content, candidate, principal, before)
-                    .map(Committed::Pending)
-            }
+            Self::Db(db) => db
+                .stage_create(&db.pin(db.entry())?, path, candidate, principal, before)
+                .map(Committed::Pending),
         }
     }
 

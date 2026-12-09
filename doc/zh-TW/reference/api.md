@@ -414,7 +414,7 @@ flow 清單接受 `network/state/connection_id/detail/limit/cursor`。最多保�
 
 `Node.stream_transport` 是可選、可為 null 的字串，反映已接受的 Trojan/VMess/VLESS 設定：`tcp`、`ws`、`grpc` 或 `xhttp`，包括 `splithttp` 別名。無法識別或不適用時，honk 回傳 null。這個欄位表示設定中的傳輸方式，不表示協商結果或健康狀態。
 
-`protocol` 與 TCP/UDP 健康傳輸欄位的意義不變。`stream_transport` 不揭露憑證、主機名稱、路徑、額外選項或連結。本機 OpenAPI 檔案擴充了 doona 契約，其 SHA-256 為 `8a9086b6203730a681b49aed52141ff7fd6b4ecbb92ee94ba13e869c8b5e9f64`。
+`protocol` 與 TCP/UDP 健康傳輸欄位的意義不變。`stream_transport` 不揭露憑證、主機名稱、路徑、額外選項或連結。本機 OpenAPI 檔案擴充了 doona 契約，其 SHA-256 為 `071bac23540aeefade58b3421c2f665b7cd7ba838a913aa530b04d07e8b2b0cf`。
 
 這個固定版本不代表已發行的前端版本。
 
@@ -742,6 +742,8 @@ reload 會拒絕那些修改了需重啟設定的候選設定，但已經寫入�
 設定可寫但 `config.create` 為 false 時回傳 `404 capability_not_supported`。請求內容是 `{"path":"config.d/proxies.dae","content":"..."}`。`path` 相對入口目錄，只含一般路徑段，以 `.dae` 結尾，不超過 1024 位元組，不含控制字元。
 
 父目錄必須位於入口根目錄之內；透過符號連結指向根目錄外同樣會被拒絕。不滿足時回傳 `400 invalid_request`。路徑已經在磁碟上存在，或屬於已接受的來源時，回傳 `409 state_conflict`，不覆寫。
+
+建立時，子路徑已被占用的 `error.details.reason` 為 `already_exists`；候選內容同時變更但入口前置條件仍成立時為 `concurrent_change`。`If-Match` 不符仍回傳 `412 stale_revision`。
 
 候選設定要通過和 PUT 一樣的完整驗證、憑證檢查與需重啟設定檢查，而且新檔案必須被某個 include 模式載入進來。否則回傳 422，並帶上 `source-not-included` 錯誤診斷：歸屬主檔案，位置為 null。檔案先寫入暫存檔，再用不覆寫目標的 rename 寫入，權限沿用入口檔案的 mode。
 

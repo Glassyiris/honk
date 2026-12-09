@@ -416,7 +416,7 @@ Score 的 `previous_leaf_node_id` 和 `previous_member_id` 分开记录：仅有
 
 `Node.stream_transport` 是可选、可为 null 的字符串，反映已接受的 Trojan/VMess/VLESS 配置：`tcp`、`ws`、`grpc` 或 `xhttp`，包括 `splithttp` 别名。无法识别或不适用时，honk 返回 null。这个字段表示配置的传输方式，不表示协商结果或健康状态。
 
-`protocol` 和 TCP/UDP 健康传输字段的含义不变。`stream_transport` 不暴露凭据、主机名、路径、额外选项或链接。本地 OpenAPI 文件扩展了 doona 契约，其 SHA-256 为 `8a9086b6203730a681b49aed52141ff7fd6b4ecbb92ee94ba13e869c8b5e9f64`。
+`protocol` 和 TCP/UDP 健康传输字段的含义不变。`stream_transport` 不暴露凭据、主机名、路径、额外选项或链接。本地 OpenAPI 文件扩展了 doona 契约，其 SHA-256 为 `071bac23540aeefade58b3421c2f665b7cd7ba838a913aa530b04d07e8b2b0cf`。
 
 这个固定版本不代表已发布的前端版本。
 
@@ -748,6 +748,8 @@ reload 会拒绝那些修改了需重启设置的候选配置，但已经写入�
 配置可写但 `config.create` 为 false 时返回 `404 capability_not_supported`。请求正文是 `{"path":"config.d/proxies.dae","content":"..."}`。`path` 相对入口目录，只含普通路径段，以 `.dae` 结尾，不超过 1024 字节，不含控制字符。
 
 父目录必须位于入口根目录之内；通过符号链接指向根目录外同样会被拒绝。不满足时返回 `400 invalid_request`。路径已经在磁盘上存在，或属于已接受的源时，返回 `409 state_conflict`，不覆盖。
+
+创建时，子路径已被占用的 `error.details.reason` 为 `already_exists`；候选内容并发变化而入口前置条件仍成立时为 `concurrent_change`。`If-Match` 失配仍返回 `412 stale_revision`。
 
 候选配置要过和 PUT 一样的完整校验、凭据检查和需重启设置检查，而且新文件必须被某个 include 模式加载进来。否则返回 422，并带上 `source-not-included` 错误诊断：归属主文件，位置为 null。文件先写临时文件，再用不覆盖目标的 rename 写入，权限沿用入口文件的 mode。
 

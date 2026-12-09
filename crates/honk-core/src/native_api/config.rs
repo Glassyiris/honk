@@ -739,6 +739,7 @@ fn exists() -> ApiError {
         "A configuration source already exists at this path",
         None,
     )
+    .with_details(json!({"reason":"already_exists"}))
 }
 fn changed() -> ApiError {
     ApiError::new(

@@ -766,7 +766,7 @@ impl Worker {
         let service = Arc::clone(&self.service);
         tokio::task::spawn_blocking(move || {
             let store = check.store.clone();
-            let moved = || condition.refused(&store, &target);
+            let moved = || condition.refused(&store, &target, changed);
             let refused = |error| match error {
                 WriteError::Conflict => moved(),
                 error => store_write_error(&store, error),
@@ -900,10 +900,11 @@ impl Worker {
             let store = &check.store;
             let accepted = &accepted;
             let entry = &accepted.update.sources[0];
+            let concurrent = || changed().with_details(json!({"reason":"concurrent_change"}));
             let refused = |error| match error {
                 WriteError::Conflict => condition
                     .as_ref()
-                    .map_or_else(changed, |c| c.refused(store, &entry.path)),
+                    .map_or_else(concurrent, |c| c.refused(store, &entry.path, concurrent)),
                 WriteError::UnsafePath => invalid().with_reason(WriteRefusal::UnsafePath),
                 WriteError::SecretSource if condition.is_none() => {
                     invalid().with_reason(WriteRefusal::ListenerSecretSource)
@@ -999,7 +1000,7 @@ impl Worker {
                     .get(&entry.path)
                     .is_some_and(|edited| *edited != validated.sources[0].content)
             {
-                return Err(changed());
+                return Err(concurrent());
             }
             let recheck = || {
                 #[cfg(test)]
@@ -1073,7 +1074,12 @@ impl Precondition {
     /// The refusal once the state this write was validated against moved: the client's
     /// condition is evaluated again against the current state, and a change it still matches
     /// is a conflict rather than a failed precondition.
-    fn refused(&self, store: &SourceStore, target: &Path) -> ApiError {
+    fn refused(
+        &self,
+        store: &SourceStore,
+        target: &Path,
+        conflict: impl FnOnce() -> ApiError,
+    ) -> ApiError {
         let still = match self {
             Self::Source(if_match) => store
                 .pin(target)
@@ -1082,7 +1088,7 @@ impl Precondition {
             // No client condition: any concurrent change is a conflict.
             Self::Internal { .. } => true,
         };
-        if still { changed() } else { stale() }
+        if still { conflict() } else { stale() }
     }
 }
 

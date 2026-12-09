@@ -454,8 +454,7 @@ impl DbStore {
         })
     }
 
-    /// Stage one revision for both source edits. The overlay must not hide an existing child
-    /// or a head change from the caller's original entry pin.
+    /// The candidate overlay may hide an existing child; check the active revision under the entry fence.
     pub(in crate::native_api) fn stage_create(
         &self,
         pin: &RevisionPin,

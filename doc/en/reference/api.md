@@ -431,7 +431,7 @@ When `resources.groups.can_create` is true, `POST /groups` accepts `name`, `poli
 
 `Node.stream_transport` is an optional nullable string projected from accepted Trojan, VMess or VLESS configuration. Its values are `tcp`, `ws`, `grpc` or `xhttp`, and `splithttp` is accepted as an alias for `xhttp`. honk returns null when the value is unrecognized or inapplicable. The field describes configured transport, not negotiation or health.
 
-`protocol` and the TCP and UDP health transports keep their existing meanings. `stream_transport` exposes no credentials, host, path, extra options or link. The local OpenAPI fixture extends the doona contract; its SHA-256 is `8a9086b6203730a681b49aed52141ff7fd6b4ecbb92ee94ba13e869c8b5e9f64`.
+`protocol` and the TCP and UDP health transports keep their existing meanings. `stream_transport` exposes no credentials, host, path, extra options or link. The local OpenAPI fixture extends the doona contract; its SHA-256 is `071bac23540aeefade58b3421c2f665b7cd7ba838a913aa530b04d07e8b2b0cf`.
 
 The fixture pin does not identify a published frontend release.
 
@@ -802,6 +802,8 @@ The body is `{"path":"config.d/proxies.dae","content":"..."}`. `path` must meet 
 Otherwise the request returns `400 invalid_request`.
 
 A path that exists on disk or names an accepted source returns `409 state_conflict` and is never overwritten. The candidate gets the same full validation, credential checks and restart-required checks as PUT, and an include pattern must load the new file. Otherwise the 422 carries a `source-not-included` error diagnostic on the main source with a null location.
+
+For creation, `error.details.reason` is `already_exists` if the child path is occupied, or `concurrent_change` if the candidate changed while the entry precondition still held. A failed `If-Match` remains `412 stale_revision`.
 
 The file is written through a temporary file and a no-replace rename with the entry file's mode. In database mode the new source is recorded in a new revision instead. A failed reload leaves the created file in place, because honk cannot remove it without racing other editors of that path.
 

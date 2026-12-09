@@ -1222,7 +1222,7 @@ paths:
                     Cache-Control: no-store
                     X-Content-Type-Options: nosniff
         '409':
-          description: The path already names a file or an accepted source, or an Idempotency-Key was reused with a different body; nothing is written
+          description: Creation returns state_conflict with details.reason already_exists for an occupied path or concurrent_change when a concurrent change invalidates the candidate but the entry condition still holds. Reusing an Idempotency-Key with different bytes returns idempotency_conflict. Nothing is written.
           headers:
             Cache-Control:
               $ref: '#/components/headers/NoStore'
@@ -1238,11 +1238,16 @@ paths:
                     error:
                       code: state_conflict
                       message: A configuration source already exists at this path.
+                      details: {reason: already_exists}
                     request_id: request-create-4
                   x-headers:
                     Content-Type: application/json
                     Cache-Control: no-store
                     X-Content-Type-Options: nosniff
+                concurrent_change:
+                  value:
+                    error: {code: state_conflict, message: Configuration changed during the write, details: {reason: concurrent_change}}
+                    request_id: request-create-5
         '412':
           $ref: '#/components/responses/ErrorResponseCommon'
           description: stale_revision; the condition does not match the stored entry bytes

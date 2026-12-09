@@ -70,7 +70,8 @@ async fn created_source_is_loaded_listed_and_never_overwritten() {
 
     let before = disk(fixture.directory.path());
     let response = fixture.create(NEW, "# Other.\n").send().await.unwrap();
-    error(response, StatusCode::CONFLICT, "state_conflict").await;
+    let body = error(response, StatusCode::CONFLICT, "state_conflict").await;
+    assert_eq!(body["error"]["details"]["reason"], "already_exists");
     assert_eq!(disk(fixture.directory.path()), before);
     fixture.shutdown().await;
 }
@@ -161,7 +162,8 @@ async fn directory_swapped_before_the_rename_writes_nothing() {
         release.send(()).unwrap();
     };
     let (response, ()) = tokio::join!(request, swap);
-    error(response.unwrap(), StatusCode::CONFLICT, "state_conflict").await;
+    let body = error(response.unwrap(), StatusCode::CONFLICT, "state_conflict").await;
+    assert_eq!(body["error"]["details"]["reason"], "concurrent_change");
     assert!(
         std::fs::read_dir(fixture.path("moved.d"))
             .unwrap()
@@ -253,8 +255,101 @@ async fn database_store_records_the_new_source_as_a_revision() {
     assert!(!fixture.path("etc").join(NEW).exists());
 
     let response = fixture.create(NEW, CONTENT).send().await.unwrap();
-    error(response, StatusCode::CONFLICT, "state_conflict").await;
+    let body = error(response, StatusCode::CONFLICT, "state_conflict").await;
+    assert_eq!(body["error"]["details"]["reason"], "already_exists");
     fixture.shutdown().await;
+}
+
+#[tokio::test]
+async fn create_cannot_overwrite_a_stored_child_absent_from_the_accepted_snapshot() {
+    let fixture = Fixture::new_db_custom(Access::Admin, with_include).await;
+    let db = fixture.database.as_ref().unwrap();
+    let target = db.entry().parent().unwrap().join(NEW);
+    let overlay = HashMap::from([(target.clone(), Arc::from(CONTENT))]);
+    let loaded = db.load(&overlay, &mut vec![]).unwrap();
+    let pending = db
+        .stage(
+            &loaded.sources,
+            "external",
+            crate::native_api::store::db::Origin::Write,
+        )
+        .unwrap();
+    let head = db.promote(pending).unwrap();
+    let before = fixture.get(CONFIG).await;
+    assert!(!listed(&before, NEW));
+    for request in [
+        fixture.create(NEW, "# replacement"),
+        fixture
+            .include_in(NEW, "# replacement", &before["sources"][0])
+            .header("if-match", "*"),
+    ] {
+        let body = error(
+            request.send().await.unwrap(),
+            StatusCode::CONFLICT,
+            "state_conflict",
+        )
+        .await;
+        assert_eq!(body["error"]["details"]["reason"], "already_exists");
+    }
+    assert_eq!(db.head(), Ok(Some(head)));
+    assert_eq!(
+        db.load_revision(head, &mut vec![])
+            .unwrap()
+            .unwrap()
+            .sources
+            .iter()
+            .find(|s| s.path == target)
+            .unwrap()
+            .content
+            .as_ref(),
+        CONTENT
+    );
+    assert_eq!(fixture.reloads.load(Ordering::SeqCst), 0);
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
+async fn concurrent_source_edit_is_not_a_failed_entry_precondition() {
+    for database in [false, true] {
+        for include in [false, true] {
+            let fixture = if database {
+                Fixture::new_db_custom(Access::Admin, with_include).await
+            } else {
+                Fixture::new_custom(Access::Admin, false, with_include).await
+            };
+            let before = fixture.get(CONFIG).await;
+            let request = if include {
+                fixture
+                    .include_in(NEW, CONTENT, &before["sources"][0])
+                    .header("if-match", etag(&before["sources"][0]))
+            } else {
+                fixture.create(NEW, CONTENT)
+            };
+            let (entered, release) = fixture.pause_before_replace();
+            let moved = async {
+                entered.await.unwrap();
+                if let Some(db) = &fixture.database {
+                    let loaded = db.load(&HashMap::new(), &mut vec![]).unwrap();
+                    let pending = db
+                        .stage(
+                            &loaded.sources,
+                            "external",
+                            crate::native_api::store::db::Origin::Write,
+                        )
+                        .unwrap();
+                    db.promote(pending).unwrap();
+                } else {
+                    std::fs::write(fixture.path("editable.dae"), "# concurrent editor\n").unwrap();
+                }
+                release.send(()).unwrap();
+            };
+            let (response, ()) = tokio::join!(request.send(), moved);
+            let body = error(response.unwrap(), StatusCode::CONFLICT, "state_conflict").await;
+            assert_eq!(body["error"]["details"]["reason"], "concurrent_change");
+            assert_eq!(fixture.reloads.load(Ordering::SeqCst), 0);
+            fixture.shutdown().await;
+        }
+    }
 }
 
 #[tokio::test]
