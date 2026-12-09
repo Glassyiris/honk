@@ -103,7 +103,7 @@ pub(crate) enum Committed {
     Written,
     Pending(db::Pending),
     /// `head` itself re-activated to bring a blocked store back in sync; records nothing.
-    Resync,
+    Resync(i64),
 }
 
 impl Committed {
@@ -256,10 +256,7 @@ impl SourceStore {
     pub(crate) fn promote(&self, committed: Committed) -> Result<(), WriteError> {
         match (self, committed) {
             (Self::Db(db), Committed::Pending(pending)) => db.promote(pending).map(drop),
-            (Self::Db(db), Committed::Resync) => {
-                db.unblock();
-                Ok(())
-            }
+            (Self::Db(db), Committed::Resync(head)) => db.unblock(head),
             _ => Ok(()),
         }
     }

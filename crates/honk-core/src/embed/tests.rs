@@ -603,6 +603,52 @@ fn corrupt_head_recovers_without_reimport() {
             _ => panic!("expected recovery"),
         };
         let activate = |n| HttpRequest::post(format!("{REVS}/{n}/activate"));
+        for (tag, status, code) in [
+            ("bad", StatusCode::BAD_REQUEST, "invalid_request"),
+            ("W/\"2\"", StatusCode::PRECONDITION_FAILED, "stale_revision"),
+            ("\"1\"", StatusCode::PRECONDITION_FAILED, "stale_revision"),
+        ] {
+            let (actual, body) = call(
+                &r,
+                activate(1)
+                    .header("if-match", tag)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!((actual, &body["error"]["code"]), (status, &json!(code)));
+        }
+        store
+            .state()
+            .strict()
+            .execute("DELETE FROM head", [])
+            .unwrap();
+        let (status, body) = call(
+            &r,
+            activate(1)
+                .header("if-match", "*")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            (status, &body["error"]["code"]),
+            (StatusCode::PRECONDITION_FAILED, &json!("stale_revision"))
+        );
+        assert_eq!(store.head(), Ok(None));
+        store
+            .state()
+            .strict()
+            .execute("INSERT INTO head VALUES(1,2)", [])
+            .unwrap();
+        assert_eq!(
+            store.restore_head(Some(1), 1),
+            Err(native_api::store::db::StoreError::HeadChanged)
+        );
+        assert_eq!(
+            store.restore_head(Some(2), 99),
+            Err(native_api::store::db::StoreError::NotFound)
+        );
         for request in [
             activate(99).header("idempotency-key", ""),
             activate(99)
@@ -713,6 +759,8 @@ fn corrupt_head_recovers_without_reimport() {
         let request = || {
             activate(1)
                 .header("idempotency-key", "restore")
+                .header("if-match", "W/\"2\", \"1\"")
+                .header("if-match", "\"2\"")
                 .body(Body::empty())
                 .unwrap()
         };

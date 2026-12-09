@@ -45,6 +45,12 @@ pub(crate) enum StoreError {
     NotEmpty,
     #[error("configuration revision is invalid")]
     Invalid,
+    #[cfg(all(feature = "embedded", packet_datapath))]
+    #[error("active configuration revision changed")]
+    HeadChanged,
+    #[cfg(all(feature = "embedded", packet_datapath))]
+    #[error("configuration revision not found")]
+    NotFound,
     #[error("configuration revision declares a listener secret")]
     SecretSource,
     #[error("configuration revision contains a listener secret")]
@@ -294,8 +300,15 @@ impl DbStore {
     }
 
     /// The daemon runs `head` again after a re-activation.
-    pub(crate) fn unblock(&self) {
+    pub(crate) fn unblock(&self, expected: i64) -> Result<(), WriteError> {
+        let connection = self.state.strict();
+        let head = head_and_parent(&connection).map_err(|_| WriteError::Unavailable)?;
+        if head.is_none_or(|(n, _)| n != expected) {
+            return Err(WriteError::Conflict);
+        }
+        *self.head.lock() = head;
         self.blocked.store(false, Ordering::Release);
+        Ok(())
     }
 
     pub(crate) fn revision_exists(&self, number: i64) -> Result<bool, StoreError> {
@@ -421,8 +434,11 @@ impl DbStore {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql)?;
-        if head(&tx)? != expected || revision(&tx, selected)?.is_none() {
-            return Err(StoreError::Invalid);
+        if head(&tx)? != expected {
+            return Err(StoreError::HeadChanged);
+        }
+        if revision(&tx, selected)?.is_none() {
+            return Err(StoreError::NotFound);
         }
         tx.execute("INSERT INTO head(id,active) VALUES(1,?1) ON CONFLICT(id) DO UPDATE SET active=excluded.active",[selected]).map_err(sql)?;
         let restored = head_and_parent(&tx)?;
@@ -438,13 +454,23 @@ impl DbStore {
         principal: &str,
         origin: Origin,
     ) -> Result<Pending, WriteError> {
-        if self.blocked.load(Ordering::Acquire) {
-            return Err(WriteError::Unavailable);
-        }
         let parent = self
             .head()
             .map_err(|_| WriteError::Unavailable)?
             .ok_or(WriteError::Unavailable)?;
+        self.stage_at(parent, candidate, principal, origin)
+    }
+
+    pub(in crate::native_api) fn stage_at(
+        &self,
+        parent: i64,
+        candidate: &[SourceSnapshot],
+        principal: &str,
+        origin: Origin,
+    ) -> Result<Pending, WriteError> {
+        if self.blocked() {
+            return Err(WriteError::Unavailable);
+        }
         let sources = self.stored_now(candidate)?;
         Ok(Pending {
             parent,

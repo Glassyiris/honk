@@ -273,18 +273,37 @@ impl Worker {
             }
             Work::ActivateRevision {
                 number,
+                condition,
                 reservation,
             } => {
                 let id = reservation.id.clone();
-                let (head, blocked) = match &self.store {
-                    SourceStore::Db(database) => (
-                        database.cached_head().map(|(head, _)| head),
-                        database.blocked(),
-                    ),
-                    SourceStore::File(_) => (None, false),
+                let SourceStore::Db(db) = self.store.clone() else {
+                    unreachable!("revision activation requires a database")
                 };
-                let current = head == Some(number);
-                if current && !blocked {
+                let state = tokio::task::spawn_blocking(move || {
+                    let head = db.head().map_err(|_| unavailable())?;
+                    if let Some(condition) = condition {
+                        condition.check_head(head)?;
+                    }
+                    if !db.revision_exists(number).map_err(|_| unavailable())? {
+                        return Err(not_found());
+                    }
+                    let head = head.ok_or_else(unavailable)?;
+                    let noop = head == number
+                        && !db.blocked()
+                        && db.cached_head().is_some_and(|(cached, _)| cached == head);
+                    Ok((head, noop))
+                })
+                .await
+                .unwrap_or(Err(unavailable()));
+                let (head, noop) = match state {
+                    Ok(state) => state,
+                    Err(error) => {
+                        self.service.operations.reject(&id, error);
+                        return;
+                    }
+                };
+                if noop {
                     self.service.operations.accept(&id);
                     self.service.operations.running(&id);
                     let generation = self.diagnostics.read().generation;
@@ -299,10 +318,8 @@ impl Worker {
                         },
                     );
                 } else {
-                    let origin = (!current)
-                        .then_some(crate::native_api::store::db::Origin::Activate(number));
                     let prepared = self
-                        .prepare_revision(number, &reservation.principal, origin)
+                        .prepare_revision(number, head, &reservation.principal)
                         .await;
                     self.tree_operation(&id, prepared).await;
                 }

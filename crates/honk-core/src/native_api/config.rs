@@ -193,6 +193,7 @@ enum Work {
     },
     ActivateRevision {
         number: i64,
+        condition: Option<IfMatch>,
         reservation: Reservation,
     },
     Validate {
@@ -749,11 +750,11 @@ fn changed() -> ApiError {
         None,
     )
 }
-fn stale() -> ApiError {
+pub(crate) fn stale() -> ApiError {
     ApiError::new(
         StatusCode::PRECONDITION_FAILED,
         ErrorCode::StaleRevision,
-        "Configuration changed on disk",
+        "The configuration revision changed",
         None,
     )
 }
@@ -775,14 +776,14 @@ pub(crate) fn request_header<'a>(
 /// An `If-Match` condition evaluated as RFC 9110 §13.1.1 defines. Weak tags are dropped on
 /// parsing because they never match.
 #[derive(Clone, Debug)]
-pub(super) enum IfMatch {
+pub(crate) enum IfMatch {
     Any,
     Tags(Vec<String>),
 }
 
 impl IfMatch {
     /// Reads every `If-Match` field line as one list; `None` when the header is absent.
-    pub(super) fn from_request(request: &Request) -> Result<Option<Self>, ApiError> {
+    pub(crate) fn from_request(request: &Request) -> Result<Option<Self>, ApiError> {
         let rejected = |kind| invalid().with_details(json!({"header":"if-match","kind":kind}));
         let mut lines = Vec::new();
         for value in request.headers().get_all("if-match") {
@@ -834,6 +835,14 @@ impl IfMatch {
         match self {
             Self::Any => true,
             Self::Tags(tags) => tags.iter().any(|tag| tag == current),
+        }
+    }
+
+    pub(crate) fn check_head(&self, head: Option<i64>) -> Result<(), ApiError> {
+        if head.is_some_and(|h| self.matches(&h.to_string())) {
+            Ok(())
+        } else {
+            Err(stale())
         }
     }
 }

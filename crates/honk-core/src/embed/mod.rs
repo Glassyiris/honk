@@ -195,6 +195,7 @@ async fn recovery(
             let key =
                 native_api::config::request_header(&request, "idempotency-key")?.map(str::to_owned);
             native_api::operations::validate_idempotency_key(key.as_deref())?;
+            let condition = native_api::config::IfMatch::from_request(&request)?;
             if axum::body::HttpBody::size_hint(request.body()).upper() != Some(0) {
                 native_api::config::json_type(&request)?;
             }
@@ -205,6 +206,9 @@ async fn recovery(
             let (startup, notices, expected) =
                 tokio::task::spawn_blocking(move || -> Result<_, ApiError> {
                     let expected = db.head().map_err(|_| unavailable())?;
+                    if let Some(condition) = condition {
+                        condition.check_head(expected)?;
+                    }
                     let mut notices = vec![];
                     let startup =
                         DatabaseStartup::embedded_revision(&db, number, &dir, &mut notices)
@@ -232,12 +236,24 @@ async fn recovery(
                     return Err(e);
                 }
             };
-            if !matches!(
-                tokio::task::spawn_blocking(move || store.restore_head(expected, number)).await,
-                Ok(Ok(()))
-            ) {
+            let restored =
+                tokio::task::spawn_blocking(move || store.restore_head(expected, number))
+                    .await
+                    .map_err(|_| unavailable())
+                    .and_then(|result| {
+                        result.map_err(|e| match e {
+                            native_api::store::db::StoreError::HeadChanged => {
+                                native_api::config::stale()
+                            }
+                            native_api::store::db::StoreError::NotFound => {
+                                native_api::config::not_found()
+                            }
+                            _ => unavailable(),
+                        })
+                    });
+            if let Err(error) = restored {
                 let _ = live.shutdown().await;
-                return Err(unavailable());
+                return Err(error);
             }
             operation.accept(&reservation.id);
             operation.running(&reservation.id);

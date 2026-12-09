@@ -7103,11 +7103,13 @@ paths:
     post:
       operationId: activateHonkRevision
       summary: Validate and activate a stored configuration revision
+      description: If-Match compares strong tags with the current decimal database revision number, not a file hash or configuration UUID. A wildcard requires an active revision. A retained idempotent replay returns its original admission without testing the new head.
       tags: [Configuration]
       x-permission: control
       security: [{bearerAuth: []}, {}]
       parameters:
         - {$ref: '#/components/parameters/IdempotencyKey'}
+        - {$ref: '#/components/parameters/IfMatchOptional'}
       responses:
         '202': {$ref: '#/components/responses/OperationAccepted'}
         '400': {$ref: '#/components/responses/BadRequest'}
@@ -7115,6 +7117,9 @@ paths:
         '403': {$ref: '#/components/responses/Forbidden'}
         '404': {$ref: '#/components/responses/NotFound'}
         '409': {$ref: '#/components/responses/Conflict'}
+        '412':
+          $ref: '#/components/responses/ErrorResponseCommon'
+          description: stale_revision; the condition does not match the active database revision.
         '413': {$ref: '#/components/responses/TooLarge'}
         '415': {$ref: '#/components/responses/UnsupportedMediaType'}
         '422': {$ref: '#/components/responses/Unprocessable'}
