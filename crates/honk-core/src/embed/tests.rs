@@ -182,6 +182,125 @@ async fn traffic(peer: UnixStream) -> UnixStream {
     task.await.unwrap();
     peer
 }
+#[tokio::test]
+async fn dns_log_demand_survives_reload_and_expires_on_the_next_read() {
+    if crate::test_support::run_exact_in_child(
+        "HONK_EMBED_CHILD",
+        "embed::tests::dns_log_demand_survives_reload_and_expires_on_the_next_read",
+    ) {
+        return;
+    }
+    const LOG: &str = "/api/v1/dns/log";
+    const SETTINGS: &str = "/api/v1/runtime/settings";
+    async fn query(peer: UnixStream, name: &'static str) -> UnixStream {
+        tokio::task::spawn_blocking(move || {
+            let mut peer = peer;
+            peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let request = crate::dns::forwarder::build_dns_query(name, 1);
+            let mut buf = [0; 1500];
+            let len = honk_netstack::wire::udp::emit_packet(
+                &mut buf,
+                "192.0.2.7:34211".parse().unwrap(),
+                "198.51.100.53:53".parse().unwrap(),
+                &request,
+            )
+            .unwrap();
+            peer.write_all(&buf[..len]).unwrap();
+            let n = peer.read(&mut buf).unwrap();
+            let ip = honk_netstack::wire::parse_ip(&buf[..n]).unwrap();
+            let udp = &buf[ip.payload];
+            let (from, to, payload) = honk_netstack::wire::udp::parse(udp).unwrap();
+            assert_eq!((from, to), (53, 34211));
+            let reply = &udp[payload];
+            assert_ne!(reply[2] & 0x80, 0);
+            assert_eq!(&reply[12..], &request[12..]);
+            peer
+        })
+        .await
+        .unwrap()
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let opts = options(dir.path());
+    let mut config = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&opts.initial_config)
+        .unwrap();
+    writeln!(
+        config,
+        "dns {{ routing {{ request {{ fallback: reject }} }} }}"
+    )
+    .unwrap();
+    drop(config);
+    let engine = EmbeddedEngine::open(opts).await.unwrap();
+    let router = engine.api_router();
+    assert_eq!(
+        ok(&router, Method::GET, SETTINGS, None).await["recording"]["dns_log"]["active"],
+        false
+    );
+    assert_eq!(
+        ok(&router, Method::GET, LOG, None).await["records"],
+        json!([])
+    );
+    let (cfg, peer) = pair(Protect::new());
+    engine.start_tunnel(cfg).await.unwrap();
+    let peer = query(peer, "before.test").await;
+    ok(
+        &router,
+        Method::PATCH,
+        SETTINGS,
+        Some(json!({"record_dns_log":"on"})),
+    )
+    .await;
+    update(&router, "DNS demand crosses activation").await;
+    let recorder = &ok(&router, Method::GET, SETTINGS, None).await["recording"]["dns_log"];
+    assert_eq!(recorder["mode"], "auto");
+    assert_eq!(recorder["active"], true);
+    let peer = query(peer, "after.test").await;
+    engine.stop_tunnel().await.unwrap();
+    drop(peer);
+    let page = ok(&router, Method::GET, LOG, None).await;
+    let names: HashSet<_> = page["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["question"]["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, HashSet::from(["before.test.", "after.test."]));
+    tokio::time::pause();
+    let turns = crate::test_support::AUTONOMOUS_TURNS.load(Ordering::Relaxed);
+    tokio::time::advance(Duration::from_secs(61)).await;
+    assert_eq!(
+        ok(&router, Method::GET, LOG, None).await["records"],
+        json!([])
+    );
+    tokio::time::advance(Duration::from_secs(59)).await;
+    assert_eq!(
+        ok(&router, Method::GET, SETTINGS, None).await["recording"]["dns_log"]["active"],
+        true
+    );
+    assert_eq!(
+        send(&router, Method::HEAD, LOG, None, None).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        send(&router, Method::GET, "/api/v1/dns/log?limit=0", None, None)
+            .await
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert_eq!(
+        ok(&router, Method::GET, SETTINGS, None).await["recording"]["dns_log"]["active"],
+        false
+    );
+    assert_eq!(
+        crate::test_support::AUTONOMOUS_TURNS.load(Ordering::Relaxed),
+        turns
+    );
+    tokio::time::resume();
+    engine.shutdown().await.unwrap();
+}
+
 async fn provider(r: &Router, label: &str) {
     let sock = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/nodes", sock.local_addr().unwrap());

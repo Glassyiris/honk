@@ -345,6 +345,8 @@ admission 失敗時不會取得 lease；關閉或 Drop 時就釋放，即使從�
 
 DNS 日誌沒有 SSE 型別。記錄從需求建立時開始，因此第一次讀到的歷史是空的。
 
+嵌入式引擎沒有每秒執行的背景取樣器。寬限期結束後，下次 `sample_traffic_now()` 或 GET `/runtime/settings`、`/dns/log` 會在讀取前清除過期狀態。DNS 日誌 GET 成功後才為後續查詢延長期限。此需求在重新載入設定後仍有效，而 `record_dns_log: "on"` 的執行時覆寫會重設為 `auto`。
+
 `record_flows` 預設為 true，flow 診斷需求有效時允許記錄。把執行時設定明確改成 `record_flows: "on"`，就能在沒有用戶端時持續記錄。執行時設成 `"off"` 強制關閉；設定中寫 `record_flows: false` 則禁止記錄，改了要重啟。
 
 記錄實際停止時會釋放 flow 記錄與快照。行程內最多保留 1024 條 flow，每條 64 個步驟；含快照與核心字典預留在內，總預算 8 MiB。終態最多保留 300 秒，記憶體吃緊時可能提前淘汰，重啟後清空。

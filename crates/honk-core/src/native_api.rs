@@ -541,6 +541,12 @@ async fn observation_request(
     } else {
         settings::Demand::NONE
     };
+    if get
+        && state.observation.configuration.profile.in_process()
+        && matches!(path, "/api/v1/runtime/settings" | "/api/v1/dns/log")
+    {
+        state.observation.settings.maintain(&state.observation);
+    }
     let poll = get && demand != settings::Demand::NONE;
     let response = next.run(request).await;
     if poll && response.status().is_success() {

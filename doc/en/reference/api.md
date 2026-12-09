@@ -360,6 +360,8 @@ A failed admission acquires no lease. Closing or dropping a stream releases its 
 
 There is no DNS-log SSE kind. Recording starts on demand, so initially empty history is expected.
 
+An embedded engine has no one-second sampler. An expired grace period takes effect on the next `sample_traffic_now()` or GET of `/runtime/settings` or `/dns/log`, before the read returns. A successful DNS-log GET then renews demand for later queries. This demand survives configuration activation, while a `record_dns_log: "on"` override resets to `auto`.
+
 `record_flows` defaults true and permits recording while flow diagnostic demand is active. An explicit runtime `record_flows: "on"` keeps recording enabled with no clients. Runtime `"off"` forces it off. Configuration `record_flows: false` prohibits recording until you change it and restart.
 
 When effective recording stops, flow records and snapshots are released. One process-local store keeps at most 1024 flows, 64 steps per flow, and 8 MiB of records. That 8 MiB includes snapshots and the kernel-dictionary reservation. Terminal records expire after at most 300 seconds, earlier under pressure.
