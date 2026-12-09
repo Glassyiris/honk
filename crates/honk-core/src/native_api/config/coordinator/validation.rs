@@ -47,10 +47,11 @@ impl Worker {
             }
             let mut diagnostics=Vec::new();
             let mut initial_sources=Vec::new();
+            let mut compatibility=None;
             let result=if request.mode=="syntax" {parse_dae_sources(&documents,SourceLimits::DEFAULT,&mut diagnostics)}
                 else {(||{
                     let overlay=documents.iter().cloned().collect();
-                    let loaded=store.load(&overlay,&mut diagnostics)?;
+                    let (loaded, index)=compat::load_candidate(&store,overlay,&mut diagnostics)?;
                     initial_sources=loaded.sources.clone();
                     for (path,content) in &documents {
                         if !loaded.sources.iter().any(|source|source.path==*path) {
@@ -60,6 +61,7 @@ impl Worker {
                     let validated=offline::validate_for_coordinator(profile,loaded,store.dependency_root(),&active,&data_dir,SourceLimits::DEFAULT,&mut diagnostics,&deferred,None,&documents)?;
                     // A save of this candidate would be refused; a dry run only warns.
                     diagnostics.extend(restart_diagnostics(&active,&validated.config,&log_files,&startup_downgrades,&validated.sources[0].source,Severity::Warning));
+                    compatibility=Some(CompatReport::new(&index.compatibility,profile.into()));
                     Ok(LoadedConfig {config:validated.config,sources:validated.sources})
                 })()};
             if let Err(error)=&result {
@@ -72,6 +74,7 @@ impl Worker {
             let valid=result.is_ok() && !diagnostics.iter().any(|row|row.severity==Severity::Error);
             let generation_id=format!("{instance}:{generation}");
             let mut response=json!({"valid":valid,"diagnostics":projected,"generation_id":generation_id,"validated_at":timestamp(SystemTime::now())});
+            compat::validation(&mut response, &request.mode, valid, compatibility.as_ref(), sources, &ids, accepted.as_ref());
             if let Some(secrets)=secrets {
                 response["diff"] = match result {
                     Ok(mut loaded) if valid => {

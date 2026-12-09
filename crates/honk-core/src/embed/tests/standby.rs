@@ -361,7 +361,10 @@ fn recovery_validates_without_inventing_a_live_diff() {
     }
     let dir = tempfile::tempdir().unwrap();
     let opts = options(dir.path());
-    let document = std::fs::read_to_string(&opts.initial_config).unwrap();
+    let document = format!(
+        "{}\nglobal {{ log_file: '/private-sentinel' }}\n",
+        std::fs::read_to_string(&opts.initial_config).unwrap()
+    );
     let rt = reopen_with_corrupt_head(dir.path(), || {});
     rt.handle().block_on(async {
         assert_eq!(rt.engine().state().await, "recovery");
@@ -385,6 +388,40 @@ fn recovery_validates_without_inventing_a_live_diff() {
         assert_eq!(result["valid"], true, "{result}");
         assert_eq!(result.get("diff"), Some(&Value::Null));
         assert_eq!(result["generation_id"], Value::Null);
+        let report = &result["x-honk"]["compatibility"];
+        assert!(
+            report["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|i| i["setting"] == "global.log_file"
+                    && i["effect"] == "skipped"
+                    && i["source_id"] == "source-1")
+        );
+        assert!(!report.to_string().contains("private-sentinel"));
+        for (mode, content, valid) in [
+            ("syntax", document.as_str(), true),
+            ("full", "global { nfqueue_enable: true }", false),
+        ] {
+            let result = ok(
+                &r,
+                Method::POST,
+                "/api/v1/config/validate",
+                Some(json!({"mode":mode,"sources":[{"content":content}]})),
+            )
+            .await;
+            assert_eq!(result["valid"], valid, "{result}");
+            assert!(result.get("x-honk").is_none());
+            if !valid {
+                assert!(
+                    result["diagnostics"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|d| d["code"] == "unsupported-embedded-tun-setting")
+                );
+            }
+        }
     });
     rt.shutdown().unwrap();
 }

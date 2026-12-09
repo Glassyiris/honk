@@ -66,7 +66,13 @@ pub(in crate::native_api) async fn get(
         .expect("source snapshot pinned by config publication guard");
     let active = state.diagnostics.read();
     value["generation_id"] = json!(format!("{}:{}", state.instance_id, active.generation));
-    value["x-honk"] = json!({"store": store});
+    let ids: Vec<_> = accepted
+        .update
+        .sources
+        .iter()
+        .map(|source| accepted.ids[&source.path].as_str())
+        .collect();
+    value["x-honk"] = json!({"store": store, "compatibility":accepted.compatibility.project(&ids)});
     let diagnostics = active
         .buckets
         .static_diagnostics

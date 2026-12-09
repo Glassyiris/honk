@@ -12,7 +12,7 @@ use serde_json::Value;
 // Derived from api-standardize e6b0dbab5599689d965bc18a71be67c809d99d0f via
 // doona contract/api-standardize/openapi.yaml, with local extensions including
 // read_only_reason and geodata cron schedules.
-// Local fixture SHA-256: a0741ee15e75a9201478280da10d6be05a6379a1a78e580f3a3adc35abd708dd.
+// Local fixture SHA-256: 5de0282e8372043b96aaf789cdf145af7592a07484eb2d2f1b19444d5e8bb318.
 const CONTRACT: &str = include_str!("../fixtures/native_api_openapi.yaml");
 const CONTRACT_URL: &str = "https://contract.honk.invalid/openapi.json";
 
@@ -443,7 +443,7 @@ async fn config_daemon() -> ConfigDaemon {
     let addr = port.local_addr().unwrap();
     let main = dir.path().join("main.dae");
     let original = format!(
-        "global {{\n data_dir: '{}'\n tproxy_port: 0\n nfqueue_enable: false\n store_subscribe: false\n}}\ninclude {{ 'auth.dae' }}\nrouting {{ fallback: direct }}\n",
+        "global {{\n data_dir: '{}'\n tproxy_port: 0\n nfqueue_enable: false\n store_subscribe: false\n tcp_check_url: 'http://127.0.0.1:9/first', 'http://127.0.0.1:9/unused'\n}}\ninclude {{ 'auth.dae' }}\nrouting {{ fallback: direct }}\n",
         dir.path().display()
     );
     std::fs::write(&main, &original).unwrap();
@@ -510,7 +510,7 @@ async fn full_validate_diff_matches_the_http_contract() {
             .bearer_auth(super::SECRET)
             .json(body)
     };
-    let mut candidate = serde_json::json!({"mode":"full","sources":[{"content":original.replace("fallback: direct","fallback: block")}]});
+    let mut candidate = serde_json::json!({"mode":"full","sources":[{"id":snapshot["sources"][0]["id"],"content":original.replace("fallback: direct","fallback: block")}]});
     let plain: Value = validate(&candidate)
         .send()
         .await
@@ -519,6 +519,15 @@ async fn full_validate_diff_matches_the_http_contract() {
         .await
         .unwrap();
     assert_eq!(plain["valid"], true);
+    assert_eq!(
+        plain["x-honk"]["compatibility"],
+        snapshot["x-honk"]["compatibility"]
+    );
+    let report = &plain["x-honk"]["compatibility"];
+    assert_eq!(report["total_count"], 1);
+    assert_eq!(report["max_items"], 128);
+    assert_eq!(report["items"][0]["code"], "first-http-target");
+    assert!(!report.to_string().contains("/unused"));
     assert!(plain.get("diff").is_none());
     candidate["include_diff"] = true.into();
     check_value(
@@ -667,19 +676,35 @@ async fn exit_ip_admission_discovery_and_block_match_the_wire_contract() {
         .await
         .unwrap();
     assert_eq!(discovery["links"]["x-honk"]["exit_ip"], path);
-    let capabilities = client
-        .get(format!("{base}/api/v1/capabilities"))
-        .bearer_auth(super::SECRET)
-        .send()
-        .await
-        .unwrap()
-        .json::<Value>()
-        .await
-        .unwrap();
+    // Source readback is available before the daemon publishes its running phase.
+    let capabilities = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        loop {
+            let value: Value = client
+                .get(format!("{base}/api/v1/capabilities"))
+                .bearer_auth(super::SECRET)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if value["resources"]["x-honk"]["exit_ip"]["available"] == true {
+                break value;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("mock daemon never admitted exit-IP diagnostics");
     assert_eq!(
         capabilities["resources"]["x-honk"]["exit_ip"]["limits"]["max_active"],
         4
     );
+    for resource in ["config", "config_validate"] {
+        let extension = &capabilities["resources"][resource]["x-honk"];
+        assert_eq!(extension["compatibility"], true);
+        assert_eq!(extension["max_compatibility_items"], 128);
+    }
     let target = json!({"type":"node","node_id":honk_config::config::BLOCK_NODE_ID});
     assert_eq!(request().body("{}").send().await.unwrap().status(), 415);
     for input in [

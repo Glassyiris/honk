@@ -1,5 +1,7 @@
 //! Native file permissions, HTTP projections and configuration work admission.
 
+mod compat;
+pub(crate) use compat::CompatReport;
 mod coordinator;
 #[cfg(all(feature = "embedded", packet_datapath))]
 pub(crate) use coordinator::ConfigCoordinator;
@@ -17,12 +19,20 @@ pub(crate) async fn recovery_validate(
     tokio::task::spawn_blocking(move || {
         let mut docs=Vec::new();let mut ids=HashMap::new();
         for (i,s) in request.sources.into_iter().enumerate(){let path=match s.path {Some(p)=>store.resolve(&p)?,None if i==0=>store.entry().to_owned(),None=>store.entry().with_file_name(format!("source-{}.dae",i+1))};if ids.insert(path.clone(),s.id.unwrap_or_else(||format!("source-{}",i+1))).is_some(){return Err(invalid());} docs.push((path,Arc::<str>::from(s.content)));}
-        let mut notices=Vec::new();let loaded=if request.mode=="syntax" {honk_config::parser::parse_dae_sources(&docs,SourceLimits::DEFAULT,&mut notices)} else {Config::from_dae_sources_in_memory(store.entry(),&docs.into_iter().collect(),SourceLimits::DEFAULT,&mut notices).and_then(|loaded| {
-            super::offline::validate_for_coordinator(super::AdmissionProfile::EmbeddedBareTun,loaded,store.entry().parent(),&Config::default(),&data_dir,SourceLimits::DEFAULT,&mut notices,&[],None,&[]).map(|v|honk_config::parser::LoadedConfig{config:v.config,sources:v.sources})
-        })};
+        let mut notices=Vec::new();
+        let mut compatibility = None;
+        let loaded=if request.mode=="syntax" {honk_config::parser::parse_dae_sources(&docs,SourceLimits::DEFAULT,&mut notices)} else {
+            let profile = super::AdmissionProfile::EmbeddedBareTun;
+            honk_config::parser::load_indexed_dae_sources(store.entry(), &docs.into_iter().collect(), honk_config::parser::SourceAccess::Memory, SourceLimits::DEFAULT, &mut notices).and_then(|(loaded, index)| {
+                let v = super::offline::validate_for_coordinator(profile,loaded,store.entry().parent(),&Config::default(),&data_dir,SourceLimits::DEFAULT,&mut notices,&[],None,&[])?;
+                compatibility = Some(CompatReport::new(&index.compatibility, profile.into()));
+                Ok(honk_config::parser::LoadedConfig {config:v.config,sources:v.sources})
+            })
+        };
         if let Err(e)=&loaded && !notices.contains(&e.diagnostic) {notices.push(*e.diagnostic.clone());}
         let sources=loaded.as_ref().map(|v|v.sources.as_slice()).unwrap_or_default();let valid=loaded.is_ok() && !notices.iter().any(|d|d.severity==Severity::Error);
         let mut response=json!({"valid":valid,"diagnostics":notices.iter().map(|d|project_diagnostic(d,sources,&ids,Some("source-1"))).collect::<Vec<_>>(),"generation_id":null,"validated_at":timestamp(SystemTime::now())});
+        compat::validation(&mut response, &request.mode, valid, compatibility.as_ref(), sources, &ids, None);
         if request.include_diff { response["diff"] = Value::Null; }
         Ok(Json(response).into_response())
     }).await.map_err(|_|unavailable())?
@@ -217,7 +227,7 @@ impl ConfigService {
             clash_secret,
             instance_id,
             operations,
-            sources: Arc::new(AcceptedSources::default()),
+            sources: Arc::new(AcceptedSources::new(profile.into())),
             sender: Mutex::new(None),
             geodata_cancel: Mutex::new(tokio::sync::watch::channel(false).0),
             last_reload: RwLock::new(None),

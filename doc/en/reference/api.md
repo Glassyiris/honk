@@ -433,7 +433,7 @@ When `resources.groups.can_create` is true, `POST /groups` accepts `name`, `poli
 
 `Node.stream_transport` is an optional nullable string projected from accepted Trojan, VMess or VLESS configuration. Its values are `tcp`, `ws`, `grpc` or `xhttp`, and `splithttp` is accepted as an alias for `xhttp`. honk returns null when the value is unrecognized or inapplicable. The field describes configured transport, not negotiation or health.
 
-`protocol` and the TCP and UDP health transports keep their existing meanings. `stream_transport` exposes no credentials, host, path, extra options or link. The local OpenAPI fixture extends the doona contract; its SHA-256 is `a0741ee15e75a9201478280da10d6be05a6379a1a78e580f3a3adc35abd708dd`.
+`protocol` and the TCP and UDP health transports keep their existing meanings. `stream_transport` exposes no credentials, host, path, extra options or link. The local OpenAPI fixture extends the doona contract; its SHA-256 is `5de0282e8372043b96aaf789cdf145af7592a07484eb2d2f1b19444d5e8bb318`.
 
 The fixture pin does not identify a published frontend release.
 
@@ -751,7 +751,9 @@ For a semantic comparison, send `"mode":"full","include_diff":true` when `resour
 
 `diff.base_generation_id` and `base_revision` identify the comparison baseline (revision is null without accepted sources). `changed` covers the listed sections, not the entire configuration. Nodes exclude fetched provider nodes; groups compare configured settings and static membership. Providers and effective named DNS upstreams expose only masked names. Traffic, DNS request and DNS response rules compare ordered occurrences and fallback separately; items use zero-based positions, never expressions. Global, datapath and assets report only a change flag. Each section reports exact counts where applicable and at most 64 items; `truncated` marks omitted items. Names are limited to 128 UTF-8 bytes; unsafe names are withheld. The comparison does not apply the candidate.
 
-An omitted `sources[].id` defaults to `source-1`, `source-2` and so on. IDs are 1–128 bytes of ASCII letters, digits, `-`, `_` or `.`, and unique within the request; they only label diagnostics. Supplied paths must be nonempty and unique. Invalid IDs or paths, or an empty `sources` array, return 400. More than 32 sources return 413, and an unknown `mode` returns 422.
+`GET /api/v1/config` and successful `full` validation return `x-honk.compatibility` for the accepted or candidate source tree. It reports only registered settings and known cases for the daemon or embedded bare TUN, not arbitrary keys. A winning explicit declaration can be `skipped` or `partially_applied`; omitted defaults and unreferenced files are not findings. Each item identifies its source and UTF-8 byte span, without the value, path or credentials. Totals and `by_source` include all matches; `items` shows the first 128 in source order. `requires_restart_to_change` describes an effective change under reload policy; `null` means it depends on which value changes. Syntax-only and invalid requests omit the report. Recovery has no live generation or diff. Both resources advertise `x-honk.compatibility` and `max_compatibility_items` in capabilities.
+
+An omitted `sources[].id` defaults to `source-1`, `source-2` and so on. IDs are 1–128 bytes of ASCII letters, digits, `-`, `_` or `.`, and unique within the request; they label diagnostics and compatibility items. Supplied paths must be nonempty and unique. Invalid IDs or paths, or an empty `sources` array, return 400. More than 32 sources return 413, and an unknown `mode` returns 422.
 
 A diagnostic is `{level,source_id,line,column,span,code,message}`. `level` is `error`, `warning` or `info`. When the parser can locate a source range, `span` is `{start_line,start_column,end_line,end_column}` with one-based lines and UTF-8 byte columns and an exclusive end. Unavailable positions are null.
 

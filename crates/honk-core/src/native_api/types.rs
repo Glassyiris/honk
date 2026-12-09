@@ -510,6 +510,7 @@ pub(super) async fn capabilities(state: &super::NativeState) -> Value {
     };
     let revisions = config.revisions_capability();
     let store = config.store_value();
+    let compat_limit = honk_config::parser::source_edit::compat::MAX_COMPAT_ITEMS;
     json!({
         "observed_at": super::timestamp(std::time::SystemTime::now()),
         "profiles": ["base"],
@@ -519,7 +520,7 @@ pub(super) async fn capabilities(state: &super::NativeState) -> Value {
             "max_json_body_bytes": super::security::MAX_BODY_BYTES,
         },
         "resources": {
-            "config": {"available":config.sources.available(),"writable":config.editable(),"create":config.editable(),"max_bytes":super::config::MAX_CONTENT_BYTES,"max_sources":crate::configuration::MAX_SOURCES,"x-honk":{"create_include_in":can_manage,"store":store["kind"]}},
+            "config": {"available":config.sources.available(),"writable":config.editable(),"create":config.editable(),"max_bytes":super::config::MAX_CONTENT_BYTES,"max_sources":crate::configuration::MAX_SOURCES,"x-honk":{"create_include_in":can_manage,"store":store["kind"],"compatibility":true,"max_compatibility_items":compat_limit}},
             "x-honk": {
                 "config_export": {"available":config.sources.available()},
                 "config_import": config.import_capability(),
@@ -534,7 +535,7 @@ pub(super) async fn capabilities(state: &super::NativeState) -> Value {
                 "runtime_mode": super::mode::capability(state).await,
                 "exit_ip": state.observation.exit_ip.capability(state),
             },
-            "config_validate": {"available":config.running(),"modes":["syntax","full"],"max_bytes":crate::configuration::MAX_SOURCE_BYTES,"max_sources":crate::configuration::MAX_SOURCES,"x-honk":{"diff":true}},
+            "config_validate": {"available":config.running(),"modes":["syntax","full"],"max_bytes":crate::configuration::MAX_SOURCE_BYTES,"max_sources":crate::configuration::MAX_SOURCES,"x-honk":{"diff":true,"compatibility":true,"max_compatibility_items":compat_limit}},
             "runtime": {"available": true},
             "runtime_memory": {"available":true,"metrics":telemetry.metrics()},
             "runtime_outbounds": {"available":true},

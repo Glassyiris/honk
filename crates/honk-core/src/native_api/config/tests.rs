@@ -1,5 +1,6 @@
 //! File-authority regressions through real HTTP, reload publication and supervisor handoff.
 
+mod compat;
 mod creation;
 mod database;
 mod diff;

@@ -27,3 +27,4 @@ Fixed
 - Node and group health now count completed probe rounds, including network warm and UDP dial failures. A ten-round window reports successes and the RTT difference between the last two successes without affecting routing or ranking.
 - Native log streams expose bounded dial, subscription and geodata failure reasons and TUN lifecycle events without peer addresses or raw errors. TCP and UDP dial audits share a 500 ms cooldown.
 - The native API can explicitly query a node or group's public IPv4 and IPv6 egress through its full selected route, without changing health or advancing selection. The fixed Cloudflare HTTPS peers see the queried egress address.
+- Native configuration readback and successful full validation identify explicitly declared settings that are ignored or only partly applied, with source ranges and full counts even when the item list is truncated.

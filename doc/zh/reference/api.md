@@ -418,7 +418,7 @@ Score 的 `previous_leaf_node_id` 和 `previous_member_id` 分开记录：仅有
 
 `Node.stream_transport` 是可选、可为 null 的字符串，反映已接受的 Trojan/VMess/VLESS 配置：`tcp`、`ws`、`grpc` 或 `xhttp`，包括 `splithttp` 别名。无法识别或不适用时，honk 返回 null。这个字段表示配置的传输方式，不表示协商结果或健康状态。
 
-`protocol` 和 TCP/UDP 健康传输字段的含义不变。`stream_transport` 不暴露凭据、主机名、路径、额外选项或链接。本地 OpenAPI 文件扩展了 doona 契约，其 SHA-256 为 `a0741ee15e75a9201478280da10d6be05a6379a1a78e580f3a3adc35abd708dd`。
+`protocol` 和 TCP/UDP 健康传输字段的含义不变。`stream_transport` 不暴露凭据、主机名、路径、额外选项或链接。本地 OpenAPI 文件扩展了 doona 契约，其 SHA-256 为 `5de0282e8372043b96aaf789cdf145af7592a07484eb2d2f1b19444d5e8bb318`。
 
 这个固定版本不代表已发布的前端版本。
 
@@ -699,7 +699,9 @@ warning 里有源 ID 和按列表方式遮蔽的路径。换成任何源里都�
 
 `diff.base_generation_id` 和 `base_revision` 标识比较基线；没有已接受的源时，修订号为 `null`。`changed` 仅涵盖列出的部分。节点排除订阅拉取的节点，组比较配置选项与静态成员，订阅和生效的具名 DNS 上游只显示遮蔽后的名称。流量、DNS 请求和响应规则按出现次数与顺序比较，单独报告兜底变化，条目只含从 0 开始的位置。全局配置、数据路径和资源只报告是否变化。各部分的计数不截断，最多列出 64 项，超出时 `truncated` 为真。名称最多 128 个 UTF-8 字节，不安全的名称不显示。比较不会应用候选配置。
 
-省略的 `sources[].id` 依次默认为 `source-1`、`source-2`，以此类推。ID 是 1–128 字节的 ASCII 字母、数字、`-`、`_` 或 `.`，在请求内唯一，只用于标注诊断。提供的路径必须非空且唯一。ID 或路径无效、`sources` 是空数组时返回 400；来源超过 32 个返回 413；`mode` 未知返回 422。
+`GET /api/v1/config` 和通过 `full` 验证的响应在 `x-honk.compatibility` 中报告已接受或候选源树的兼容情况。范围仅限守护进程或嵌入式裸 TUN 下已登记的配置键和已核实的场景，不检查任意键名。生效的显式声明可标为 `skipped` 或 `partially_applied`；省略的默认值和未引用的文件不计入。条目给出源 ID 和 UTF-8 字节范围，不返回原始值、路径或凭据。总数和 `by_source` 包含全部匹配，`items` 按源码顺序最多显示 128 项。`requires_restart_to_change` 表示修改有效设置是否需要重启；`null` 表示取决于具体改动。仅检查语法或验证失败时不返回报告。恢复模式没有活动代次或差异。两个资源都在能力声明中提供 `x-honk.compatibility` 和 `max_compatibility_items`。
+
+省略的 `sources[].id` 依次默认为 `source-1`、`source-2`，以此类推。ID 是 1–128 字节的 ASCII 字母、数字、`-`、`_` 或 `.`，在请求内唯一，用于标注诊断和兼容项。提供的路径必须非空且唯一。ID 或路径无效、`sources` 是空数组时返回 400；来源超过 32 个返回 413；`mode` 未知返回 422。
 
 诊断对象是 `{level,source_id,line,column,span,code,message}`。`level` 为 `error`、`warning` 或 `info`。解析器能定位源码范围时，`span` 为 `{start_line,start_column,end_line,end_column}`。行号和 UTF-8 字节列均从 1 开始，终点不包含在范围内。无法定位的位置为 `null`。
 
