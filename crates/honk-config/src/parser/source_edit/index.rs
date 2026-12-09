@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 
+use super::compat::{CompatFacts, Declarations, Key};
 use super::{BodySyntax, Document, Source, SourceEditError, SourceSnapshot, Span, read};
 use crate::parser::{diagnostics::ParserDiagnostics, dns, entries, routing};
 use crate::{dns::DnsUpstream, types::DnsProtocol};
@@ -103,6 +104,7 @@ impl UpstreamDisplay {
 
 #[derive(Clone, Debug, Default)]
 pub struct SourceIndex {
+    pub compatibility: CompatFacts,
     pub routing: RuleSourceList,
     pub dns_request: RuleSourceList,
     pub dns_response: RuleSourceList,
@@ -114,17 +116,9 @@ pub struct SourceIndex {
 
 impl SourceIndex {
     pub fn build(sources: &[SourceSnapshot]) -> Result<Self, SourceEditError> {
-        let mut index = Self::default();
-        let Some(first) = sources.first() else {
-            return Ok(index);
-        };
         let mut notices = Vec::new();
-        let mut ordinals = HashMap::with_capacity(sources.len());
         let mut documents = Vec::with_capacity(sources.len());
-        for (ordinal, source) in sources.iter().enumerate() {
-            if ordinals.insert(source.source.index(), ordinal).is_some() {
-                return Err(SourceEditError::default());
-            }
+        for source in sources {
             documents.push(
                 Document::parse_attempt(
                     Source::new(&source.content, source.source.clone()),
@@ -134,6 +128,26 @@ impl SourceIndex {
                 .map_err(|_| SourceEditError::default())?,
             );
         }
+        Self::from_documents(&documents)
+    }
+
+    pub(in crate::parser) fn from_documents(
+        documents: &[Document<'_>],
+    ) -> Result<Self, SourceEditError> {
+        let mut index = Self::default();
+        let Some(first) = documents.first() else {
+            return Ok(index);
+        };
+        let mut ordinals = HashMap::with_capacity(documents.len());
+        for (i, doc) in documents.iter().enumerate() {
+            if ordinals
+                .insert(doc.source().reference().index(), i)
+                .is_some()
+            {
+                return Err(SourceEditError::default());
+            }
+        }
+        let mut notices = Vec::new();
         let locate = |span: Span| {
             let source_index = ordinals[&span.source];
             let source = documents[source_index].source();
@@ -164,9 +178,28 @@ impl SourceIndex {
                 .span,
             }
         };
+        let mut compat = Declarations::default();
+        let mut diagnostics = ParserDiagnostics::new(&mut notices, first.source().reference());
         let (mut routes, mut dns_sections, mut subs) = (Vec::new(), Vec::new(), Vec::new());
         for section in documents.iter().flat_map(Document::sections) {
             match section.header() {
+                "global" => compat.fields("global", &section, locate, &mut diagnostics),
+                "datapath" | "experimental" => {
+                    for block in section
+                        .body()
+                        .into_iter()
+                        .flatten()
+                        .filter(|b| b.is_block())
+                    {
+                        let path = match (section.header(), block.header()) {
+                            ("datapath", "tun") => "datapath.tun",
+                            ("experimental", "native_api") => "experimental.native_api",
+                            ("experimental", "clash_api") => "experimental.clash_api",
+                            _ => continue,
+                        };
+                        compat.fields(path, &block, locate, &mut diagnostics);
+                    }
+                }
                 "routing" => {
                     index.routing.fallback_anchor = Some(anchor(section.span()));
                     routes.push(section);
@@ -180,6 +213,7 @@ impl SourceIndex {
                         .flatten()
                     {
                         if let Some(name) = read::block_header(&group) {
+                            compat.group(name.raw(), &group, locate);
                             index
                                 .groups
                                 .insert(name.raw().to_owned(), locate(group.span()));
@@ -189,7 +223,6 @@ impl SourceIndex {
                 _ => {}
             }
         }
-        let mut diagnostics = ParserDiagnostics::new(&mut notices, first.source.clone());
         routing::parse_section_indexed(&routes, &mut diagnostics, |route| {
             let (statement, expression, ordinal) = match route {
                 routing::IndexedRoute::Rule {
@@ -210,7 +243,9 @@ impl SourceIndex {
         })
         .map_err(|_| SourceEditError::default())?;
         dns::parse_section_indexed(&dns_sections, &mut diagnostics, |event| match event {
-            dns::IndexedDns::Upstream(upstream, span) => {
+            dns::IndexedDns::Bind(span) => compat.host_field(Key::Bind, locate(span)),
+            dns::IndexedDns::Upstream(upstream, span, folded) => {
+                compat.upstream(&upstream.name, folded, locate(span));
                 index.upstreams.insert(
                     upstream.name.clone(),
                     (locate(span), UpstreamDisplay::from_upstream(upstream)),
@@ -261,6 +296,7 @@ impl SourceIndex {
             },
         )
         .map_err(|_| SourceEditError::default())?;
+        index.compatibility = compat.finish();
         Ok(index)
     }
 }

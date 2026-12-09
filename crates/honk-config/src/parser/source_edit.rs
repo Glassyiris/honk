@@ -8,6 +8,7 @@ use super::read::{self, Text};
 use super::sources::SourceSnapshot;
 use crate::diagnostic::Severity;
 
+pub mod compat;
 mod group_rename;
 mod index;
 mod subscription;

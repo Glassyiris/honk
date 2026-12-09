@@ -20,8 +20,8 @@ use experimental::parse_experimental_section;
 use groups::{parse_group_section, resolve_group_filters_inner};
 use scalars::parse_global_section;
 pub use sources::{
-    LoadedConfig, SourceLimits, SourceSnapshot, check_dae_source, load_dae_sources,
-    load_dae_sources_in_memory, parse_dae_sources,
+    LoadedConfig, SourceAccess, SourceLimits, SourceSnapshot, check_dae_source, load_dae_sources,
+    load_dae_sources_in_memory, load_indexed_dae_sources, parse_dae_sources,
 };
 
 #[cfg(test)]
@@ -106,10 +106,13 @@ pub(crate) fn parse_dae_config_file_attempt(
         path.as_ref(),
         &HashMap::new(),
         SourceLimits::UNLIMITED,
-        entry_input,
-        true,
+        SourceAccess::File,
         diagnostics,
         semantic,
+        sources::Capture {
+            entry: entry_input,
+            index: None,
+        },
     )
     .map(|loaded| loaded.config)
 }
@@ -118,11 +121,12 @@ fn parse_dae_file_inner(
     path: &Path,
     overlay: &HashMap<PathBuf, Arc<str>>,
     limits: SourceLimits,
-    entry_input: Option<Arc<str>>,
-    disk: bool,
+    access: SourceAccess,
     diagnostics: &mut ParserDiagnostics<'_>,
     semantic: &mut bool,
+    capture: sources::Capture<'_>,
 ) -> Result<LoadedConfig, ParseFailure> {
+    let disk = matches!(access, SourceAccess::File);
     let entry = if !disk {
         sources::lexical_source_path(path)
     } else if overlay.contains_key(path) {
@@ -163,7 +167,7 @@ fn parse_dae_file_inner(
         stack: Vec::new(),
         saw_include: false,
         entry_input: Arc::from(""),
-        supplied_entry: entry_input,
+        supplied_entry: capture.entry,
         overlay,
         disk,
         limits,
@@ -187,10 +191,21 @@ fn parse_dae_file_inner(
         }
     };
     match parse_documents(&documents, diagnostics) {
-        Ok(config) => Ok(LoadedConfig {
-            config,
-            sources: loader.sources,
-        }),
+        Ok(config) => {
+            if let Some(index) = capture.index {
+                *index = source_edit::SourceIndex::from_documents(&documents).map_err(|_| {
+                    sources::source_error(
+                        diagnostics.source(),
+                        "source-index-unavailable",
+                        "configuration declarations cannot be indexed",
+                    )
+                })?;
+            }
+            Ok(LoadedConfig {
+                config,
+                sources: loader.sources,
+            })
+        }
         Err(err) => {
             *semantic = loader.saw_include || !is_structured_document(&loader.entry_input);
             match err {

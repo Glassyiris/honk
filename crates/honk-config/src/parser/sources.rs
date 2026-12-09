@@ -84,7 +84,15 @@ pub fn load_dae_sources(
     limits: SourceLimits,
     diagnostics: &mut Vec<DetailedDiagnostic>,
 ) -> Result<LoadedConfig, DetailedConfigError> {
-    let result = load_attempt(path, overlay, limits, None, true, diagnostics, &mut false);
+    let result = load_attempt(
+        path,
+        overlay,
+        limits,
+        SourceAccess::File,
+        diagnostics,
+        &mut false,
+        Capture::default(),
+    );
     finish_attempt(result, diagnostics)
 }
 
@@ -100,34 +108,71 @@ pub fn load_dae_sources_in_memory(
     limits: SourceLimits,
     diagnostics: &mut Vec<DetailedDiagnostic>,
 ) -> Result<LoadedConfig, DetailedConfigError> {
-    let result = load_attempt(path, sources, limits, None, false, diagnostics, &mut false);
+    let result = load_attempt(
+        path,
+        sources,
+        limits,
+        SourceAccess::Memory,
+        diagnostics,
+        &mut false,
+        Capture::default(),
+    );
     finish_attempt(result, diagnostics)
+}
+
+/// Source authority for an indexed validation. Memory trees never open local files.
+pub enum SourceAccess {
+    File,
+    Memory,
+}
+
+#[derive(Default)]
+pub(super) struct Capture<'a> {
+    pub entry: Option<Arc<str>>,
+    pub index: Option<&'a mut super::source_edit::SourceIndex>,
+}
+
+/// Build the source index before the loader releases its parsed documents.
+pub fn load_indexed_dae_sources(
+    path: &Path,
+    overlay: &HashMap<PathBuf, Arc<str>>,
+    access: SourceAccess,
+    limits: SourceLimits,
+    diagnostics: &mut Vec<DetailedDiagnostic>,
+) -> Result<(LoadedConfig, super::source_edit::SourceIndex), DetailedConfigError> {
+    let mut index = super::source_edit::SourceIndex::default();
+    let result = load_attempt(
+        path,
+        overlay,
+        limits,
+        access,
+        diagnostics,
+        &mut false,
+        Capture {
+            entry: None,
+            index: Some(&mut index),
+        },
+    );
+    finish_attempt(result, diagnostics).map(|loaded| (loaded, index))
 }
 
 pub(super) fn load_attempt(
     path: &Path,
     overlay: &HashMap<PathBuf, Arc<str>>,
     limits: SourceLimits,
-    entry_input: Option<Arc<str>>,
-    disk: bool,
+    access: SourceAccess,
     diagnostics: &mut Vec<DetailedDiagnostic>,
     semantic: &mut bool,
+    capture: Capture<'_>,
 ) -> Result<LoadedConfig, DetailedConfigError> {
     let source = DiagnosticSources::new(Some(path.to_path_buf())).root();
     let mut sink = ParserDiagnostics::new(diagnostics, source);
-    let result = super::parse_dae_file_inner(
-        path,
-        overlay,
-        limits,
-        entry_input,
-        disk,
-        &mut sink,
-        semantic,
-    )
-    .map_err(|error| match error {
-        ParseFailure::Detailed(error) => error,
-        ParseFailure::Legacy(error) => sink.error(error),
-    });
+    let result =
+        super::parse_dae_file_inner(path, overlay, limits, access, &mut sink, semantic, capture)
+            .map_err(|error| match error {
+                ParseFailure::Detailed(error) => error,
+                ParseFailure::Legacy(error) => sink.error(error),
+            });
     sink.finish();
     result
 }
