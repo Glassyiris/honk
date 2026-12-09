@@ -460,7 +460,7 @@ warning。
 
 只有 `GET /api/v1/nodes/{node_id}` 返回 `health[].history`：每个健康键最多保留最近 10 次成功探测，从旧到新列出 `observed_at` 和 `latency_ms`。失败不会写入或清空历史。节点列表和组响应不含此字段。
 
-节点和组的健康行从首轮完成后开始返回 `stability`。`window` 固定为 10，`attempts` 是窗口内已完成的轮数，`successes` 是其中的成功轮数。`jitter_ms` 是窗口内最近两次成功 RTT 之差的绝对值，不足两次时为 null。全部失败仍报告零次成功。相同或更早的时间戳不推进窗口。自定义组探测更换实际叶节点或替换记录时重新计数。
+节点和组的健康行从首轮完成后开始返回 `stability`。`window` 固定为 10，`attempts` 是窗口内已完成的轮数，`successes` 是其中的成功轮数。`jitter_ms` 是窗口内最近两次成功 RTT 之差的绝对值，不足两次时为 null。全部失败仍报告零次成功。自定义组探测更换实际叶节点或替换记录时重新计数。
 
 HTTP 尝试多个地址时，节点按地址族每轮计一次，自定义组检查每轮计一次。网络预热失败报告 `error: "warm_failed"`；UDP 拨号失败按选定的 DNS 或 QUIC 测量类型报告，延迟为 null。取消和本地拒绝不产生失败样本。
 
@@ -475,7 +475,7 @@ HTTP 尝试多个地址时，节点按地址族每轮计一次，自定义组检
 
 GET 不会推进 URLTest、轮询或 Score 状态。`icon` 返回通过配置校验、并已遮蔽 listener secret 的 HTTP(S) URL 或 data URI；没配置时为 null，honk 不去猜，也不抓取图标。
 
-在同一个测量 key 上，完成时间早于已保留样本的健康数据会被丢弃。但如果已保留样本的时间晚于当前系统时钟，也就是时钟回拨过，新样本会被接受。同一时间戳的重放只更新该行，不会在平均值里重复计入。针对特定组的样本最多保留 4096 个测量 key。
+节点和组的稳定性窗口与延迟均值对每个测量键使用同一时序规则。同一时间戳的重放只更新该行，不重复计数。较早完成的样本会被丢弃，除非系统时钟回拨后，已保留的时间戳晚于当前时间。新接受的探测轮次推进窗口；成功的 RTT 也更新延迟均值。组专用样本最多保留 4096 个测量键。
 
 容量满时用第二次机会替换，而不是严格淘汰最久未更新的 key：扫描器自上次经过之后刷新过的 key 会被跳过，所以一直有刷新的 key 比长期没更新的 key 留得更久。
 
@@ -701,6 +701,8 @@ warning 里有源 ID 和按列表方式遮蔽的路径。换成任何源里都�
 
 `GET /api/v1/config` 和通过 `full` 验证的响应在 `x-honk.compatibility` 中报告已接受或候选源树的兼容情况。范围仅限守护进程或嵌入式裸 TUN 下已登记的配置键和已核实的场景，不检查任意键名。生效的显式声明可标为 `skipped` 或 `partially_applied`；省略的默认值和未引用的文件不计入。条目给出源 ID 和 UTF-8 字节范围，不返回原始值、路径或凭据。总数和 `by_source` 包含全部匹配，`items` 按源码顺序最多显示 128 项。`requires_restart_to_change` 表示修改有效设置是否需要重启；`null` 表示取决于具体改动。仅检查语法或验证失败时不返回报告。恢复模式没有活动代次或差异。两个资源都在能力声明中提供 `x-honk.compatibility` 和 `max_compatibility_items`。
 
+`Selector` 组只在注册自动探测时跳过 `group.check_url`；显式发起的原生 HTTP 组探测仍会使用它。`tcp+udp://` 仅在 `dns.upstream` 中折叠为 UDP；在 `dns.bind` 中仍同时启用 TCP 和 UDP。
+
 省略的 `sources[].id` 依次默认为 `source-1`、`source-2`，以此类推。ID 是 1–128 字节的 ASCII 字母、数字、`-`、`_` 或 `.`，在请求内唯一，用于标注诊断和兼容项。提供的路径必须非空且唯一。ID 或路径无效、`sources` 是空数组时返回 400；来源超过 32 个返回 413；`mode` 未知返回 422。
 
 诊断对象是 `{level,source_id,line,column,span,code,message}`。`level` 为 `error`、`warning` 或 `info`。解析器能定位源码范围时，`span` 为 `{start_line,start_column,end_line,end_column}`。行号和 UTF-8 字节列均从 1 开始，终点不包含在范围内。无法定位的位置为 `null`。
@@ -898,7 +900,7 @@ JSON 转义会让修订比源文件本身更大。单个修订的 JSON 超过 16
 
 `POST /api/v1/x-honk/exit-ip` 只接受 JSON，不接受查询参数：`{"target":{"type":"node","node_id":"…"},"ip_version":"auto"}`。查询组时改用 `{"type":"group","group_id":"…"}`。内外层均拒绝未知字段。已获准的 Live 发现响应和 `capabilities.resources["x-honk"].exit_ip` 公布此端点，Recovery 不提供。
 
-`ipv4`、`ipv6` 只查指定地址族。默认 `auto` 先查 IPv4，失败且未超时或取消才查 IPv6；`both` 在同一个 8 秒 I/O 期限内查询两族。HTTP 200 返回 `observed_at`、`target`、`ip_version`、`ipv4` 和 `ipv6`。未查询的地址族为 null；每个已查询行含 `ip`、本族实际末跳 `resolved_node_id`、固定 `target` URL、可空的静态 `error` 和真实首跳 `socket_error`。允许部分成功；冷启动时有歧义或负载均衡未固定时不猜出口。响应不含原始正文或错误文本。
+`ipv4`、`ipv6` 只查指定地址族。默认 `auto` 先查 IPv4；仅当 IPv4 因 `timeout` 和 `cancelled` 以外的原因失败，且共享的 8 秒期限仍有余量时，才尝试 IPv6。`both` 在同一期限内查询两族。HTTP 200 返回 `observed_at`、`target`、`ip_version`、`ipv4` 和 `ipv6`。未查询的地址族为 null；每个已查询行含 `ip`、本族实际末跳 `resolved_node_id`、固定 `target` URL、可空的静态 `error` 和真实首跳 `socket_error`。允许部分成功；冷启动时有歧义或负载均衡未固定时不猜出口。响应不含原始正文或错误文本。
 
 此显式请求会向 Cloudflare 的 `https://1.1.1.1/cdn-cgi/trace` 或 `https://[2606:4700:4700::1111]/cdn-cgi/trace` 披露出口 IP。客户端验证证书的 IP SAN，不跟随重定向，响应正文上限为 4096 字节。查询不推进选择或写入健康数据；各跳使用临时会话，WireGuard 共享控制平面的隧道注册表，查询不会关闭生产隧道。Standby 不自动查询。未知 ID 返回 404；4 个名额已满、正在排空或引擎不可用时返回 503。限速为每分钟 30 次，超限返回 429 及 `Retry-After`。
 

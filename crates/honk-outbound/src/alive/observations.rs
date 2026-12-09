@@ -987,13 +987,6 @@ mod tests {
                 jitter: None
             }
         );
-        println!(
-            "layout stability={} retained={} group={} averages={}",
-            std::mem::size_of::<StabilityWindow>(),
-            std::mem::size_of::<RetainedHealth>(),
-            std::mem::size_of::<GroupHealthObservation>(),
-            std::mem::size_of::<LatencyAverages>()
-        );
     }
 
     #[test]

@@ -458,7 +458,7 @@ warning。
 
 僅 `GET /api/v1/nodes/{node_id}` 回傳 `health[].history`：每個健康狀態鍵最多保留最近 10 次成功探測，依舊到新列出 `observed_at` 與 `latency_ms`。失敗不會寫入或清除紀錄。節點清單與群組回應不含此欄位。
 
-節點與群組的健康列從第一輪完成後開始回傳 `stability`。`window` 固定為 10，`attempts` 是視窗內已完成的輪數，`successes` 是其中的成功輪數。`jitter_ms` 是視窗內最近兩次成功 RTT 差值的絕對值，不足兩次時為 null。即使全部失敗，仍回報零次成功。相同或更早的時間戳記不推進視窗。自訂群組探測改用另一個葉節點或替換紀錄時重新計數。
+節點與群組的健康列從第一輪完成後開始回傳 `stability`。`window` 固定為 10，`attempts` 是視窗內已完成的輪數，`successes` 是其中的成功輪數。`jitter_ms` 是視窗內最近兩次成功 RTT 差值的絕對值，不足兩次時為 null。即使全部失敗，仍回報零次成功。自訂群組探測改用另一個葉節點或替換紀錄時重新計數。
 
 HTTP 嘗試多個位址時，節點依位址族每輪計一次，自訂群組檢查每輪計一次。網路預熱失敗回報 `error: "warm_failed"`；UDP 撥號失敗依選定的 DNS 或 QUIC 測量類型回報，延遲為 null。取消與本機拒絕不產生失敗樣本。
 
@@ -473,7 +473,7 @@ HTTP 嘗試多個位址時，節點依位址族每輪計一次，自訂群組檢
 
 GET 不會推進 URLTest、輪詢或 Score 狀態。`icon` 回傳通過設定驗證、並已遮蔽 listener secret 的 HTTP(S) URL 或 data URI；沒設定時為 null，honk 不會去猜，也不抓取圖示。
 
-在同一個測量 key 上，完成時間早於已保留樣本的健康資料會被丟棄。但如果已保留樣本的時間晚於目前系統時鐘，也就是時鐘回撥過，新樣本會被接受。同一時間戳記的重放只更新該列，不會在平均值中重複計入。針對特定群組的樣本最多保留 4096 個測量 key。
+節點與群組的穩定性視窗和延遲平均值，對每個測量鍵使用相同的時序規則。相同時間戳記的重播只更新該列，不重複計數。較早完成的樣本會被捨棄，除非系統時鐘回撥後，已保留的時間戳記晚於目前時間。新接受的探測輪次會推進視窗；成功的 RTT 也會更新延遲平均值。群組專用樣本最多保留 4096 個測量鍵。
 
 容量滿時採第二次機會替換，而不是嚴格淘汰最久未更新的 key：掃描器自上次經過之後重新整理過的 key 會被跳過，因此一直有在重新整理的 key 比長期沒更新的 key 留得更久。
 
@@ -699,6 +699,8 @@ warning 中有來源 ID 與依清單方式遮蔽的路徑。換成任何來源�
 
 `GET /api/v1/config` 與通過 `full` 驗證的回應，在 `x-honk.compatibility` 中列出已接受或候選來源樹的相容情形。範圍僅限常駐程式或嵌入式裸 TUN 中已登錄的設定鍵與已查證的情境，不檢查任意鍵名。生效的明確宣告可標為 `skipped` 或 `partially_applied`；省略的預設值及未引用的檔案不計入。每個項目提供來源 ID 與 UTF-8 位元組範圍，不回傳原始值、路徑或憑證。總數與 `by_source` 包含所有符合的項目，`items` 依原始碼順序最多顯示 128 項。`requires_restart_to_change` 表示變更有效設定是否需要重新啟動；`null` 表示取決於實際變更。僅檢查語法或驗證失敗時不回傳報告。復原模式沒有使用中的世代或差異。兩種資源都在能力宣告中提供 `x-honk.compatibility` 與 `max_compatibility_items`。
 
+`Selector` 群組只在註冊自動探測時略過 `group.check_url`；明確發起的原生 HTTP 群組探測仍會使用它。`tcp+udp://` 只在 `dns.upstream` 中折合為 UDP；在 `dns.bind` 中仍會同時啟用 TCP 與 UDP。
+
 省略的 `sources[].id` 依序預設為 `source-1`、`source-2`，以此類推。ID 是 1–128 位元組的 ASCII 字母、數字、`-`、`_` 或 `.`，在請求內唯一，用於標註診斷及相容性項目。提供的路徑必須非空且唯一。ID 或路徑無效、`sources` 是空陣列時回傳 400；來源超過 32 個回傳 413；`mode` 未知回傳 422。
 
 診斷物件是 `{level,source_id,line,column,span,code,message}`。`level` 為 `error`、`warning` 或 `info`。解析器能定位原始碼範圍時，`span` 為 `{start_line,start_column,end_line,end_column}`。行號與 UTF-8 位元組欄位皆從 1 開始，範圍不含終點。無法定位的位置為 `null`。
@@ -892,7 +894,7 @@ JSON 轉義會讓修訂比原始檔本身更大。單一修訂的 JSON 超過 16
 
 `POST /api/v1/x-honk/exit-ip` 只接受 JSON，不接受查詢參數：`{"target":{"type":"node","node_id":"…"},"ip_version":"auto"}`。查詢群組時請改用 `{"type":"group","group_id":"…"}`。內外層皆拒絕未知欄位。獲准的 Live 探索回應與 `capabilities.resources["x-honk"].exit_ip` 會列出此端點，Recovery 不提供。
 
-`ipv4`、`ipv6` 只查指定的位址族。預設 `auto` 先查 IPv4，失敗且未逾時或取消才查 IPv6；`both` 在同一個 8 秒 I/O 期限內查詢兩族。HTTP 200 回傳 `observed_at`、`target`、`ip_version`、`ipv4` 與 `ipv6`。未查詢的位址族為 null；每個已查詢列包含 `ip`、該族實際末跳的 `resolved_node_id`、固定的 `target` URL、可為 null 的靜態 `error` 及實際首跳的 `socket_error`。允許部分成功；冷啟動選擇不明確或負載平衡未固定時，不推測出口。回應不包含原始本文或錯誤文字。
+`ipv4`、`ipv6` 只查指定的位址族。預設 `auto` 先查 IPv4；只有在 IPv4 因 `timeout` 和 `cancelled` 以外的原因失敗，且共用的 8 秒期限尚有剩餘時間時，才嘗試 IPv6。`both` 在同一期限內查詢兩族。HTTP 200 回傳 `observed_at`、`target`、`ip_version`、`ipv4` 與 `ipv6`。未查詢的位址族為 null；每個已查詢列包含 `ip`、該族實際末跳的 `resolved_node_id`、固定的 `target` URL、可為 null 的靜態 `error` 及實際首跳的 `socket_error`。允許部分成功；冷啟動選擇不明確或負載平衡未固定時，不推測出口。回應不包含原始本文或錯誤文字。
 
 這項明確請求會向 Cloudflare 的 `https://1.1.1.1/cdn-cgi/trace` 或 `https://[2606:4700:4700::1111]/cdn-cgi/trace` 揭露出口 IP。用戶端驗證憑證的 IP SAN、不跟隨重新導向，回應本文上限為 4096 位元組。查詢不推進選擇或寫入健康資料；各跳使用暫時工作階段，WireGuard 共用控制平面的通道登錄表，查詢不會關閉正式通道。Standby 不會自動查詢。未知 ID 回傳 404；4 個名額已滿、正在排空或引擎無法使用時回傳 503。每分鐘最多 30 次，超過時回傳 429 與 `Retry-After`。
 

@@ -92,7 +92,6 @@ pub(crate) struct ResponseBody {
 
 #[cfg(feature = "clash-api")]
 impl ResponseBody {
-    /// The next data of the body; `None` at its end.
     pub(crate) async fn chunk(&mut self) -> hyper::Result<Option<bytes::Bytes>> {
         next_chunk(&mut self.body).await
     }

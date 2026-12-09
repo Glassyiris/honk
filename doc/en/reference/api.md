@@ -484,7 +484,7 @@ A health row has `transport` (`tcp`, `udp`), `purpose` (`data`, `dns`), `ip_vers
 
 Only `GET /api/v1/nodes/{node_id}` adds `health[].history`: up to ten successful probes for that health key, oldest first, each with `observed_at` and `latency_ms`. Failures do not enter or clear this history. Node lists and group responses omit it.
 
-Node and group health rows report `stability` after the first completed round. `window` is 10; `attempts` counts retained rounds and `successes` counts healthy rounds among them. `jitter_ms` is the absolute RTT difference between the two latest successes in that window, or null if there are fewer than two. A window of failures still reports zero successes. Duplicate or older timestamps do not advance it. Switching the measured leaf or replacing a custom group row starts a new window.
+Node and group health rows report `stability` after the first completed round. `window` is 10; `attempts` counts retained rounds and `successes` counts healthy rounds among them. `jitter_ms` is the absolute RTT difference between the two latest successes in that window, or null if there are fewer than two. A window of failures still reports zero successes. Switching the measured leaf or replacing a custom group row starts a new window.
 
 Trying several HTTP addresses counts once per family for a node, or once per custom group check. A network warm-up failure has `error: "warm_failed"`; a UDP dial failure carries the intended DNS or QUIC measurement with null latency. Cancellation and local refusal produce no failure sample.
 
@@ -501,7 +501,7 @@ Group-specific samples preserve the measured member and leaf rather than rebindi
 
 An absent icon is null; honk never guesses one.
 
-A health completion older than the retained sample for the same key is discarded, unless the retained sample lies in the future because the system clock stepped back. A replay at the same timestamp updates the row without counting twice in the averages. Group-specific samples keep at most 4096 measurement keys.
+Node and group windows and latency averages use the same rule for each measurement key. A replay at the same timestamp updates the row but counts only once. An older completion is discarded unless the retained timestamp is now in the future after a clock rollback. A newly accepted round advances the window; a successful RTT also updates the latency averages. Group-specific samples keep at most 4096 measurement keys.
 
 When the table is full, replacement is second-chance rather than strict least-recently-updated. A key refreshed since the scan last passed it is skipped, so a continuously refreshed key outlives stale ones.
 
@@ -753,6 +753,8 @@ For a semantic comparison, send `"mode":"full","include_diff":true` when `resour
 
 `GET /api/v1/config` and successful `full` validation return `x-honk.compatibility` for the accepted or candidate source tree. It reports only registered settings and known cases for the daemon or embedded bare TUN, not arbitrary keys. A winning explicit declaration can be `skipped` or `partially_applied`; omitted defaults and unreferenced files are not findings. Each item identifies its source and UTF-8 byte span, without the value, path or credentials. Totals and `by_source` include all matches; `items` shows the first 128 in source order. `requires_restart_to_change` describes an effective change under reload policy; `null` means it depends on which value changes. Syntax-only and invalid requests omit the report. Recovery has no live generation or diff. Both resources advertise `x-honk.compatibility` and `max_compatibility_items` in capabilities.
 
+For a Selector group, `group.check_url` is skipped only for automatic probe registration; an explicit native HTTP group probe still uses it. `tcp+udp://` selects UDP alone in `dns.upstream`, not in `dns.bind`, where it enables both transports.
+
 An omitted `sources[].id` defaults to `source-1`, `source-2` and so on. IDs are 1–128 bytes of ASCII letters, digits, `-`, `_` or `.`, and unique within the request; they label diagnostics and compatibility items. Supplied paths must be nonempty and unique. Invalid IDs or paths, or an empty `sources` array, return 400. More than 32 sources return 413, and an unknown `mode` returns 422.
 
 A diagnostic is `{level,source_id,line,column,span,code,message}`. `level` is `error`, `warning` or `info`. When the parser can locate a source range, `span` is `{start_line,start_column,end_line,end_column}` with one-based lines and UTF-8 byte columns and an exclusive end. Unavailable positions are null.
@@ -955,7 +957,7 @@ To recover from a damaged database:
 
 `POST /api/v1/x-honk/exit-ip` accepts JSON, no query parameters: `{"target":{"type":"node","node_id":"…"},"ip_version":"auto"}`. For a group, use `{"type":"group","group_id":"…"}`. No other fields are accepted. The admitted Live discovery link and `capabilities.resources["x-honk"].exit_ip` describe this operation; Recovery does not offer it.
 
-`ipv4` and `ipv6` query only that family. `auto` (default) tries IPv4 first, then IPv6 only after failure and while time remains. `both` queries both under one 8-second I/O deadline. HTTP 200 returns `observed_at`, `target`, `ip_version`, `ipv4`, and `ipv6`. An unqueried family is null. Each queried row has `ip`, `resolved_node_id` (the terminal hop for that family), the fixed `target` URL, a nullable static `error`, and a nullable first-hop `socket_error`. Partial success is reported; cold ambiguous choices and unpinned load balancing do not fall back. The response never contains the peer's body or raw errors.
+`ipv4` and `ipv6` query only that family. `auto` (default) tries IPv4 first. It tries IPv6 only if IPv4 fails for a reason other than `timeout` or `cancelled` and time remains on the shared 8-second deadline. `both` queries both families under that same deadline. HTTP 200 returns `observed_at`, `target`, `ip_version`, `ipv4`, and `ipv6`. An unqueried family is null. Each queried row has `ip`, `resolved_node_id` (the terminal hop for that family), the fixed `target` URL, a nullable static `error`, and a nullable first-hop `socket_error`. Partial success is reported; cold ambiguous choices and unpinned load balancing do not fall back. The response never contains the peer's body or raw errors.
 
 This explicit query reveals the egress IP to Cloudflare at `https://1.1.1.1/cdn-cgi/trace` or `https://[2606:4700:4700::1111]/cdn-cgi/trace`. The client verifies the IP SAN, refuses redirects and accepts at most 4096 response bytes. It neither advances group selection nor writes probe health. Hop sessions are private; WireGuard uses the plane's shared tunnel registry and a query never shuts down a production tunnel. No background query runs in Standby. Unknown IDs return 404; four active queries, a draining epoch or an unavailable engine return 503. The rate limit is 30 requests per minute (429 with `Retry-After`).
 

@@ -92,8 +92,7 @@ pub(super) fn validation(
         return;
     }
     let report = report.expect("successful full validation indexed its source tree");
-    // Submitted IDs win. For implicitly loaded files reuse the accepted ID, unless the
-    // request claimed it elsewhere. Newly discovered files get a request-local opaque ID.
+    // Submitted IDs take precedence over accepted IDs for implicitly loaded sources.
     let mut used: HashSet<&str> = ids.values().map(String::as_str).collect();
     let mut resolved: Vec<Option<&str>> = sources
         .iter()

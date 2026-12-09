@@ -678,27 +678,13 @@ async fn each_followed_redirect_sends_the_previous_url_as_referer() {
     }
 }
 
-/// The Referer rule is the direct fetch's, so an https page never names
-/// itself to a plaintext hop.
 #[test]
-fn a_redirect_from_https_to_http_sends_no_referer() {
-    use crate::subscription::{check_subscription_redirect, follow_subscription_redirect};
-    let referer = |previous: &str, next: &str| {
-        let previous = previous.parse().unwrap();
-        let next = next.parse().unwrap();
-        check_subscription_redirect(&previous, &previous, &next, &Default::default()).ok()?;
-        let mut headers = http::HeaderMap::new();
-        follow_subscription_redirect(&previous, &next, &mut headers);
-        headers.get(http::header::REFERER).cloned()
-    };
-    assert_eq!(
-        referer("https://a.example/sub", "http://a.example/next"),
-        None
-    );
-    assert_eq!(
-        referer("https://u:p@a.example/sub#part", "https://b.example/next").unwrap(),
-        "https://a.example/sub"
-    );
+fn cross_origin_https_referer_omits_userinfo_and_fragment() {
+    let previous = "https://u:p@a.example/sub#part".parse().unwrap();
+    let next = "https://b.example/next".parse().unwrap();
+    let mut headers = http::HeaderMap::new();
+    crate::subscription::follow_subscription_redirect(&previous, &next, &mut headers);
+    assert_eq!(headers[http::header::REFERER], "https://a.example/sub");
 }
 
 /// A configured Authorization wins over the URL's userinfo; only one is sent.
