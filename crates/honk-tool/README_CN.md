@@ -12,14 +12,8 @@
 # 开发机（glibc）
 cargo build --release -p honk-tool
 
-# 网关用 musl 静态构建（需要 zig 0.14+，使用 ci/ 包装器）
-ZIGCC_TARGET=x86_64-linux-musl \
-CC_x86_64_unknown_linux_musl=$PWD/ci/zigcc \
-CXX_x86_64_unknown_linux_musl=$PWD/ci/zigcxx \
-CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=$PWD/ci/zigcc \
-CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C link-self-contained=no" \
-BINDGEN_EXTRA_CLANG_ARGS="$(ci/zig-bindgen-env x86_64-linux-musl)" \
-cargo build --release -p honk-tool --target x86_64-unknown-linux-musl
+# 网关用 musl 静态构建（需要 docker 或 podman）
+just build-musl-tool   # 或：ci/build-musl.sh honk-tool
 
 scp target/x86_64-unknown-linux-musl/release/honk-tool vyos@<网关>:/tmp/
 ```
@@ -51,9 +45,8 @@ AAAA（如 `ipversion_prefer: 4`）族探测也能工作。可用
 - 经 `urltest_node` 的代理延迟（默认目标
   `https://www.gstatic.com/generate_204`);
 - UDP 探活：经节点 `dial_udp_transport` 发送最小 DNS A 查询，以及一次**真实 QUIC
-  握手**(h3，跳过证书验证）——复用 honk-outbound 的
-  `quic::quic_handshake_probe`（在隧道上叠自定义 `AsyncUdpSocket` 驱动
-  quinn)。
+  握手**（h3，跳过证书验证）。`quic::quic_handshake_probe` 在探测任务中通过节点的
+  `PacketTransport` 驱动 quiche，不另开直连 UDP socket。
 
 末尾输出双栈存活数和延迟中位数。
 

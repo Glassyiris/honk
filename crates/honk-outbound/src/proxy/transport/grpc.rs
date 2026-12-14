@@ -1,17 +1,17 @@
 //! gRPC gun framing over a connection-owned HTTP/2 client.
 
 use super::AsyncReadWrite;
-use super::h2_io::{DataProgress, FlushProgress};
+use super::h2_io::{DataProgress, FlushProgress, SplitWaker};
 type TrackedIo = super::h2_io::TrackedIo<IoProgress>;
 type QueuedData = super::h2_io::QueuedData<Arc<IoProgress>>;
 use bytes::{Buf, Bytes, BytesMut};
-use futures_util::task::{ArcWake, AtomicWaker, waker_ref};
+use futures_util::task::{ArcWake, waker_ref};
 use honk_config::node::Node;
 use std::future::{Future, poll_fn};
 use std::io;
 use std::pin::Pin;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll, ready};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
@@ -80,11 +80,13 @@ pub(super) async fn wrap_grpc(
         read_result: None,
         write_closed: false,
         write_pending: false,
+
+        terminal_data: false,
         failure: None,
     };
     // The protocol request body may be needed before the peer sends response headers.
     poll_fn(|cx| {
-        stream.progress.write.register(cx.waker());
+        stream.progress.wakers.write.register(cx.waker());
         let progress = stream.progress.clone();
         let waker = waker_ref(&progress);
         let cx = &mut Context::from_waker(&waker);
@@ -98,18 +100,22 @@ pub(super) async fn wrap_grpc(
     Ok(Box::new(stream))
 }
 
+// At most one DATA buffer is queued. h2 may drop it without encoding its suffix.
+const RELEASED: u8 = 0;
+const QUEUED: u8 = 1;
+const DISCARDED: u8 = 2;
+
 #[derive(Debug, Default)]
 struct IoProgress {
-    pending: AtomicUsize,
+    data: AtomicU8,
     flushed: AtomicBool,
-    read: AtomicWaker,
-    write: AtomicWaker,
+    wakers: SplitWaker,
+    carrier_error: OnceLock<Option<Arc<io::Error>>>,
 }
 
 impl ArcWake for IoProgress {
     fn wake_by_ref(this: &Arc<Self>) {
-        this.read.wake();
-        this.write.wake();
+        this.wakers.wake();
     }
 }
 
@@ -119,15 +125,23 @@ impl FlushProgress for IoProgress {
     }
     fn flushed(&self) {
         if !self.flushed.swap(true, Ordering::AcqRel) {
-            self.write.wake();
+            self.wakers.write.wake();
         }
+    }
+
+    fn io_failed(&self, error: &io::Error) {
+        // h2's connection driver reduces custom I/O errors to text.
+        let _ = self
+            .carrier_error
+            .get_or_init(|| crate::proxy::retain_typed_io_error(error).map(Arc::new));
     }
 }
 
-impl DataProgress for IoProgress {
-    fn released(&self) {
-        self.pending.fetch_sub(1, Ordering::AcqRel);
-        self.write.wake();
+impl DataProgress for Arc<IoProgress> {
+    fn released(&self, remaining: usize) {
+        let state = if remaining != 0 { DISCARDED } else { RELEASED };
+        self.data.store(state, Ordering::Release);
+        self.wakers.write.wake();
     }
 }
 
@@ -146,6 +160,8 @@ struct GrpcStream {
     write_closed: bool,
     // h2 can release a copied DATA buffer before flushing its encoded bytes.
     write_pending: bool,
+
+    terminal_data: bool,
     failure: Option<Arc<io::Error>>,
 }
 
@@ -163,6 +179,7 @@ impl GrpcStream {
     }
 
     fn fail(&mut self, error: io::Error) -> io::Error {
+        self.terminal_data = false;
         let error = self.failure.get_or_insert_with(|| Arc::new(error));
         io::Error::new(error.kind(), error.clone())
     }
@@ -178,11 +195,19 @@ impl GrpcStream {
 
     fn poll_connection(&mut self, cx: &mut Context<'_>) {
         if let Some(connection) = &mut self.connection
-            && let Poll::Ready(result) = connection.as_mut().poll(cx)
+            && let Poll::Ready(result) =
+                super::relay_upload::drive(self.terminal_data, || connection.as_mut().poll(cx))
         {
             if let Err(error) = result {
-                self.connection_error
-                    .get_or_insert_with(|| Arc::new(h2_error(error)));
+                self.connection_error.get_or_insert_with(|| {
+                    if let Some(io) = error.get_io()
+                        && let Some(Some(cause)) = self.progress.carrier_error.get()
+                        && io.kind() == cause.kind()
+                    {
+                        return Arc::clone(cause);
+                    }
+                    Arc::new(h2_error(error))
+                });
             }
             self.connection = None;
         }
@@ -191,6 +216,17 @@ impl GrpcStream {
             && !(error.is_go_away() && error.reason() == Some(h2::Reason::NO_ERROR))
         {
             self.connection_error = Some(Arc::new(h2_error(error)));
+        }
+
+        if self.terminal_data {
+            let data = self.progress.data.load(Ordering::Acquire);
+            if data == RELEASED && self.progress.flushed.load(Ordering::Acquire)
+                || data == DISCARDED
+                || self.connection.is_none()
+                || self.connection_error.is_some()
+            {
+                self.terminal_data = false;
+            }
         }
     }
 
@@ -280,9 +316,14 @@ impl GrpcStream {
         if let Some(error) = self.failure_error() {
             return Poll::Ready(Err(error));
         }
-        if self.progress.pending.load(Ordering::Acquire) == 0
-            && self.progress.flushed.load(Ordering::Acquire)
-        {
+        let data = self.progress.data.load(Ordering::Acquire);
+        if data == DISCARDED {
+            return Poll::Ready(Err(self.fail(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "gRPC DATA discarded before flush",
+            ))));
+        }
+        if data == RELEASED && self.progress.flushed.load(Ordering::Acquire) {
             self.write_pending = false;
             Poll::Ready(Ok(()))
         } else {
@@ -292,7 +333,7 @@ impl GrpcStream {
 
     fn queue(&mut self, bytes: Bytes, end_stream: bool) -> io::Result<()> {
         self.write_pending = true;
-        self.progress.pending.fetch_add(1, Ordering::AcqRel);
+        self.progress.data.store(QUEUED, Ordering::Release);
         self.progress.flushed.store(false, Ordering::Release);
         self.send
             .send_data(
@@ -419,7 +460,7 @@ impl AsyncRead for GrpcStream {
             return Poll::Ready(Ok(()));
         }
         let this = self.get_mut();
-        this.progress.read.register(cx.waker());
+        this.progress.wakers.read.register(cx.waker());
         let progress = this.progress.clone();
         let waker = waker_ref(&progress);
         let result = this.poll_read_inner(&mut Context::from_waker(&waker), buf);
@@ -444,7 +485,7 @@ impl AsyncWrite for GrpcStream {
             return Poll::Ready(Ok(0));
         }
         let this = self.get_mut();
-        this.progress.write.register(cx.waker());
+        this.progress.wakers.write.register(cx.waker());
         let progress = this.progress.clone();
         let waker = waker_ref(&progress);
         let cx = &mut Context::from_waker(&waker);
@@ -479,12 +520,14 @@ impl AsyncWrite for GrpcStream {
         push_varint(&mut message, len);
         message.extend_from_slice(&buf[..len]);
         this.queue(message.into(), false)?;
+
+        this.terminal_data = super::relay_upload::is_terminator();
         Poll::Ready(Ok(len))
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        this.progress.write.register(cx.waker());
+        this.progress.wakers.write.register(cx.waker());
         let progress = this.progress.clone();
         let waker = waker_ref(&progress);
         let cx = &mut Context::from_waker(&waker);
@@ -494,7 +537,7 @@ impl AsyncWrite for GrpcStream {
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        this.progress.write.register(cx.waker());
+        this.progress.wakers.write.register(cx.waker());
         let progress = this.progress.clone();
         let waker = waker_ref(&progress);
         let cx = &mut Context::from_waker(&waker);

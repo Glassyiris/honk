@@ -1,8 +1,8 @@
 use super::super::{attach_extension, bpf_syscall, create_maps, load_extension};
 use super::{assert_route, input, object, outbound_ids, rule};
 use crate::control::routing_matcher::RoutingPushPlan;
-use crate::ebpf::EbpfBackend;
 use crate::ebpf::real::RealEbpfBackend;
+use crate::ebpf::{EbpfBackend, PolicyBackend};
 use crate::routing::{Router, golden};
 use aya_obj::generated::{bpf_attr, bpf_cmd};
 use honk_config::types::DialMode;
@@ -11,6 +11,86 @@ use honk_ebpf_common::{
     ROUTING_POLICY_ROOT_NAME, ROUTING_SLOT_NAMES, RoutingDecision,
 };
 use std::os::fd::{AsFd, AsRawFd};
+
+#[tokio::test]
+#[ignore = "requires root; run via just test-netns"]
+async fn deferred_target_extension_failure_stays_unbindable_and_retries() {
+    use crate::ebpf::interface::TcProgram;
+    use std::path::Path;
+
+    let pin_root =
+        Path::new("/sys/fs/bpf").join(format!("honk-extension-retry-test-{}", std::process::id()));
+    let (_dae0, setup) = crate::daens::create_test_dae0_pair().expect("dae0 pair");
+    let mut backend = RealEbpfBackend::load(
+        crate::DEFAULT_BPF_OBJECT,
+        &pin_root,
+        12345,
+        &setup,
+        0,
+        &[TcProgram::WanEgressL2],
+    )
+    .await
+    .expect("backend load");
+    let ids = std::collections::HashMap::from([("direct".into(), 0), ("block".into(), 1)]);
+    let direct =
+        RoutingPushPlan::compile(&Router::new(&[], "direct").unwrap(), &ids, DialMode::Ip).unwrap();
+    let block =
+        RoutingPushPlan::compile(&Router::new(&[], "block").unwrap(), &ids, DialMode::Ip).unwrap();
+    backend
+        .publish_routing_plan(&direct, &[])
+        .expect("initial generation");
+    let variant = TcProgram::WanEgressL3;
+    let prepare = backend.prepare_tc_programs(&[variant]).unwrap();
+    let mut batch = tokio::task::spawn_blocking(prepare).await.unwrap();
+    let mut prepared = batch.pop().unwrap().1.unwrap();
+    prepared.routing.as_mut().unwrap()[backend.active_routing_slot().unwrap() as usize]
+        .function_id = u32::MAX;
+    let error = backend
+        .commit_tc_programs(vec![(variant, Ok(prepared))])
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("BPF_LINK_CREATE EXT"),
+        "{error:#}"
+    );
+    assert!(
+        backend
+            .interface_binding_snapshot()
+            .unwrap()
+            .programs
+            .iter()
+            .all(|(program, _)| *program != variant)
+    );
+    backend
+        .publish_routing_plan(&block, &[])
+        .expect("new generation after failure");
+    let prepare = backend.prepare_tc_programs(&[variant]).unwrap();
+    let batch = tokio::task::spawn_blocking(prepare).await.unwrap();
+    backend
+        .commit_tc_programs(batch)
+        .expect("retry previously verified variant");
+    assert_eq!(
+        backend
+            .interface_binding_snapshot()
+            .unwrap()
+            .programs
+            .iter()
+            .filter(|(program, _)| *program == variant)
+            .count(),
+        1
+    );
+    backend
+        .publish_routing_plan(&direct, &[])
+        .expect("publication includes retried target once");
+    backend.cleanup().await.expect("backend cleanup");
+    drop(backend);
+    for name in [
+        crate::ebpf::UDP_DECISION_SEQUENCE_MAP,
+        super::super::ROUTING_GENERATION_SEQUENCE_MAP,
+    ] {
+        std::fs::remove_file(pin_root.join(name)).expect("remove test allocator pin");
+    }
+    std::fs::remove_dir(&pin_root).expect("remove test pin root");
+}
 
 #[test]
 #[ignore = "requires root, Linux 6.12+, and HONK_ROUTING_TEST_OBJECT"]
@@ -30,7 +110,7 @@ fn publication_failure_recovery_and_frozen_root() {
             outbound: honk_config::routing::RoutingOutbound::Simple("proxy".into()),
             priority: 0,
             must: false,
-            mark: 0x600 + index,
+            mark: Some(0x600 + index),
         })
         .collect::<Vec<_>>();
     let initial_router = Router::new(&initial_rules, "direct").unwrap();
@@ -40,7 +120,7 @@ fn publication_failure_recovery_and_frozen_root() {
     let mut active_hit_connection = golden::connection();
     active_hit_connection.dst_ip = "192.0.2.255".parse().unwrap();
     active_hit_connection.src_ip = "198.51.100.255".parse().unwrap();
-    active_hit_connection.mac = Some("02:00:00:00:00:ff".into());
+    active_hit_connection.mac = Some([0x2, 0x0, 0x0, 0x0, 0x0, 0xff]);
     let active_hit = input(&active_hit_connection);
     let mut active_miss_connection = active_hit_connection.clone();
     active_miss_connection.src_ip = "203.0.113.1".parse().unwrap();
@@ -82,10 +162,38 @@ fn publication_failure_recovery_and_frozen_root() {
         outbound: honk_config::routing::RoutingOutbound::Simple("block".into()),
         priority: 0,
         must: false,
-        mark: 0x700,
+        mark: Some(0x700),
     };
     let recovery_router = Router::new(std::slice::from_ref(&recovery_rule), "direct").unwrap();
     let recovery = RoutingPushPlan::compile(&recovery_router, &ids, DialMode::Ip).unwrap();
+    let descriptor = published_descriptor(&backend);
+    let link_fds = |backend: &RealEbpfBackend| {
+        backend
+            .routing_generation
+            .as_ref()
+            .unwrap()
+            .links
+            .iter()
+            .map(AsRawFd::as_raw_fd)
+            .collect::<Vec<_>>()
+    };
+    let active_links = link_fds(&backend);
+    assert!(!active_links.is_empty());
+    let bindings = std::mem::take(&mut backend.bindings);
+    let test_targets = backend.routing_test_targets.take();
+    let error = backend.publish_routing_plan(&recovery, &[]).unwrap_err();
+    assert!(error.to_string().contains("no routing target"));
+    assert_eq!(published_descriptor(&backend), descriptor);
+    assert_eq!(backend.active_routing_slot().unwrap(), old_slot);
+    assert_eq!(link_fds(&backend), active_links);
+    backend.bindings = bindings;
+    backend.routing_test_targets = test_targets;
+    assert_route(
+        &mut backend,
+        "empty target set preserves active route",
+        &active_hit,
+        active_hit_decision,
+    );
     let mut map_fill_candidate = recovery.clone();
     map_fill_candidate
         .facts
@@ -118,7 +226,7 @@ fn publication_failure_recovery_and_frozen_root() {
     assert_eq!(backend.active_routing_slot().unwrap(), old_slot);
     let inactive_slot = old_slot ^ 1;
     let inactive_name = ROUTING_SLOT_NAMES[inactive_slot as usize];
-    let targets = backend.routing_targets(inactive_name).unwrap();
+    let targets = backend.routing_targets(inactive_slot as usize).unwrap();
     let maps = create_maps(&recovery.facts, &[]).unwrap();
     let bytecode =
         crate::control::routing_matcher::codegen::emit_routing_program(&recovery, maps.fds())
@@ -162,14 +270,16 @@ fn publication_failure_recovery_and_frozen_root() {
     let mut root_candidate_rule = recovery_rule;
     root_candidate_rule.name = "root-failure".into();
     root_candidate_rule.outbound = honk_config::routing::RoutingOutbound::Simple("proxy".into());
-    root_candidate_rule.mark = 0x701;
+    root_candidate_rule.mark = Some(0x701);
     let root_candidate_router =
         Router::new(std::slice::from_ref(&root_candidate_rule), "direct").unwrap();
     let root_candidate =
         RoutingPushPlan::compile(&root_candidate_router, &ids, DialMode::Ip).unwrap();
     let root_candidate_slot = recovered_slot ^ 1;
     let root_candidate_name = ROUTING_SLOT_NAMES[root_candidate_slot as usize];
-    let root_candidate_targets = backend.routing_targets(root_candidate_name).unwrap();
+    let root_candidate_targets = backend
+        .routing_targets(root_candidate_slot as usize)
+        .unwrap();
 
     freeze_root(&backend);
 
@@ -246,7 +356,7 @@ fn routing_generation_ceiling_preserves_the_committed_root() {
         RealEbpfBackend::load_routing_test_fixture(&object(), DaeParam::default()).unwrap();
     backend
         .routing_generation_sequence
-        .set(0, DNS_ROUTE_GENERATION_MAX - 1, 0)
+        .set(0, &(DNS_ROUTE_GENERATION_MAX - 1), 0)
         .unwrap();
     backend.publish_routing_plan(&old, &[]).unwrap();
     assert_eq!(
@@ -287,9 +397,9 @@ fn routing_generation_ceiling_preserves_the_committed_root() {
 
 fn freeze_root(backend: &RealEbpfBackend) {
     let aya::maps::Map::ArrayOfMaps(root) = backend
-        .bpf()
+        .maps()
         .unwrap()
-        .map(ROUTING_POLICY_ROOT_NAME)
+        .get(ROUTING_POLICY_ROOT_NAME)
         .unwrap()
     else {
         panic!("routing root is not an array of maps");
@@ -301,9 +411,9 @@ fn freeze_root(backend: &RealEbpfBackend) {
 
 fn published_descriptor(backend: &RealEbpfBackend) -> honk_ebpf_common::RoutingPolicyDescriptor {
     let root = backend
-        .bpf()
+        .maps()
         .unwrap()
-        .map(ROUTING_POLICY_ROOT_NAME)
+        .get(ROUTING_POLICY_ROOT_NAME)
         .unwrap();
     let root =
         aya::maps::ArrayOfMaps::<_, super::super::RoutingDescriptor>::try_from(root).unwrap();
@@ -335,9 +445,16 @@ async fn pinned_generation_survives_restart_and_failed_fence() {
     connection.dst_port = 53;
     let input = input(&connection);
     let (_dae0, dae0_setup) = crate::daens::create_test_dae0_pair().unwrap();
-    let mut backend = RealEbpfBackend::load(&object, &pin_root, 12345, &dae0_setup, 0)
-        .await
-        .unwrap();
+    let mut backend = RealEbpfBackend::load(
+        &object,
+        &pin_root,
+        12345,
+        &dae0_setup,
+        0,
+        &crate::ebpf::interface::TcProgram::ALL,
+    )
+    .await
+    .unwrap();
     backend.publish_routing_plan(&plan, &[]).unwrap();
     backend
         .set_datapath_flags(honk_ebpf_common::DATAPATH_FLAG_TRACE_ENABLED)
@@ -412,9 +529,16 @@ async fn pinned_generation_survives_restart_and_failed_fence() {
     );
     drop(backend);
 
-    let mut reloaded = RealEbpfBackend::load(&object, &pin_root, 12345, &dae0_setup, 0)
-        .await
-        .unwrap();
+    let mut reloaded = RealEbpfBackend::load(
+        &object,
+        &pin_root,
+        12345,
+        &dae0_setup,
+        0,
+        &crate::ebpf::interface::TcProgram::ALL,
+    )
+    .await
+    .unwrap();
     reloaded.publish_routing_plan(&plan, &[]).unwrap();
     assert!(reloaded.routing_policy_generation() > failed_fence);
     assert_eq!(

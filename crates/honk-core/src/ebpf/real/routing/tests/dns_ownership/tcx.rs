@@ -2,6 +2,56 @@ use super::*;
 
 #[test]
 #[ignore = "requires root, Linux 6.12+, and HONK_ROUTING_TEST_OBJECT"]
+fn deferred_ingress_executes_generation_current_at_commit() {
+    use crate::ebpf::interface::TcProgram;
+
+    isolated(|| {
+        let mut backend = RealEbpfBackend::load_routing_test_fixture_with_programs(
+            &object(),
+            fixture_param(),
+            &[TcProgram::WanEgressL2],
+        )
+        .unwrap();
+        let dst = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 91));
+        let condition = RoutingCondition {
+            ip: vec![dst.to_string()],
+            ..Default::default()
+        };
+        let blocked = compile(&[rule("original-policy", condition.clone(), "block", 0, true)]);
+        backend.publish_routing_plan(&blocked, &[]).unwrap();
+        let prepared = backend
+            .prepare_tc_programs(&[TcProgram::LanIngressL3])
+            .unwrap()();
+        let direct = compile(&[rule("current-policy", condition, "direct", 0, true)]);
+        backend.publish_routing_plan(&direct, &[]).unwrap();
+        backend.commit_tc_programs(prepared).unwrap();
+        set_array(&mut backend, "DATAPATH_STATE_MAP", 0, 1u32);
+        let src = IpAddr::V4(Ipv4Addr::new(8, 0, 2, 91));
+        let run_syn = |backend: &RealEbpfBackend, port| {
+            run(
+                backend,
+                "lan_ingress_l3",
+                &packet(src, dst, IPPROTO_TCP, port, 443, 0, 0x02),
+                SkbInput::default(),
+            )
+            .verdict
+        };
+        assert_eq!(
+            run_syn(&backend, 46300),
+            TC_ACT_OK,
+            "first packet must execute the policy published after verification"
+        );
+        backend.publish_routing_plan(&blocked, &[]).unwrap();
+        assert_eq!(
+            run_syn(&backend, 46301),
+            TC_ACT_SHOT,
+            "later publication must also replace the deferred target's policy"
+        );
+    });
+}
+
+#[test]
+#[ignore = "requires root, Linux 6.12+, and HONK_ROUTING_TEST_OBJECT"]
 fn untouched_passes_return_next_before_backend_admission() {
     isolated(|| {
         // No backend ABI validation: this also replays the pre-cutover object.
@@ -40,13 +90,6 @@ fn assert_next(backend: &RealEbpfBackend, name: &str, case: &str, bytes: &[u8], 
     assert_eq!(&result.data[..bytes.len()], bytes, "{name} {case}");
 }
 
-fn l3_packet(mut bytes: Vec<u8>) -> Vec<u8> {
-    drop(bytes.drain(..14));
-    bytes.resize(bytes.len().max(14 + 40), 0);
-    bytes
-}
-
-// Test-run reads EtherType at 12..14 even for raw-IP programs.
 const PEERS: [(IpAddr, IpAddr, IpAddr); 2] = [
     (
         IpAddr::V4(Ipv4Addr::new(8, 0, 2, 91)),
@@ -178,14 +221,15 @@ fn pure_passes_continue_tcx_without_changing_marks() {
                 .unwrap();
             assert_next(&backend, "wan_egress_l2", "", &bytes, input);
         }
+        // Test-run frames are Ethernet: an L3-bound program must treat them as L2 does.
         for (src, dst, multicast) in PEERS {
-            let bytes = l3_packet(packet(src, dst, IPPROTO_UDP, 46102, 443, 0, 0));
+            let bytes = packet(src, dst, IPPROTO_UDP, 46102, 443, 0, 0);
             let mut unsupported = bytes.clone();
-            unsupported[if src.is_ipv4() { 9 } else { 6 }] = 47;
+            unsupported[14 + if src.is_ipv4() { 9 } else { 6 }] = 47;
             for name in ["lan_egress_l3", "wan_ingress_l3", "wan_egress_l3"] {
                 assert_next(&backend, name, "", &unsupported, input);
             }
-            let special = l3_packet(packet(src, multicast, IPPROTO_UDP, 46103, 5353, 0, 0));
+            let special = packet(src, multicast, IPPROTO_UDP, 46103, 5353, 0, 0);
             for name in ["lan_egress_l3", "wan_egress_l3"] {
                 assert_next(&backend, name, "", &special, input);
             }
@@ -239,21 +283,13 @@ fn unsupported_lan_ingress_frames_continue_tcx_without_marking() {
             mark: USER_MARK,
             ..Default::default()
         };
-        for l3 in [false, true] {
-            let name = if l3 {
-                "lan_ingress_l3"
-            } else {
-                "lan_ingress_l2"
-            };
-            let form = |bytes: Vec<u8>| if l3 { l3_packet(bytes) } else { bytes };
-            // Header offsets within the frame handed to this program.
-            let eth = if l3 { 0 } else { 14 };
+        // Test-run frames are Ethernet, so both programs must classify them alike.
+        for name in ["lan_ingress_l2", "lan_ingress_l3"] {
             for (src, dst, _) in PEERS {
                 let v4 = src.is_ipv4();
-                let (proto, l4) = (eth + if v4 { 9 } else { 6 }, eth + if v4 { 20 } else { 40 });
-                let tcp = form(packet(src, dst, IPPROTO_TCP, 46200, 443, 0, 0x02));
-                let udp = form(packet(src, dst, IPPROTO_UDP, 46201, 443, 0, 0));
-                // Test-run derives the EtherType from bytes 12..14 for both framings.
+                let (proto, l4) = (14 + if v4 { 9 } else { 6 }, 14 + if v4 { 20 } else { 40 });
+                let tcp = packet(src, dst, IPPROTO_TCP, 46200, 443, 0, 0x02);
+                let udp = packet(src, dst, IPPROTO_UDP, 46201, 443, 0, 0);
                 let with_ethertype = |ethertype: u16| {
                     let mut bytes = udp.clone();
                     bytes[12..14].copy_from_slice(&ethertype.to_be_bytes());
@@ -284,10 +320,10 @@ fn unsupported_lan_ingress_frames_continue_tcx_without_marking() {
                 let mut classified = Vec::new();
                 if v4 {
                     let mut fragment = udp.clone();
-                    fragment[eth + 6..eth + 8].copy_from_slice(&[0, 8]);
+                    fragment[14 + 6..14 + 8].copy_from_slice(&[0, 8]);
                     classified.push(("non-initial fragment", fragment));
                     let mut malformed = udp.clone();
-                    malformed[eth] = 0x40;
+                    malformed[14] = 0x40;
                     classified.push(("malformed IPv4", malformed));
                 } else {
                     let mut redirect = with_protocol(libc::IPPROTO_ICMPV6 as u8);
@@ -316,9 +352,9 @@ fn conn_capacity_native_passes_continue_tcx_without_clearing_marks() {
         load_classifier(&mut backend, "wan_egress_l2");
         {
             let map = backend
-                .bpf_mut()
+                .maps_mut()
                 .unwrap()
-                .map_mut("CONN_STATE_MAP")
+                .get_mut("CONN_STATE_MAP")
                 .unwrap();
             let mut map = HashMap::<_, TuplesKey, FlowMapValue<ConnState>>::try_from(map).unwrap();
             for index in 0..honk_ebpf_common::conn::MAX_CONN_STATE_NUM {
@@ -329,7 +365,7 @@ fn conn_capacity_native_passes_continue_tcx_without_clearing_marks() {
                     9,
                     IPPROTO_UDP,
                 );
-                map.insert(key, FlowMapValue::new(ConnState::default()), 1 | 4)
+                map.insert(&key, &FlowMapValue::new(ConnState::default()), 1 | 4)
                     .unwrap();
             }
         }

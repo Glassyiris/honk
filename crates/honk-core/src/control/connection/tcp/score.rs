@@ -1,5 +1,5 @@
 use super::*;
-use std::collections::HashSet;
+use honk_outbound::group::DialKey;
 
 pub(super) fn tcp_relay_score_outcome(error: &anyhow::Error) -> crate::group::ScoreOutcome {
     if error.is::<relay::ClientIoError>() {
@@ -8,15 +8,6 @@ pub(super) fn tcp_relay_score_outcome(error: &anyhow::Error) -> crate::group::Sc
         crate::group::ScoreOutcome::from_error(error)
     }
 }
-
-type UnpackedTcpScorePlan = (
-    Vec<Node>,
-    SelectionPlanMode,
-    HashMap<uuid::Uuid, crate::group::ScoreAttempt>,
-    HashMap<uuid::Uuid, Vec<String>>,
-    HashMap<uuid::Uuid, Vec<String>>,
-    IpVersion,
-);
 
 pub(super) fn tcp_score_context(
     target: SocketAddr,
@@ -40,65 +31,45 @@ pub(super) fn tcp_score_context(
     }
 }
 
-pub(super) fn unpack_tcp_score_plan(
-    plan: crate::control::reload::ResolvedScorePlan,
-) -> UnpackedTcpScorePlan {
-    let mut seen = HashSet::new();
-    let mut nodes = Vec::with_capacity(plan.nodes.len());
-    let mut feedback = HashMap::new();
-    let mut selection_chains = HashMap::new();
-    let mut final_owners = HashMap::new();
-    for (((node, value), selection_chain), used_final_owners) in plan
-        .nodes
-        .into_iter()
-        .zip(plan.feedback)
-        .zip(plan.selection_chains)
-        .zip(plan.final_owners)
-    {
-        if !seen.insert(node.id) {
+/// Keep the first row for each dial path, in selection order. TCP uses at most three.
+pub(super) fn retain_tcp_candidates(
+    rows: &mut Vec<ResolvedCandidate>,
+    limit: usize,
+    excluded: Option<DialKey>,
+) {
+    let mut kept = 0;
+    for i in 0..rows.len() {
+        let key = rows[i].target.key();
+        if Some(key) == excluded || rows[..kept].iter().any(|row| row.target.key() == key) {
             continue;
         }
-        if let Some(value) = value {
-            feedback.insert(node.id, value);
+        rows.swap(kept, i);
+        kept += 1;
+        if kept == limit {
+            break;
         }
-        selection_chains.insert(node.id, selection_chain);
-        if !used_final_owners.is_empty() {
-            final_owners.insert(node.id, used_final_owners);
-        }
-        nodes.push(node);
     }
-    (
-        nodes,
-        plan.mode,
-        feedback,
-        selection_chains,
-        final_owners,
-        plan.health_family,
-    )
+    rows.truncate(kept);
 }
 
 pub(super) fn timeout_started_score_reporters(
-    reporters: &parking_lot::Mutex<Vec<crate::group::ScoreReporter>>,
+    reporters: &parking_lot::Mutex<Vec<(crate::observe::meter::CoreFlowMeter, bool)>>,
 ) {
-    for reporter in reporters.lock().iter() {
-        reporter.setup_failed(crate::group::ScoreOutcome::Timeout);
+    for (reporter, routed) in reporters.lock().iter() {
+        reporter.finish(if *routed {
+            crate::group::ScoreOutcome::RouteFailure
+        } else {
+            crate::group::ScoreOutcome::Timeout
+        });
     }
-}
-
-#[cfg(test)]
-pub(super) fn started_score_reporter_count(
-    reporters: &parking_lot::Mutex<Vec<crate::group::ScoreReporter>>,
-) -> usize {
-    reporters.lock().len()
 }
 
 pub(super) const COLD_URLTEST_STAGGER: Duration = Duration::from_millis(200);
 
-/// Wait until this candidate's absolute cold-URLTest release offset. The
-/// first candidate starts immediately; sleeping candidates have not acquired
-/// a dial permit and are dropped with their accepted connection owner.
-pub(super) async fn wait_for_cold_urltest_release(index: usize) {
-    if index != 0 {
-        tokio::time::sleep(COLD_URLTEST_STAGGER.saturating_mul(index as u32)).await;
+pub(super) fn tcp_release(index: usize, cold: bool) -> Duration {
+    if cold {
+        COLD_URLTEST_STAGGER * index as u32
+    } else {
+        Duration::ZERO
     }
 }

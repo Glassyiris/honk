@@ -5,16 +5,15 @@ use bytes::{Buf, BufMut, Bytes, BytesMut};
 
 use super::addr::{self, AtypScheme};
 
+#[cfg(feature = "rprx")]
+pub(super) mod stream;
+
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct UotFramingError(&'static str);
+
 pub(crate) const MAGIC_ADDRESS: &str = "sp.v2.udp-over-tcp.arpa";
 pub(crate) const MAX_PACKET_SIZE: usize = u16::MAX as usize;
-#[cfg(any(feature = "rprx", test))]
-const MAX_BUFFERED_BYTES: usize = 2 * (2 + MAX_PACKET_SIZE);
-/// ATYP + length + 255-byte domain + port: the widest per-datagram address.
-#[cfg(any(feature = "rprx", test))]
-pub(crate) const MAX_ADDR_LEN: usize = 1 + 1 + u8::MAX as usize + 2;
-#[cfg(any(feature = "rprx", test))]
-const MAX_ADDR_BUFFERED_BYTES: usize = 2 * (MAX_ADDR_LEN + 2 + MAX_PACKET_SIZE);
-
 /// Per-datagram addressed framing `[ATYP][address][port][u16 len][payload]`,
 /// shared by non-connect UoT v2 (UoT v1 ATYPs: IPv4=0, IPv6=1, domain=2) and
 /// sing-mux PacketAddr (SOCKS5 ATYPs). The v2 request address is SOCKS5-encoded
@@ -30,7 +29,7 @@ impl AddrFraming {
     });
     pub(crate) const SOCKS5: Self = Self(addr::ATYP_SOCKS5);
 
-    fn header(self, data: &[u8]) -> io::Result<Option<(usize, usize)>> {
+    pub(super) fn header(self, data: &[u8]) -> io::Result<Option<(usize, usize)>> {
         let Some(&atyp) = data.first() else {
             return Ok(None);
         };
@@ -47,7 +46,7 @@ impl AddrFraming {
         } else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "invalid UoT packet address type",
+                UotFramingError("invalid UoT packet address type"),
             ));
         };
         let payload_start = 1 + address_len + 2 + 2;
@@ -97,6 +96,20 @@ impl AddrFraming {
         data: &[u8],
         max_payload: usize,
     ) -> io::Result<BytesMut> {
+        let len = Self::packet_len(target, target_domain, data, max_payload)?;
+        let mut frame = BytesMut::with_capacity(headroom + prefix.len() + len);
+        frame.put_bytes(0, headroom);
+        frame.extend_from_slice(prefix);
+        self.put_packet(&mut frame, target, target_domain, data);
+        Ok(frame)
+    }
+
+    pub(super) fn packet_len(
+        target: SocketAddr,
+        target_domain: Option<&str>,
+        data: &[u8],
+        max_payload: usize,
+    ) -> io::Result<usize> {
         validate_packet_len(data, max_payload)?;
         if target_domain
             .is_some_and(|domain| domain.is_empty() || domain.len() > usize::from(u8::MAX))
@@ -106,47 +119,48 @@ impl AddrFraming {
                 "proxy target domain must contain 1..=255 bytes",
             ));
         }
-        let scheme = self.0;
         let address_len = match (target_domain, target) {
             (Some(domain), _) => 1 + domain.len(),
             (None, SocketAddr::V4(_)) => 4,
             (None, SocketAddr::V6(_)) => 16,
         };
-        let mut frame =
-            BytesMut::with_capacity(headroom + prefix.len() + 1 + address_len + 2 + 2 + data.len());
-        frame.put_bytes(0, headroom);
-        frame.extend_from_slice(prefix);
+        Ok(1 + address_len + 2 + 2 + data.len())
+    }
+
+    pub(super) fn put_packet(
+        self,
+        frame: &mut impl BufMut,
+        target: SocketAddr,
+        target_domain: Option<&str>,
+        data: &[u8],
+    ) {
+        let scheme = self.0;
         match (target_domain, target) {
             (Some(domain), _) => {
                 frame.put_u8(scheme.domain);
                 frame.put_u8(domain.len() as u8);
-                frame.extend_from_slice(domain.as_bytes());
+                frame.put_slice(domain.as_bytes());
             }
             (None, SocketAddr::V4(target)) => {
                 frame.put_u8(scheme.ipv4);
-                frame.extend_from_slice(&target.ip().octets());
+                frame.put_slice(&target.ip().octets());
             }
             (None, SocketAddr::V6(target)) => {
                 frame.put_u8(scheme.ipv6);
-                frame.extend_from_slice(&target.ip().octets());
+                frame.put_slice(&target.ip().octets());
             }
         }
         frame.put_u16(target.port());
         frame.put_u16(data.len() as u16);
-        frame.extend_from_slice(data);
-        Ok(frame)
+        frame.put_slice(data);
     }
 
-    /// Real peer of a validated frame whose bytes up to the payload are
-    /// `header`. Numeric peers are returned (IPv4-mapped IPv6 as IPv4); a
-    /// domain is accepted only when it is the captured `target_domain` and
-    /// port, then projected to `target`. Anything else is `None`: the caller
-    /// drops the frame without resolving the name.
+    /// Numeric peers keep their wire port; domain projection never resolves a name locally.
     pub(crate) fn source(
         self,
         header: &[u8],
         target: SocketAddr,
-        target_domain: Option<&str>,
+        domain: addr::ReplyDomain<'_>,
     ) -> Option<SocketAddr> {
         let port_at = header.len() - 4;
         let port = u16::from_be_bytes([header[port_at], header[port_at + 1]]);
@@ -161,7 +175,7 @@ impl AddrFraming {
                 port,
             ))
         } else {
-            crate::proxy::addr::dialed_domain_peer(target_domain, target, &header[2..port_at], port)
+            domain.peer(target, &header[2..port_at], port)
         }
     }
 
@@ -174,12 +188,12 @@ impl AddrFraming {
         buffered: &mut BytesMut,
         output: &mut [u8],
         target: SocketAddr,
-        target_domain: Option<&str>,
+        domain: addr::ReplyDomain<'_>,
     ) -> io::Result<Option<AddrFrame>> {
         let Some(frame) = self.frame_bounds(buffered)? else {
             return Ok(None);
         };
-        let packet = match self.source(&buffered[..frame.payload_start], target, target_domain) {
+        let packet = match self.source(&buffered[..frame.payload_start], target, domain) {
             Some(source) => Some((copy_frame(buffered, frame, output)?, source)),
             None => {
                 buffered.advance(frame.frame_end);
@@ -190,6 +204,32 @@ impl AddrFraming {
             wire_len: frame.frame_end,
             packet,
         }))
+    }
+
+    /// Drain after the blocking first packet. `false` means another chunk is needed.
+    /// A bad header or short destination stays at the head for the next receive.
+    pub(super) fn drain_tail(
+        self,
+        buffered: &mut BytesMut,
+        slots: &mut [super::DatagramSlot],
+        filled: &mut usize,
+        target: SocketAddr,
+        domain: addr::ReplyDomain<'_>,
+        mut on_consumed: impl FnMut(usize) -> io::Result<()>,
+    ) -> io::Result<bool> {
+        while let Some(slot) = slots.get_mut(*filled) {
+            let frame = match self.take_frame(buffered, &mut slot.wire, target, domain) {
+                Ok(Some(frame)) => frame,
+                Ok(None) => return Ok(false),
+                Err(_) => return Ok(true),
+            };
+            on_consumed(frame.wire_len)?;
+            if let Some((len, peer)) = frame.packet {
+                slot.packet = Ok(Some((0..len, peer)));
+                *filled += 1;
+            }
+        }
+        Ok(true)
     }
 }
 
@@ -207,15 +247,6 @@ pub(crate) fn request(
     Ok(Bytes::from(request))
 }
 
-#[cfg(any(feature = "rprx", test))]
-pub(crate) fn encode_packet(data: &[u8], max_payload: usize) -> io::Result<Bytes> {
-    validate_packet_len(data, max_payload)?;
-    let mut frame = BytesMut::with_capacity(2 + data.len());
-    frame.put_u16(data.len() as u16);
-    frame.extend_from_slice(data);
-    Ok(frame.freeze())
-}
-
 pub(crate) fn validate_packet_len(data: &[u8], max_payload: usize) -> io::Result<()> {
     if data.len() > max_payload.min(MAX_PACKET_SIZE) {
         return Err(super::PacketRejection::InvalidSize.into());
@@ -227,19 +258,6 @@ pub(crate) fn validate_packet_len(data: &[u8], max_payload: usize) -> io::Result
 pub(crate) struct FrameBounds {
     pub(crate) payload_start: usize,
     pub(crate) frame_end: usize,
-}
-
-/// Bounds of one connected `[u16 length][payload]` frame.
-#[cfg(any(feature = "rprx", test))]
-fn connected_frame_bounds(data: &[u8]) -> Option<FrameBounds> {
-    if data.len() < 2 {
-        return None;
-    }
-    let frame_end = 2 + usize::from(u16::from_be_bytes([data[0], data[1]]));
-    (data.len() >= frame_end).then_some(FrameBounds {
-        payload_start: 2,
-        frame_end,
-    })
 }
 
 pub(crate) fn copy_frame(
@@ -259,30 +277,10 @@ pub(crate) fn copy_frame(
     Ok(payload_len)
 }
 
-#[cfg(any(feature = "rprx", test))]
-#[derive(Default)]
-pub(crate) struct Decoder {
-    buffered: BytesMut,
-}
-
-#[cfg(any(feature = "rprx", test))]
-impl Decoder {
-    pub(crate) fn push(&mut self, data: &[u8]) -> io::Result<()> {
-        if self.buffered.len().saturating_add(data.len()) > MAX_BUFFERED_BYTES {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "UoT stream frame exceeds buffer limit",
-            ));
-        }
-        self.buffered.extend_from_slice(data);
-        Ok(())
-    }
-
-    pub(crate) fn next_packet(&mut self, output: &mut [u8]) -> io::Result<Option<usize>> {
-        let Some(frame) = connected_frame_bounds(&self.buffered) else {
-            return Ok(None);
-        };
-        copy_frame(&mut self.buffered, frame, output).map(Some)
+pub(super) fn release_drained_jumbo(buf: &mut BytesMut) {
+    // advance() can hide a large allocation behind a small visible capacity.
+    if buf.is_empty() && buf.try_reclaim(super::packet::RETAINED_FRAME_BYTES + 1) {
+        *buf = BytesMut::new();
     }
 }
 
@@ -293,43 +291,6 @@ pub(crate) struct AddrFrame {
     /// Payload length and real peer; `None` when the source was unprojectable
     /// and the whole frame was dropped.
     pub(crate) packet: Option<(usize, SocketAddr)>,
-}
-
-#[cfg(any(feature = "rprx", test))]
-pub(crate) struct AddrDecoder {
-    buffered: BytesMut,
-    framing: AddrFraming,
-}
-
-#[cfg(any(feature = "rprx", test))]
-impl AddrDecoder {
-    pub(crate) fn new(framing: AddrFraming) -> Self {
-        Self {
-            buffered: BytesMut::new(),
-            framing,
-        }
-    }
-
-    pub(crate) fn push(&mut self, data: &[u8]) -> io::Result<()> {
-        if self.buffered.len().saturating_add(data.len()) > MAX_ADDR_BUFFERED_BYTES {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "UoT stream frame exceeds buffer limit",
-            ));
-        }
-        self.buffered.extend_from_slice(data);
-        Ok(())
-    }
-
-    pub(crate) fn next_packet(
-        &mut self,
-        output: &mut [u8],
-        target: SocketAddr,
-        target_domain: Option<&str>,
-    ) -> io::Result<Option<AddrFrame>> {
-        self.framing
-            .take_frame(&mut self.buffered, output, target, target_domain)
-    }
 }
 
 #[cfg(test)]
@@ -355,59 +316,5 @@ mod tests {
             request(false, target, Some("a.b")).unwrap().as_ref(),
             [0, 3, 3, b'a', b'.', b'b', 0x14, 0xe9]
         );
-    }
-
-    #[test]
-    fn codec_supports_full_packets_and_preserves_short_buffer_frames() {
-        let payload = vec![0x5a; MAX_PACKET_SIZE];
-        let frame = encode_packet(&payload, MAX_PACKET_SIZE).unwrap();
-        assert!(encode_packet(&[0; 1], 0).is_err());
-
-        let mut decoder = Decoder::default();
-        decoder.push(&frame[..123]).unwrap();
-        assert!(decoder.next_packet(&mut []).unwrap().is_none());
-        decoder.push(&frame[123..]).unwrap();
-        assert!(decoder.next_packet(&mut [0; 1]).is_err());
-
-        let mut output = vec![0; MAX_PACKET_SIZE];
-        assert_eq!(
-            decoder.next_packet(&mut output).unwrap(),
-            Some(MAX_PACKET_SIZE)
-        );
-        assert_eq!(output, payload);
-    }
-
-    #[test]
-    fn decoder_preserves_coalesced_packets() {
-        let mut wire = BytesMut::new();
-        wire.extend_from_slice(&encode_packet(b"first", MAX_PACKET_SIZE).unwrap());
-        wire.extend_from_slice(&encode_packet(b"second", MAX_PACKET_SIZE).unwrap());
-        let mut decoder = Decoder::default();
-        decoder.push(&wire).unwrap();
-        let mut output = [0; 8];
-        assert_eq!(decoder.next_packet(&mut output).unwrap(), Some(5));
-        assert_eq!(&output[..5], b"first");
-        assert_eq!(decoder.next_packet(&mut output).unwrap(), Some(6));
-        assert_eq!(&output[..6], b"second");
-    }
-
-    #[test]
-    fn v1_and_v2_share_the_bounded_codec_contract() {
-        let v1 = [0x00, 1, 2, 3, 4, 0, 53, 0, 3, b'a', b'b', b'c'];
-        assert!(
-            AddrFraming::UOT_V1
-                .frame_bounds(&v1[..11])
-                .unwrap()
-                .is_none()
-        );
-        let bounds = AddrFraming::UOT_V1.frame_bounds(&v1).unwrap().unwrap();
-        assert_eq!(bounds.payload_start, 9);
-        assert_eq!(bounds.frame_end, 12);
-        assert!(AddrFraming::UOT_V1.frame_bounds(&[0xff]).is_err());
-
-        let v2 = encode_packet(b"abc", MAX_PACKET_SIZE).unwrap();
-        let bounds = connected_frame_bounds(&v2).unwrap();
-        assert_eq!(bounds.payload_start, 2);
-        assert_eq!(bounds.frame_end, 5);
     }
 }

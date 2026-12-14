@@ -13,6 +13,25 @@ const ALPS_OLD_CODEPOINT: u16 = 0x4469;
 
 static TLS_MODE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+#[test]
+fn tunnel_dial_options_accept_external_struct_literals() {
+    use honk_outbound::proxy::TunnelDialOptions;
+    use std::time::Duration;
+
+    let connect_timeout = Duration::from_secs(1);
+    let initial = TunnelDialOptions {
+        connect_timeout,
+        reality_key_shares: true,
+    };
+    assert_eq!(initial, TunnelDialOptions::new(connect_timeout));
+    let retry = TunnelDialOptions {
+        reality_key_shares: false,
+        ..initial
+    };
+    assert_eq!(retry.connect_timeout, connect_timeout);
+    assert!(!retry.reality_key_shares);
+}
+
 #[derive(Default)]
 struct ObservedHello {
     alpn: Option<Vec<u8>>,
@@ -280,10 +299,10 @@ async fn trojan_grpc_tls_negotiates_h2_and_exchanges_payload() {
                     handler.dial(&node, target, None, Duration::from_secs(5)).await
                 }
                 .unwrap();
-                stream.stream.write_all(b"ping").await.unwrap();
-                stream.stream.flush().await.unwrap();
+                stream.io_mut().write_all(b"ping").await.unwrap();
+                stream.io_mut().flush().await.unwrap();
                 let mut reply = [0; 4];
-                stream.stream.read_exact(&mut reply).await.unwrap();
+                stream.io_mut().read_exact(&mut reply).await.unwrap();
                 assert_eq!(&reply, b"pong");
                 drop(stream);
                 server.await.unwrap();
@@ -329,6 +348,96 @@ async fn direct_tcp_dial_rejects_ignored_alpn() {
             received, 0,
             "rejected configuration must send no proxy or TLS bytes"
         );
+    }
+}
+
+#[tokio::test]
+async fn raw_websocket_dials_reject_invalid_headers_before_io() {
+    use futures_util::FutureExt;
+    use honk_config::types::NodeProtocol;
+    use honk_outbound::proxy::{ProxyRegistry, TcpOutbound};
+    use tokio::io::AsyncReadExt;
+
+    let registry = ProxyRegistry::default_resolver().unwrap();
+    for protocol in [
+        NodeProtocol::Trojan,
+        #[cfg(feature = "rprx")]
+        NodeProtocol::VMess,
+        #[cfg(feature = "rprx")]
+        NodeProtocol::VLess,
+    ] {
+        for headers in [
+            [("host".into(), "override.example".into())].into(),
+            [("x-test".into(), "\t".into())].into(),
+            [("x-test".into(), "a".repeat(16 * 1024))].into(),
+            (0..65).map(|i| (format!("x-{i}"), "v".into())).collect(),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let mut candidate = Node {
+                host: address.ip().to_string(),
+                address: address.to_string(),
+                port: address.port(),
+                outbound: OutboundConfig::from_protocol(protocol),
+                ..Default::default()
+            };
+            match &mut candidate.outbound {
+                OutboundConfig::Trojan(config) => config.password = Some("secret".into()),
+                OutboundConfig::Vmess(config) => {
+                    config.uuid = Some("00000000-0000-4000-8000-000000000001".into())
+                }
+                OutboundConfig::Vless(config) => {
+                    config.uuid = Some("00000000-0000-4000-8000-000000000001".into())
+                }
+                _ => unreachable!(),
+            }
+            candidate.transport_mut().unwrap().transport = "ws".into();
+            candidate.validate_protocol().unwrap();
+            candidate.transport_mut().unwrap().ws_headers = headers;
+            let deadline = std::time::Duration::from_secs(1);
+            let error =
+                tokio::time::timeout(deadline, registry.dial(&candidate, address, None, deadline))
+                    .await
+                    .unwrap()
+                    .unwrap_err();
+            assert!(matches!(
+                error.downcast_ref::<ConfigError>(),
+                Some(ConfigError::Validation(_))
+            ));
+            assert!(
+                listener.accept().now_or_never().is_none(),
+                "invalid headers opened a connection"
+            );
+
+            let (tcp, peer) =
+                tokio::join!(tokio::net::TcpStream::connect(address), listener.accept());
+            let (mut peer, _) = peer.unwrap();
+            let error = tokio::time::timeout(
+                deadline,
+                registry.find(protocol).unwrap().dial_with_tcp(
+                    &candidate,
+                    address,
+                    None,
+                    tcp.unwrap(),
+                    deadline,
+                ),
+            )
+            .await
+            .unwrap()
+            .unwrap_err();
+            assert!(matches!(
+                error.downcast_ref::<ConfigError>(),
+                Some(ConfigError::Validation(_))
+            ));
+            assert_eq!(
+                tokio::time::timeout(deadline, peer.read(&mut [0; 1]))
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                0,
+                "invalid headers sent bytes on a supplied connection"
+            );
+        }
     }
 }
 

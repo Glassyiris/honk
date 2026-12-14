@@ -27,17 +27,32 @@ flowchart LR
 
 Non-`must` transparent DNS and the standalone ingress adapter use the same `DnsController`, current `DnsServiceProvider`, forwarder, cache, singleflight set, upstream pools, and routing projection. An adapter owns admission until reply I/O completes; it does not write domain routes directly. Raw `group(must)` transport bypasses this entire DNS pipeline.
 
-The standalone UDP listener runs `min(runtime workers, 4)` receive supervisors on one socket. Each receives up to eight datagrams per batch, retaining each datagram's destination metadata and admission separately, and reuses its own 512 KiB of payload buffers (up to 2 MiB per listener). The socket requests a 4 MiB kernel receive buffer; Linux silently caps it at `net.core.rmem_max`. Each supervisor polls a query once before spawning it, so ready cache answers need no task; unfinished queries remain owned and joined through stop/drain, and a query panic fails teardown. Batching does not bypass capacity or generation checks. Receive-error warnings are per supervisor, so one socket fault can warn up to four times.
+Health and URLTest resolver hooks retain the existing `DnsService` handle rather than the entire controller. They keep current-generation lookup, runtime cancellation and cache-flush semantics without pinning the mutable routing projection.
 
-- [`src/dns.rs`](../../../crates/honk-config/src/dns.rs) — `DnsConfig` (`bind`, `upstream`, `routing`, `strategy`, `cache`, `fixed_domain_ttl`). `DnsBindEndpoint` / `DnsBindTransport` / `DnsBindError` parse current-dae listeners with semantic equality; `DnsConfig::bind_endpoint` maps empty to disabled. Bind syntax: [Configuration](../configuration.md). `DnsUpstream`: name, address, `protocol: DnsProtocol`, `tls_server_name`, **`outbound: Option<String>`** dial-path proxy tag.
-  Dae routing: first-match `DnsRequestRule`/`DnsResponseRule`, AND-ed negatable `DnsCond`s. Request: Qname/Qtype/Sip; response: Qname/Qtype/Upstream/Ip. `Sip` accepts mixed host/CIDR arguments, never response rules. Actions: Reject/AsIs/Accept/Upstream(name); legacy `rules`/`fallback` convert. `types.rs::DnsProtocol`: 6 variants—Udp, Tcp, Tls (DoT), Https (DoH), H3 (DoH3), Quic (DoQ). Only the dae parser populates request/response rules, which sit outside serde; routing wrappers serialize only defaults and deserialize only null values.
+The standalone UDP listener runs `min(runtime workers, 4)` receive supervisors on one socket. Each receives up to eight datagrams per batch, retaining each datagram's destination metadata and admission separately, and reuses its own 512 KiB of payload buffers, up to 2 MiB per listener. The socket requests a 4 MiB kernel receive buffer; Linux silently caps it at `net.core.rmem_max`. Each supervisor polls a query once before spawning it, so ready cache answers need no task. Unfinished queries remain owned and joined through stop/drain, and a query panic fails teardown. Batching does not bypass capacity or generation checks. Receive-error warnings are per supervisor, so one socket fault can warn up to four times.
+
+- [`src/dns.rs`](../../../crates/honk-config/src/dns.rs) holds `DnsConfig`
+  (`bind`, `upstream`, `routing`, `strategy`, `cache`, `fixed_domain_ttl`).
+  `DnsBindEndpoint` / `DnsBindTransport` / `DnsBindError` parse current-dae
+  listeners with semantic equality, and `DnsConfig::bind_endpoint` maps empty to
+  disabled. Bind syntax: [Configuration](../configuration.md). `DnsUpstream`
+  carries name, address, `protocol: DnsProtocol`, `tls_server_name` and the
+  `outbound: Option<String>` dial-path proxy tag. Dae routing is first-match
+  `DnsRequestRule`/`DnsResponseRule` over AND-ed, negatable `DnsCond`s. Request
+  conditions are Qname, Qtype and Sip; response conditions are Qname, Qtype,
+  Upstream and Ip. `Sip` accepts mixed host/CIDR arguments and never response
+  rules. Actions: Reject, AsIs, Accept, Upstream(name); legacy
+  `rules`/`fallback` convert. `types.rs::DnsProtocol` has 6 variants: Udp, Tcp,
+  Tls (DoT), Https (DoH), H3 (DoH3) and Quic (DoQ). Only the dae parser
+  populates request/response rules, which sit outside serde; routing wrappers
+  serialize only defaults and deserialize only null values.
 - [`src/dns/validation.rs`](../../../crates/honk-config/src/dns/validation.rs) owns named upstream-reference checks called by `Config::validate` at startup, SIGHUP, and public runtime reload. A private request-source selector in `DnsRouting` serves both validation and `effective_request`, preserving legacy field paths without allocating converted rules during validation. Parse-only loaders do not run whole-config validation.
 - DNS hosts use immutable, generation-pinned snapshots. Ordered `use_host` sources merge before request routing, cache lookup, or upstream exchange. Source syntax, precedence, and transactional SIGHUP behavior: [Configuration](../configuration.md).
 
 - [`src/dns/`](../../../crates/honk-core/src/dns/): module ownership:
     - `runtime.rs` / `runtime/provider.rs`: `DnsRuntime` and `DnsServiceProvider`; [generations and retirement](#generations-and-reload).
-    - `forwarder/`, `engine/`, `planner.rs`, `policy.rs`: [resolution pipeline](#resolution-pipeline) and request/response policy.
-    - `cache/`: [answer cache and persistence](#cache-and-persistence).
+    - [`honk-dns`](../../../crates/honk-dns/src/) owns the compiler, executor, in-memory cache and singleflight for all three configuration tiers.
+    - `persist/`: SQLite answer persistence; reads and writes use the live cache publication fence.
     - `upstream_pool/`, `transport/`: [upstream sessions and drivers](#upstream-transports); `transport/retry.rs` owns the retry decision, `transport/lifecycle.rs` owns session retirement, and `transport/udp_pool/error_queue.rs` owns Linux quoted-packet error reception.
     - `projection/`: generation-owned routing projection and domain-fact reconciliation ([routing projection](#routing-projection)).
     - `service.rs`, `resolver.rs`: current-provider access for transparent DNS, `dns.bind`, Clash API, and application lookups.
@@ -47,7 +62,7 @@ The standalone UDP listener runs `min(runtime workers, 4)` receive supervisors o
 | Path | Socket and destination model | Reply model |
 | --- | --- | --- |
 | Transparent port 53, without a terminal user `must` result | Valid queries admitted under [traffic-rule ownership](../reference/routing.md#outbound-targets-and-must) enter `DnsController`. | Transparent UDP uses an anyfrom socket bound to the original destination; TCP replies on the intercepted stream. Request action `asis` creates a new query to that destination on honk-originated sockets, preserving TCP/UDP including UDP `TC` fallback to TCP, not the client's network source. |
-| Standalone `dns.bind` | Selected TCP/UDP sockets are ordinary unmarked sockets in the host network namespace. They have no intercepted destination. | TCP replies on the accepted socket. UDP uses packet info so a wildcard bind replies from the exact local address and interface that received the query. |
+| Standalone `dns.bind` | Ordinary host-netns sockets with no intercepted destination; required bypass-marked before bind/listen for TUN or enabled XDP Host; otherwise unmarked. | TCP replies on the accepted socket. UDP uses packet info so a wildcard bind replies from the exact local address and interface that received the query. |
 
 Native `direct(must)` leaves the original source IP/port untouched by honk, subject to external firewall/NAT. DNS bypassed by native direct or raw group transport contributes no answers to honk's routing projection. Anyfrom is the client-facing reply leg, not upstream source spoofing. Private-DNS bypass migration belongs in the [routing reference](../reference/routing.md#explicit-local-rules).
 
@@ -57,6 +72,10 @@ The control plane owns [TCP handoff and UDP per-packet admission](./control-plan
 
 Stale refresh and preferred-family siblings retain the initiating `DnsRequestMeta`. Source-aware flow resolution without an intercepted destination fails closed when policy selects `asis`.
 
+TUN and XDP Host resolve `dns.bind` addresses before capture admission. DNS, Clash and native API sockets set and read back the exact bypass mark before bind/listen. Accepted management and DNS TCP sockets inherit it; UDP replies retain packet-info source selection. Other packet embeddings and TC keep unmarked standalone listeners.
+
+Closing an auxiliary binding cancels its pending queries. Once its admitted work drains, no owner update, gateway write or reply from that binding can follow. Facts already learned by other inputs remain valid.
+
 The standalone listener has these lifecycle and admission invariants:
 
 - It binds every selected transport synchronously and all-or-nothing before starting a supervisor. One bind failure closes the partial set and fails startup.
@@ -64,7 +83,7 @@ The standalone listener has these lifecycle and admission invariants:
 - Its UDP ingress profile clamps the advertised response size to `512..=1232`. Packet-info provenance preserves wildcard reply source selection.
 - TCP uses persistent RFC 7766 two-octet framing. Each length read, body read, and response write has a 30-second bound.
 - Standalone TCP may consume at most one quarter of the process-wide connection budget. Each frame on a persistent connection separately enters the DNS query budget.
-- `DnsListener` is process-scoped and owned by `ControlPlane::run`. Shutdown stops admission, drains or aborts children, and joins every supervisor before DNS runtime retirement.
+- `DnsListener` is process-scoped: `ControlPlane::run` owns it for TC, and the configured packet supervisor owns it for XDP/TUN. Shutdown stops admission, drains or aborts children, and joins every supervisor before DNS runtime retirement.
 - A semantic `dns.bind` change on SIGHUP is restart-required. An unchanged listener continues through the newly published DNS generation.
 - Standalone requests pass `original_dst=None`; selecting `asis` therefore produces a DNS failure (`SERVFAIL`) rather than dialing the listener recursively.
 
@@ -72,25 +91,25 @@ Leaving `dns.bind` empty does not disable transparent TCP/UDP interception. A lo
 
 ## DNS ownership state machine
 
-This matrix distinguishes LAN ingress from ordinary host/loopback delivery. `Transparent Honk` requires the real eBPF datapath and attached LAN hooks; mock mode cannot intercept packets. `must` suppresses sniff-driven rerouting and preserves the selected outbound, not a blanket bypass of processing.
+This matrix describes TC LAN ingress versus ordinary host/loopback delivery. Its transparent interception requires the real eBPF datapath and attached LAN hooks; mock mode cannot intercept packets. TUN instead follows its explicit Endpoint profile and actual packet realm above, including for Direct; it has no native `direct(must)` escape. `must` suppresses sniff-driven rerouting and preserves the selected outbound, not a blanket bypass of processing.
 
 | Query path | Traffic-policy result | Receiver | Answer path |
 | --- | --- | --- | --- |
-| LAN to gateway or external `:53`, with or without a local dnsmasq / `dns.bind` listener | Non-`must` | Honk DNS controller | Honk hosts/cache/request/response policy and selected upstream; transparent anyfrom/stream reply |
+| LAN to gateway or external `:53`, with or without a local dnsmasq / `dns.bind` listener | Non-`must` | honk DNS controller | honk hosts/cache/request/response policy and selected upstream; transparent anyfrom/stream reply |
 | LAN to gateway `:53` owned by dnsmasq | `direct(must)` | dnsmasq through native Linux | dnsmasq local data/cache/upstream |
 | LAN to gateway or external `:53`, even with a local listener | `block(must)` | None | Drop |
-| LAN to gateway or external `:53`, even with a local listener | `group(must)` | Honk raw TCP/UDP group transport | Original DNS traffic through the selected group, without `DnsController` processing |
+| LAN to gateway or external `:53`, even with a local listener | `group(must)` | honk raw TCP/UDP group transport | Original DNS traffic through the selected group, without `DnsController` processing |
 | Ordinary host/loopback query to dnsmasq `127.0.0.1:53` outside transparent admission | Not applicable | dnsmasq | dnsmasq local data/cache/upstream |
-| Request delivered to the configured non-53 `dns.bind`, such as `127.0.0.1:54` | Not transparent port-53 admission | Honk bind | The same Honk DNS policy and upstream stack |
-| No active datapath, or traffic outside attached hooks | Not evaluated by Honk | Ordinary destination socket | Its local service, or connection refusal/timeout when none exists |
+| Request delivered to the configured non-53 `dns.bind`, such as `127.0.0.1:54` | Not transparent port-53 admission | honk bind | The same honk DNS policy and upstream stack |
+| No active datapath, or traffic outside attached hooks | Not evaluated by honk | Ordinary destination socket | Its local service, or connection refusal/timeout when none exists |
 
 Valid non-`must` DNS queries follow [traffic-rule ownership](../reference/routing.md#outbound-targets-and-must); malformed UDP payloads retain their existing fallback. Neither an exact nor a wildcard local `:53` socket may short-circuit LAN admission. Non-DNS local-socket probing retains its transport, FIB, and TCP pure-SYN rules.
 
-Parsed DNS requests bearing a nonzero exact configured control-plane bypass mark retain native delivery. This request-side exemption is independent of a user's `must` route; replies still follow the existing non-53 routing rules. Ordinary loopback backend access outside attached LAN hooks is unchanged. Binding Honk to a port already occupied by dnsmasq still causes an ordinary socket bind conflict; transparent interception does not reserve host port `53`.
+Parsed DNS requests bearing a nonzero exact configured control-plane bypass mark retain native delivery. This request-side exemption is independent of a user's `must` route; replies still follow the existing non-53 routing rules. Ordinary loopback backend access outside attached LAN hooks is unchanged. Binding honk to a port already occupied by dnsmasq still causes an ordinary socket bind conflict; transparent interception does not reserve host port `53`.
 
 Fragmented LAN UDP queries needing controller/raw handling require ready NFQUEUE and use [kernel reassembly](./nfqueue.md#fragmented-lan-dns), not a native-policy bypass. TCP fragmentation is not handled by that path.
 
-For a dnsmasq backend, LAN queries can enter Honk first while dnsmasq retains its port-53 listener:
+For a dnsmasq backend, LAN queries can enter honk first while dnsmasq retains its port-53 listener:
 
 ```text
 LAN client -> gateway :53 -> transparent Honk DNS policy
@@ -98,18 +117,18 @@ LAN client -> gateway :53 -> transparent Honk DNS policy
                               | remote upstream -> selected direct/proxy transport
 ```
 
-Honk's optional bind may be `:53530`, another free port, or disabled; it is not what intercepts LAN port `53`. Host-loopback requests to dnsmasq do not become LAN requests merely because Honk exists. If dnsmasq instead forwards misses to Honk, do not also point Honk's selected upstream back at that dnsmasq: this creates a recursion loop. Local/DHCP names and cached dnsmasq answers reach Honk only when its DNS policy selects that backend.
+honk's optional bind may be `:53530`, another free port, or disabled; it is not what intercepts LAN port `53`. Host-loopback requests to dnsmasq do not become LAN requests merely because honk exists. If dnsmasq instead forwards misses to honk, do not also point honk's selected upstream back at that dnsmasq: this creates a recursion loop. Local/DHCP names and cached dnsmasq answers reach honk only when its DNS policy selects that backend.
 
 ## Resolution pipeline
 
-Production `DnsService` callers require strict query/response wire validation before cache publication. The raw `DnsForwarder::resolve*` compatibility surface remains for legacy internal callers.
+All callers use the compiled pipeline. The executor validates the wire before publication; core owns transport I/O, background refresh, projection and diagnostic recording. Branch-local execution evidence is retained only on demand, clipped traces remain partial, and a node-host decision comes from the generation that consumed it.
 
 The production path is ordered as follows:
 
 | Stage | Invariant |
 | --- | --- |
 | 1. Admission and generation | `DnsController` pins one runtime and acquires its generation-owned query permit plus a controller-owned UDP permit for UDP ingress. Both permits remain held through reply completion; saturation degrades to `REFUSED`. |
-| 2. Parse and validate | The adapter requires one complete request. `DnsEngine` parses the wire, rejects zero or multiple usable questions, derives a lowercase routing domain without changing the qname's case, and records the ingress profile. |
+| 2. Parse and validate | The adapter requires one complete request. `honk-dns` parses the wire, rejects zero or multiple usable questions, derives a lowercase routing domain without changing the qname's case, and records the ingress profile. |
 | 3. Family gate and hosts | `ipv4only`/`ipv6only` reject the other address family with NODATA before hosts or upstream work. Otherwise the immutable hosts snapshot runs before request routing, cache, and upstream exchange. |
 | 4. Request planning | Source-ordered request rules choose reject, `asis`, or a named upstream from the routing domain, QTYPE, and logical client source. First match wins. |
 | 5. Reuse | Eligible requests look up the exact-identity positive/negative cache, then share one singleflight exchange on a miss. Ineligible requests bypass both. |
@@ -118,7 +137,9 @@ The production path is ordered as follows:
 | 8. Publication and rendering | Only a strictly validated final wire response can enter the cache or be published to singleflight waiters. Prefer-family suppression is applied to caller rendering after the validated reusable answer is stored. |
 | 9. Outcome and projection | The forwarder returns a typed outcome. `DnsController` submits that outcome with the pinned generation's projection snapshot, then the ingress adapter writes the reply. |
 
-Each generation has two independent 2,048 limits: controller query lifecycles and active singleflight keys. UDP client admission is separate from generic UDP initialization and is capped at `min(1536, MemTotal / 4 / 256 KiB)` at startup. `DnsController` owns this process-wide UDP budget across active and retired generations; reload does not replenish it, and permits remain held through reply completion. The 256 KiB/query value is a sizing allowance, not an enforced RSS bound; the shared 2,048-query ceiling is not a reserved TCP quota. One flight accepts at most 256 followers. Saturated flights reject rather than opening unbounded upstream exchanges; the controller renders that overload as `REFUSED`. Publication atomically removes the flight and broadcasts its result to attached followers; a later cache miss can start a fresh flight. Completed failures retain their cause without being cached, so attached followers do not each repeat the failed exchange. Dropping a leader without a published result removes the flight and wakes followers to retry ownership; this includes cancellation and compatibility-only successes without a validated response template.
+Each generation has two independent 2,048 limits: controller query lifecycles and active singleflight keys. UDP client admission is separate from generic UDP initialization and is capped at `min(1536, MemTotal / 4 / 256 KiB)` at startup. `DnsController` owns this process-wide UDP budget across active and retired generations. Reload does not replenish it, and permits remain held through reply completion. The 256 KiB/query value is a sizing allowance, not an enforced RSS bound, and the shared 2,048-query ceiling is not a reserved TCP quota.
+
+One flight accepts at most 256 followers. Saturated flights reject rather than open unbounded upstream exchanges, and the controller renders that overload as `REFUSED`. Publication atomically removes the flight and broadcasts its result to attached followers; a later cache miss can start a fresh flight. Completed failures retain their cause without being cached, so attached followers do not each repeat the failed exchange. Dropping a leader without a published result removes the flight and wakes followers to retry ownership. That includes cancellation and compatibility-only successes without a validated response template.
 
 DNS-owned sockets have a separately backed process-wide descriptor partition, shared by active and retired generations. Credits remain with the actual socket, idle stream, endpoint poller or packet-adapter worker until teardown. Endpoint network bootstrap reserves two credits atomically for concurrent A/AAAA work. Literal and pinned addresses bypass this admission; `/etc/hosts` answers need no network credit only when no configured resolver is consulted first. Configured resolver admission precedes hosts fallback, and refusal returns immediately. Proxied TCP streams and non-raw packet preparations instead share a conservative logical lease limit, no larger than the DNS socket partition, acquired before proxy-node bootstrap. Raw Direct/Shadowsocks/SOCKS5 UDP components use physical credits; SOCKS5 control TCP and other proxy carriers retain their existing outbound ownership. The two-credit reservation covers DNS-upstream endpoint names only: resolving a raw Shadowsocks/SOCKS5 proxy-node or SOCKS5 relay name can briefly open two uncharged resolver sockets for concurrent A/AAAA work while the preparation holds its one credit. Shadowsocks closes them before opening its UDP socket; a SOCKS5 relay lookup may overlap its control TCP. This is not an aggregate FD bound for every proxy carrier or proxy-preparation resolver socket.
 
@@ -133,9 +154,11 @@ observe the same typed source, including `PacketRejection::Capacity`.
 
 ### Hosts snapshot
 
-Generation construction reads every repeatable `use_host` source once and merges them in declaration order. `true` selects `/etc/hosts`, whose parser indexes exact names and aliases; a path selects an OxiDNS-compatible exact, domain-suffix, regexp, and keyword rule file. Later definitions replace earlier matching definitions. Exact and longest-suffix lookups take precedence over ordered regexp and keyword matches. Query handling performs no file I/O.
+Generation construction reads every repeatable `use_host` source once and merges them in declaration order. `true` selects `/etc/hosts`, whose parser indexes exact names and aliases; a path selects an OxiDNS-compatible exact, domain-suffix, regexp, and keyword rule file. Later definitions replace earlier matching definitions. Exact and longest-suffix lookups take precedence over ordered regexp and keyword matches. A rule-file target may instead be one domain name: the matched name is then an alias. Loading rejects loops and chains longer than eight aliases after merging all sources. For a CNAME chain, a query composes the chain with the target's answer from a nested pass through the whole pipeline. Hostnames resolved through the node host hook follow aliases too ([reference](../reference/dns.md#hosts-snapshot-use_host)). Query handling performs no file I/O.
 
-Only IN-class A and AAAA queries use the snapshot. A known name with no address in the requested family returns `NOERROR`/NODATA and never leaks to an upstream. A host answer has a 60-second TTL, bypasses positive and negative cache reuse, and still produces the normal routing-projection outcome. The snapshot is immutable for its generation; edit its source and send SIGHUP to publish a replacement. A load or parse failure aborts startup or the reload before publication.
+Only IN-class A and AAAA queries use the snapshot. An address entry with no address in the requested family returns `NOERROR`/NODATA and never leaks to an upstream. Local address records and generated alias CNAMEs use a 60-second TTL; copied target records retain the target's own TTL policy. Hosts answers bypass positive and negative cache reuse; a nested alias target lookup keeps the caller's cache policy. The composed outcome still passes through normal routing projection. Alias composition preserves the final target's `TC` and full RCODE; an extended error that a non-EDNS client cannot represent becomes `SERVFAIL` without records. Derived queries accept one question, no answer or authority records, and at most one additional OPT. They preserve ID, all flags, type, class and exact OPT class/TTL/options, while independently encoding its root owner. Unsupported sections fail before target I/O without stripping or original-name fallback. The snapshot is immutable for its generation; edit its source and send SIGHUP to publish a replacement. A load or parse failure aborts startup or the reload before publication.
+
+The bootstrap hook claims an original hostname through an alias or a selected `subtag()` rule; a direct address entry alone does not claim it, but an alias ending at an address entry uses those addresses. Claimed local-address, bootstrap-target and subtag lookups share DNS runtime admission and cancellation. Once selected, that resolution path's failure is authoritative. Hook consumers and exclusions remain listed in the [node-host reference](../reference/dns.md#node-server-hosts).
 
 ### Address-family strategy
 
@@ -150,6 +173,10 @@ Only IN-class A and AAAA queries use the snapshot. A known name with no address 
 A prefer-family sibling query changes only the first question's QTYPE. Transaction ID, flags, QCLASS, EDNS data, ingress profile, logical client source, original destination, and the rest of the wire profile remain unchanged. Ordinary sibling failure or NODATA does not suppress a usable non-preferred response; a typed local packet refusal instead terminates the caller's resolution with that cause. For internal/application hostname resolution, the bootstrap fallback runs once only when every eligible family is unusable, then filters fallback addresses through the same family eligibility.
 
 The strategy also orders bootstrap-resolved upstream dial targets. `both` uses IPv4-first compatibility order; preference modes put their family first while retaining the other family. Stream and QUIC transports walk the ordered candidates. Direct UDP keeps the existing two-attempt bound: after the first candidate fails, its retry selects the other family before another address of the same family and caches the winner.
+
+A named upstream shares the execution's **12 wire attempts**. The outer exchange still costs one. Only the bootstrap leader spends extra attempts: one per family send, UDP retransmission, TCP attempt (including truncation fallback) or send to another resolver. A speculative refund never returns bootstrap sends. Every resolver round reserves **two socket credits** together, even for one family. Hits, followers, literals, caller pins and local answers spend no extra network attempts.
+
+Each `UpstreamPool` starts empty. A lowercase hostname without its final dot identifies a single flight or positive entry, not a route, port, path or SNI. The pool holds at most 128 keys including loads, 256 followers per flight and eight distinct IPs per host with room for both families. Only positive DNS records qualify. The minimum address and CNAME TTL is clamped to 5–300 s; hits never extend it. There is no stale use, negative caching or persistence. UDP prefers a live socket only while the same unexpired entry still lists its IP.
 
 Typed local packet refusals, including capacity, are not availability failures.
 DoH3/DoQ and proxied reusable-session initialization preserve the same
@@ -171,7 +198,7 @@ nodes and explicitly policy-denied targets skip resolution entirely.
 
 ### DNS routing
 
-Conditions within one rule are ANDed; arguments inside one condition are ORed; each condition can be negated. The compiled condition model covers qname, qtype, request-only source IP, upstream name, and response IP. Rules are evaluated in source order and stop on the first match. An unknown source makes both `sip(...)` and `!sip(...)` false, and response rules reject `sip` during configuration.
+Conditions within one rule are ANDed; arguments inside one condition are ORed; each condition can be negated. The compiled condition model covers qname, qtype, request-only source IP, request-only subscription tag, upstream name, and response IP. Rules are evaluated in source order and stop on the first match. An unknown source makes both `sip(...)` and `!sip(...)` false, and response rules reject `sip` during configuration. Likewise `subtag(...)` and `!subtag(...)` are false for every query except a [node server host](../reference/dns.md#node-server-hosts) lookup, which evaluates only `subtag()` rules.
 
 | Phase | Inputs used by policy | Actions |
 | --- | --- | --- |
@@ -187,16 +214,15 @@ Cache and persistence use this immutable `CacheKey`:
 ```text
 canonical query wire (TXID zeroed)
 + ingress profile
-+ logical request scope
++ resolve_cache_id
 + DNS policy identity
-+ operation (resolve or refresh)
++ original destination (only for asis)
 ```
 
 The wire identity retains flags, exact question encoding, QCLASS, and EDNS material. UDP advertised size remains part of the ingress profile. The logical request scope is materialized after request routing: it distinguishes named upstreams from `asis` destinations, while policy identity prevents reuse across semantic reloads.
 
-Client IP is not part of cache or persistence identity. Different sources selecting the same named upstream share its source-neutral answer; sources selecting different upstreams partition naturally, and `asis` remains partitioned by original destination. A foreground `FlightKey::Resolve` wraps the resolve `CacheKey`, always adds strict/compatibility mode, and adds `DnsRequestMeta` only when a preference-sensitive sibling query can change the published response. Other foreground flights still coalesce across clients. A background `FlightKey::Refresh` contains only the refresh `CacheKey`; its leader captures the initiating metadata and mode. Positive, negative, and stale cache hits rerun preference rendering with the current caller's metadata.
+The resolve flight adds the publication epoch and compatibility mode to the key. Waiters share the unmodified answer; the caller applies the winning branch view and its own overrides. Pure view aliases share one canonical resolver identity. Different effective resolve graphs do not.
 
-A response chain accepted only by compatibility mode (for example, one ending at a response-routing cycle/depth limit or failing strict response-template validation) is not admitted to shared memory cache or persistence. A later strict lookup therefore cannot inherit compatibility-only acceptance. Because HDNS v2 stores no execution-mode provenance, restored entries remain compatibility-only until a current-process exchange replaces them; the persistence codec stays at v2.
 
 Reuse is limited to a standard single-question QUERY with no answer or authority records and at most one option-free EDNS-v0 OPT. ECS, COOKIE, any other EDNS option, EDNS-v1, multiple OPT records, or unusual flags bypass both cache and singleflight. The request still uses the normal strict exchange path.
 
@@ -206,8 +232,8 @@ Configured ECS is a generation-pinned named-upstream transport policy, not ingre
 
 | Mechanism | Invariant |
 | --- | --- |
-| Capacity | At most 16 LRU shards divide `max_cache_size` exactly. Each shard is bounded by entry count only; `max_cache_size` is clamped to 100,000. |
-| Positive TTL | `fixed_domain_ttl` has first priority; zero disables caching for that domain. Otherwise nonzero `optimistic_cache_ttl` overrides the answer minimum TTL. With neither override, a positive NOERROR response uses the minimum of all walked non-OPT record TTLs, including zero; zero supersedes the exact slot without caching. The selected nonzero TTL is also written into cached records. Failure rcodes keep their existing TTL extraction. |
+| Capacity | At most 16 LRU shards divide `max_cache_size` exactly (clamped to 1–100,000). Each shard's answer-byte budget is `max(entry capacity × 1 KiB, 65,535 bytes)`; individual answers over 65,535 bytes are not cached. |
+| Positive TTL | Resolver TTL precedes fixed domain TTL, then the cache default. With no override, retain the minimum non-OPT wire TTL. |
 | Negative TTL | NXDOMAIN uses `min(SOA TTL, SOA MINIMUM, 300)` seconds; missing SOA or zero lifetime supersedes the exact slot without retaining the response. SERVFAIL still defaults to 60 seconds and clamps the SOA-derived lifetime to `1..=300`. `fixed_domain_ttl: 0` prevents caching for every response code without superseding an existing entry. |
 | NODATA TTL | NOERROR with `ANCOUNT=0` retains its full wire in the positive slot. A nonzero `fixed_domain_ttl` overrides SOA and the cap; otherwise lifetime is `min(SOA TTL, SOA MINIMUM, 300)`, with missing SOA or zero superseding the exact slot without caching. `optimistic_cache_ttl` does not apply. NODATA remains stale-eligible; stale rewriting changes SOA TTL, not MINIMUM. |
 | Stale handling | Expired positive answers remain eligible for serve-stale for one hour. An ordinary upstream exchange error or accepted SERVFAIL may return one; typed local packet refusals never do. `optimistic_stale_reply_ttl` defaults to 30 seconds; a non-zero value replaces every non-OPT RR TTL and sets the outcome TTL. `0` preserves cached policy-rewritten TTLs, not authoritative TTLs; the outcome TTL then comes from `extract_min_ttl` of that wire, falling back to 60 seconds when no positive TTL exists. Near-expiry hits start a deduplicated stale-while-revalidate refresh. |
@@ -215,15 +241,11 @@ Configured ECS is a generation-pinned named-upstream transport policy, not ingre
 
 Positive and negative cache-hit outcomes retain the stored expiry across preferred-family waits; rounded TTL metadata never restarts that lifetime.
 
-A background refresh captures the Resolve slot's publication revision with its positive lookup. Every accepted exact publication, including a negative merge or restore, advances that revision. Publication requires the same revision and a retained positive under the shard lock. A matching cacheable NXDOMAIN removes the refreshed positive before storing the negative; a cacheable positive or NODATA replaces the slot. NXDOMAIN, NODATA, or a zero-TTL positive without a usable lifetime removes the whole slot instead, including any negative value. SERVFAIL without eligible stale fallback retains the positive and merges the negative. A newer publication, a negative-only slot, or eviction discards the refresh result; eviction does not allow re-admission without an owner.
-
-Foreground publication remains last-publication-wins. An uncacheable NXDOMAIN, NODATA, or zero-TTL positive removes the whole exact slot; a cacheable NXDOMAIN still merges over the positive. In particular, a strict foreground SERVFAIL can supersede a compatibility refresh of a restored positive, which becomes visible again after the negative expires. Supersession uses the publication epoch and the accounting-aware shard removal, and is disabled when the forwarder's cache is disabled. Cache hits do not count down wire TTLs.
-
-Ordinary response-driven supersession above is in-memory only: removing a positive need not delete its saved SQLite row. Before that row expires, restart can restore it as compatibility-only; strict mode never reuses it. Explicit API cache deletion/flush instead uses an acknowledged persistence barrier and reports failures. The near-expiry trigger floors remaining seconds, so the original can still have up to `max(min_ttl / 10, 1) + 1` seconds of lifetime when refresh begins. Slot revisions are process-local and do not change the persistence format or strict-response admission.
+Refresh rechecks the positive revision and epoch, not the slot revision: a newer positive cannot be overwritten and a negative overlay alone does not invalidate the refresh. Reserve at most 32 jobs overall and eight per leaf before scheduling, with fixed ±10% jitter on each positive version.
 
 When `store_dns` enables persistence, a bounded actor mirrors retained positive insertions to SQLite. The actor limits both its command queue and pending set to 1,024 items, batches writes, and fences them by epoch. A flush discards older queued epochs before admitting the current state.
 
-`HDNS` version 2 entries are rows of the state db's `dns_answer` table and encode canonical wire, ingress profile, scope, policy, operation, expiry, and validated response wire. Restore skips expired, corrupt, version-mismatched, collision-mismatched, and policy-mismatched rows. An entry that encodes to more than 4 KiB is dropped before it is queued for the batch and counted as `oversize`, because the table's size `CHECK` would otherwise fail the whole batch transaction.
+SQLite codec v3 stores exact keys, the winning view, leaf, expiry and response wire. Restored positives can serve strict queries only after policy, question, expiry and response validation. Both the raw payload and the encoded row must fit 4096 bytes; one oversize row cannot discard its neighbours.
 
 ## Upstream transports
 
@@ -236,9 +258,9 @@ When `store_dns` enables persistence, a bounded actor mirrors retained positive 
 | DoQ | One long-lived QUIC connection; one bidirectional stream per query. | Supported through the selected leaf's `PacketTransport`. |
 | DoH3 | One long-lived QUIC and HTTP/3 session. | Supported through the selected leaf's `PacketTransport`. |
 
-Proxied DoQ and DoH3 adapt the generation-pinned leaf `PacketTransport` to quinn's `AsyncUdpSocket`. Each pooled QUIC connection or HTTP/3 session owns one bounded adapter and client endpoint until retry or shutdown closes it. Datagram boundaries and peer metadata remain intact; the inner QUIC payload cap is 1252 bytes. The adapter's receive worker yields to the scheduler after every 32 transport reads, so the endpoint driver can run between bursts of a transport that never suspends. If the queue is still full, the adapter drops the datagram and counts it in `transportRxDrops` instead of backpressuring the transport. A missing proxy registry or packet capability fails closed instead of bypassing to direct. Direct QUIC binds a fresh native bypass-marked endpoint for every dial, so a redial does not inherit the local port of a dead path.
+DoQ and DoH3 share the BoringSSL-backed quiche driver; DoH3 uses its built-in `quiche::h3`. A direct dial opens a fresh bypass-marked `DirectUdp` socket backed by `honk-io`. A proxied dial drives the generation-pinned leaf `PacketTransport` instead, preserving datagram boundaries with a 1252-byte payload limit. The receive loop yields after 32 reads; there is no intermediate adapter queue. A missing registry or packet capability fails closed, never direct.
 
-The DNS client's task owner and any captured runtime owner retain the same packet-adapter worker joins, including failed or cancelled handshakes before session publication. Close and pause wait for those joins; worker panics remain sticky after reaping and make the pause fail. Zero-timeout endpoint close only requests closure, never acknowledges joined cleanup. Health probes use the same endpoint close protocol.
+The DNS task owner retains the connection driver, including during an unpublished handshake. Session shutdown joins the driver; a cancelled setup must release its socket or transport before redial.
 
 `-> node-or-group` forces one generation-pinned dial leaf. Without an explicit target, the upstream endpoint is passed through the pinned traffic router and group snapshot. UDP+proxy deliberately uses TCP-DNS; this policy is separate from the SOCKS5 RFC 1928 UDP transport used by ordinary proxied UDP flows.
 
@@ -301,23 +323,31 @@ standalone `dns.bind` replies use their original listener sockets.
 
 A and AAAA owners of one name are independent, each with its own TTL. An empty AAAA or HTTPS answer for a name with learned IPv4 addresses therefore keeps those IPv4 facts.
 
-The domain association remains global and source-independent within each policy generation. Source-aware request routing isolates DNS exchange scopes and answers; it does not partition eBPF domain observations or ordinary traffic routing. Projection evaluates every domain predicate independently of non-domain rule conditions, including predicates used by negation; a known domain with no matching predicate is eligible for a present zero bitmap.
+LAN, auxiliary L3 LAN, Host, TUN, TC and the configured `dns.bind` listener share DNS routing facts within one control plane. Physical XDP WAN can answer port 53 but neither publishes nor consults these facts; a VLAN inherits its root role. DNS exchange/cache partitioning, predicate matching and A/AAAA lifetimes are unchanged.
 
-Projection retains at most 10,000 owners in total, counting a name's A and AAAA owners separately, and admits at most 49,152 unique IP keys into the 65,536-entry domain map. The selected desired/reload set has a separate 32,768-key ceiling for present-zero facts, leaving space for later matching DNS facts; obsolete zero keys awaiting successful deletion can temporarily exceed that sub-limit within the total applied ceiling. The remaining 16,384 map slots are reserved from DNS projection for sniff writes. IPv4 and mapped-IPv6 owners share one key and contribute ORed facts. Incremental reconciliation and reload use the same admission policy: evict zero bitmaps first, then the highest IP within one priority class. Omitted owners remain available for projection on a later policy generation; ordinary refresh can re-admit an omitted IP when space is available. Capacity pressure emits a warning.
+Native routing needs 1–32 unexpired owners with identical complete bitmaps, including a known zero; the earliest expiry wins. Only a pure TCP SYN or a complete UDP datagram may qualify after exact-key arbitration, never destination port 53.
+
+The bank starts with closed epochs. Reload withdraws the previous permission before replacing links or rebuilding facts; startup and successful flags publication open only the matching committed generation. A degraded publication keeps the bank closed. A cache hit for the same revision and address set does not change the original deadline. Capacity, JIT or verifier refusals fall back to static D1 plus Endpoint. Closing the bank does not turn an existing native-pending row into an Endpoint owner.
+
+The gateway indexes 4,096 facts by export epoch and canonical destination (24 bytes). Its 64 destination-hashed epochs occupy 4,096 bytes of array values. Shortening or withdrawing a permission invalidates its shard; a full bank can rotate all active shards and reclaim stale rows.
+
+Fresh numeric packet TCP/UDP routing reads the shared unexpired bitmap on trusted ingress through the canonical Router. This preserves rule order, mode and terminal `must`/`block` behavior without inventing a hostname. Already-admitted transports retain their existing routing ownership, and permitted rerouting by an actual sniffed name keeps its ordinary semantics. Software lookup requires the committed routing generation and policy fingerprint; mismatches fail rather than becoming missing-domain fallback.
+
+The shared projection retains at most 10,000 `(name, family)` owners and 49,152 `canonical IP` desired keys, with a separate 32,768-key ceiling for present-zero facts. These limits are shared across all scopes, not multiplied per scope. On the TC backend these keys enter the 65,536-entry domain map, still leaving 16,384 slots outside DNS projection for sniff writes; obsolete zero keys awaiting successful deletion can temporarily exceed the zero sub-limit within the total applied ceiling. IPv4 and mapped-IPv6 owners share one key and contribute ORed facts. Incremental reconciliation and reload use the same admission policy: evict zero bitmaps first, then the highest IP key within one priority class. Omitted owners remain available for projection on a later policy generation; ordinary refresh can re-admit an omitted key when space is available. Capacity pressure emits a warning. Global reclamation of a HOST owner still goes through normal worker deletion and publication fencing.
 
 Within a generation, each owner caches its predicate bitmap, and each IP counts contributions from its name/family members. Changing one owner therefore aggregates the distinct bitmaps rather than re-matching every name sharing that IP. Reload projection evaluates each retained name once under the candidate snapshot; publication rebuilds the cached contributions without changing the admission policy.
 
 TTL extensions and LRU refreshes reuse their queued heap entries. Expiry wakes and eviction candidates revalidate the current owner before rescheduling or removing it; shorter TTLs are scheduled immediately. Separate queued sequence stamps fence clear/re-add and address-family changes while retaining the existing bounded heap compaction.
 
-A positive answer served from the DNS cache uses the entry's exact remaining lifetime. Re-submitting an unchanged address set refreshes TTL and LRU recency without rebuilding the set. Cache hits may additionally skip the projection publication fence and state lock when, within one second of the last locked submission, the same policy generation, unchanged owner structure and identical canonical address set report an expiry no later than the applied one and at most one second earlier. A coalesced hit skips a shortening of at most one second and schedules no later update, so routing lifetime can exceed the cache-reported expiry by at most that window; LRU recency may lag by the same window. Any added, removed, re-keyed or capacity-omitted owner, a newer generation, or a fresh, stale or upstream answer always takes the locked path.
+A cache hit coalesces for at most one second only with the same nonempty cache revision, routing generation, owner structure, canonical addresses and live expiry (at most one second earlier, never later). A partial, truncated or saturated export cannot establish a hint; rotating an epoch invalidates old hints.
 
-Every positive observation fixes its absolute expiry before its first submission. Publication waits and retries consume that lifetime instead of restarting it, including after a rejected reload. If the deadline has already elapsed when the observation can be applied, it clears only the queried address-family owner; no expired owner is inserted for a subsequent reload to prefill.
+Every positive observation fixes its absolute expiry before its first submission. Publication waits and retries consume that lifetime instead of restarting it, including after a rejected reload. An expired authoritative answer clears only its queried address family. A singleflight waiter that missed the cache still delivers its published reply; after the template's deadline it neither publishes a routing fact nor withdraws a newer owner.
 
 An omitted key behaves like an ordinary missing domain fact, not a fabricated zero bitmap. Existing dial-mode and terminal `must`/`block` semantics still apply: eligible unresolved direct results enter control-plane routing, while this budget does not introduce blanket unknown-to-punt behavior or change `ip` mode. Sniff writes share the physical map and can still exhaust their headroom; backend write failures remain observable and retried where applicable.
 
 The worker reconciles generation-tagged desired state in batches of at most 256 sets/removes and schedules remaining ready work without waiting for another DNS observation. Obsolete keys are selected before additions; new DNS keys wait for confirmed removals when the applied projection reaches its IP ceiling, including across removal failures. Failed writes remain dirty and retry with bounded backoff. Before a batch mutates a generation-owned domain-fact map, the worker acquires the backend lock and rechecks the generation while holding the publication fence. Reload installs the replacement projection snapshot under the same backend lock. An old batch can therefore neither enter nor continue mutating the map after a replacement generation is published.
 
-Same-generation DNS observations share the publication fence with worker batches; the desired-state mutex still serializes observation and acknowledgement. Only an observation carrying a newer snapshot takes the fence exclusively. A query contending with reload waits asynchronously before reply, under its captured runtime's cancellation. Cancellation takes priority when it and publication release are both ready, so that waiter publishes no observation and returns a terminal SERVFAIL through the existing reply path. Only the contended wait is boxed; uncontended answers keep their future size. This does not extend cache-flush cancellation beyond resolution or change standalone reload admission.
+Observations share the publication read fence. A future generation waits for its snapshot; a stale generation cannot mutate it. The userspace packet backend skips TC map writes and reload prefill, not plan publication, expiry or gateway maintenance.
 
 Retry wakeups and batch admission use the same capacity-aware per-IP deadline; an overdue insertion blocked by a full projection cannot spin while a deletion backs off. A successful reload records the exact IP slice installed in the new map as applied state before reconciling current owners, including any that expired during loading. Worker writes and their acknowledgements remain under one generation fence, so an old completion cannot overwrite that published accounting. Reloads that keep the physical map also keep its existing applied state.
 
@@ -329,9 +359,9 @@ One `DnsRuntime` contains the forwarder and policy, immutable hosts table, routi
 
 The existing maintenance pass also reaps the active DNS registry's finished tasks and idle VLESS carriers. Terminal registry shutdown releases its cached connectors even while a retired runtime remains retained.
 
-Publication makes the replacement immediately available with independent query and singleflight resources: a saturated predecessor cannot consume its generation query quota or make it join an old flight. UDP admission remains shared across generations, so old UDP callers can exhaust that process-wide quota until their permits are released. The completed-answer cache, publication/flush fence, and persistence remain shared; they do not own in-flight work. Old query leases drain naturally through reply I/O, then retirement joins background workers, closes DNS transports, closes their private outbound runtime fork only after those transports drain, and retires the captured traffic registry's non-transferred reusable state.
+Publication makes the replacement immediately available with independent query and singleflight resources: a saturated predecessor cannot consume its generation query quota or make it join an old flight. UDP admission remains shared across generations, so old UDP callers can exhaust that process-wide quota until their permits are released. The completed-answer cache, publication/flush fence, and persistence remain shared; they do not own in-flight work. Old query leases drain naturally through reply I/O. Retirement then joins background workers and closes DNS transports. Only after those transports drain does it close their private outbound runtime fork, and it retires the captured traffic registry's non-transferred reusable state at the end.
 
-The 30-second deadline bounds waiting for query leases, not completion of transport and outbound-pool teardown. It is a safety cutoff, not a prerequisite for new service: expiry cancels runtime-owned forwarding and admitted reply futures before transport teardown. Application/bootstrap fallback remains inside the original query lease, so drain waits for it and forced shutdown cancels it too. At most four retired generations remain retained; cap eviction and provider shutdown force the same cancellation. Once a generation has finished retirement and its leases have drained, it releases its runtime and keeps only its outbound registry for that forced shutdown. A ready terminal `SERVFAIL` reply is still attempted, but stalled admitted reply I/O is cancelled; a cancelled TCP write closes the connection.
+The 30-second deadline bounds waiting for query leases, not completion of transport and outbound-pool teardown. It is a safety cutoff, not a prerequisite for new service. On expiry it cancels runtime-owned forwarding and admitted reply futures before transport teardown. Application/bootstrap fallback remains inside the original query lease, so drain waits for it and forced shutdown cancels it too. At most four retired generations remain retained; cap eviction and provider shutdown force the same cancellation. Once a generation has finished retirement and its leases have drained, it releases its runtime and keeps only its outbound registry for that forced shutdown. A ready terminal `SERVFAIL` reply is still attempted, but stalled admitted reply I/O is cancelled, and a cancelled TCP write closes the connection.
 
 At query completion, an already-published runtime cancellation wins even if the lookup becomes ready in the same executor poll. Reply I/O deliberately keeps completion priority; a reply that is still pending remains cancellable.
 
@@ -351,9 +381,9 @@ Structured DNS failure events reduce errors to bounded `error_kind` classes: for
 
 The counter snapshot remains internal; there is no public DNS metrics endpoint. The opt-in native API separately exposes live diagnostics, exact cache control and completed client outcomes:
 
-- `/dns/query` pins one generation across up to eight requested types, with a ten-second deadline. Request-local `upstream` chooses only a configured upstream; hosts/strategy and response policy remain real. `cache_mode=bypass` cannot read/write/supersede cache, join a writing singleflight or spawn refresh. Ordinary DNS calls retain their production behavior.
+Native queries pin one generation and accept either a forced upstream or a named resolver. They may bypass reuse and never publish client routing facts. See the [API reference](../reference/api.md).
 - Cache inspection returns positive/negative exact-incarnation IDs without promoting LRU or hits. Immutable snapshots are bounded to eight/30 seconds/8 MiB. Exact-ID, name/type and flush mutations share publication-to-shard ordering, await persistence outside synchronous locks, and never clear routing/domain maps. Runtime list coverage is not a persistent-database inventory.
-- The process-owned DNS log records actual completed client outcomes once, including known source socket/ingress and parseable refusal/error results; diagnostic calls and background refresh duplicates are excluded. `record_dns_log` defaults true and permits capture under independent DNS-log demand or an explicit runtime `record_dns_log: "on"`; it retains at most 512 records/8 MiB. When effective recording stops, history is released and cursors expire. Eviction removes whole oldest records and invalidates affected cursors. Restart clears it. Query/cache/log response projection is capped at 262144 bytes and fails rather than silently clipping answer sets. Cache and log pages end before the entry that would exceed the cap and return `next_cursor`. An entry that exceeds the cap by itself is served alone and whole, since its 65535-byte wire bounds it, so a page walk never stops at it.
+- The process-owned DNS log records each completed client outcome once, including known source socket/ingress and parseable refusal/error results. Diagnostic calls and background refresh duplicates are excluded. `record_dns_log` defaults true and permits capture under independent DNS-log demand or an explicit runtime `record_dns_log: "on"`, and it retains at most 512 records/8 MiB. When effective recording stops, history is released and cursors expire. Eviction removes whole oldest records and invalidates affected cursors, and restart clears the log. Query/cache/log response projection is capped at 262144 bytes and fails rather than silently clipping answer sets. Cache and log pages end before the entry that would exceed the cap and return `next_cursor`. An entry that exceeds the cap by itself is served alone and whole, because its 65535-byte wire bounds it, so a page walk never stops at it.
 
 Methods, filters and status/limit details are in the [native DNS contract](../reference/api.md#dns-query-cache-and-outcome-history).
 

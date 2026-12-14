@@ -1,5 +1,5 @@
 use super::*;
-use crate::ebpf::{EbpfBackend, RoutingPushPhase, mock::MockEbpfBackend};
+use crate::ebpf::{EbpfBackend, PolicyBackend, RoutingPushPhase, mock::MockEbpfBackend};
 use honk_config::types::DialMode;
 use std::collections::HashMap;
 
@@ -103,7 +103,8 @@ fn old_witness_keeps_accepted_generation_across_fences_and_failed_publication() 
                     must: None
                 }
             )
-            .unwrap_err(),
+            .unwrap_err()
+            .as_str(),
         "kernel_trace_identity_mismatch"
     );
     assert_eq!(
@@ -119,9 +120,62 @@ fn old_witness_keeps_accepted_generation_across_fences_and_failed_publication() 
                     must: None
                 }
             )
-            .unwrap_err(),
+            .unwrap_err()
+            .as_str(),
         "kernel_trace_identity_mismatch"
     );
+}
+
+#[test]
+fn witness_preserves_mark_operation_and_rejects_invalid_encodings() {
+    use crate::observe::flows::record::{EvaluationInput, StepData};
+
+    let (mut backend, _, _, _) = fixture();
+    let (key, id, generation) = captured(&mut backend, 0);
+    for (kind, mark) in [
+        (ROUTING_MARK_KEEP, 0),
+        (ROUTING_MARK_SET, 0),
+        (ROUTING_MARK_SET, u32::MAX),
+        (ROUTING_MARK_KEEP, 1),
+        (2, 0),
+    ] {
+        let output = &mut backend.route_witnesses.get_mut(&id).unwrap().output;
+        output.mark_kind = kind;
+        output.decision.mark = mark;
+        let result = backend.capture_kernel_route(
+            &key,
+            KernelRouteReference {
+                trace_id: id,
+                decision_token: 0,
+                routing_generation: generation,
+                effective_outbound: 0,
+                mark: Some(mark),
+                must: Some(0),
+            },
+        );
+        if kind > ROUTING_MARK_SET || (kind == ROUTING_MARK_KEEP && mark != 0) {
+            assert_eq!(result.unwrap_err().as_str(), "kernel_trace_input_mismatch");
+        } else {
+            let capture = result.unwrap();
+            assert_eq!((capture.mark_kind, capture.mark), (kind, mark));
+            let step = StepData::Route {
+                evaluation_id: capture.evaluation_id,
+                chain: "traffic",
+                plane: crate::observe::vocab::Plane::Kernel,
+                rule_id: capture.rule_id,
+                rules: capture.rules,
+                outbound: capture.outbound,
+                must: Some(capture.must),
+                mark_kind: Some(capture.mark_kind),
+                mark: Some(capture.mark),
+                input: Some(EvaluationInput::Traffic(capture.input)),
+                dns_action: None,
+            };
+            let wire = serde_json::to_value(step).unwrap();
+            assert_eq!(wire["data"]["mark_kind"], kind);
+            assert_eq!(wire["data"]["mark"], mark);
+        }
+    }
 }
 
 #[test]
@@ -156,7 +210,8 @@ fn exact_token_witness_rejects_rebound_handoff_and_preserves_tcp_ambiguity() {
                     must: None
                 }
             )
-            .unwrap_err(),
+            .unwrap_err()
+            .as_str(),
         "kernel_trace_identity_mismatch"
     );
     assert_eq!(
@@ -172,7 +227,8 @@ fn exact_token_witness_rejects_rebound_handoff_and_preserves_tcp_ambiguity() {
                     must: None
                 }
             )
-            .unwrap_err(),
+            .unwrap_err()
+            .as_str(),
         "kernel_trace_action_mismatch"
     );
     backend.route_witnesses.get_mut(&id).unwrap().output.flags |= ROUTE_TRACE_AMBIGUOUS;
@@ -190,7 +246,10 @@ fn exact_token_witness_rejects_rebound_handoff_and_preserves_tcp_ambiguity() {
         )
         .unwrap();
     assert!(result.ambiguous);
-    assert_eq!(result.gap, Some("kernel_tcp_history_ambiguous"));
+    assert_eq!(
+        result.gap.map(|gap| gap.as_str()),
+        Some("kernel_tcp_history_ambiguous")
+    );
 }
 
 #[test]
@@ -214,7 +273,8 @@ fn witness_and_dictionary_pressure_never_relabel_or_reuse_evicted_identity() {
                     must: None
                 }
             )
-            .unwrap_err(),
+            .unwrap_err()
+            .as_str(),
         "kernel_trace_sidecar_missing"
     );
     let (_, retained_id, retained_generation) = captured(&mut backend, 0);
@@ -238,7 +298,8 @@ fn witness_and_dictionary_pressure_never_relabel_or_reuse_evicted_identity() {
                     must: None
                 }
             )
-            .unwrap_err(),
+            .unwrap_err()
+            .as_str(),
         "kernel_trace_dictionary_missing"
     );
     let mut store = KernelTraceDictionaries::default();
@@ -300,7 +361,8 @@ fn dns_rewrite_is_validated_without_replacing_original_output() {
                     must: None
                 }
             )
-            .unwrap_err(),
+            .unwrap_err()
+            .as_str(),
         "kernel_trace_action_mismatch"
     );
 }
@@ -367,7 +429,10 @@ fn oversized_dictionary_reports_only_executed_evidence_loss() {
     witness.output.outcomes.fill(0x0a0a_0a0a);
     let late = dictionary.decode(&witness, 0);
     assert!(late.truncated);
-    assert_eq!(late.gap, Some("kernel_trace_truncated"));
+    assert_eq!(
+        late.gap.map(|gap| gap.as_str()),
+        Some("kernel_trace_truncated")
+    );
     assert_eq!(late.rule_id.as_deref(), Some("instance:17:rule:64"));
     assert_eq!(late.outbound.as_deref(), Some("direct"));
     assert!(late.rules.iter().all(|rule| {
@@ -381,11 +446,11 @@ fn oversized_dictionary_reports_only_executed_evidence_loss() {
 
 #[test]
 fn cached_unicode_source_truncation_remains_a_visible_flow_gap() {
-    use crate::native_api::events::EventHub;
     use crate::observe::flows::{
         FlowStore,
         record::{EvaluationInput, StepData},
     };
+    use crate::observe::test_support::EventCounts;
     use std::sync::Arc;
 
     let name = format!("{}\u{1f600}", "x".repeat(503));
@@ -415,7 +480,7 @@ fn cached_unicode_source_truncation_remains_a_visible_flow_gap() {
     assert_eq!(capture.gap, None);
     let store = Arc::new(FlowStore::new(
         "instance".into(),
-        Arc::new(EventHub::new("instance".into())),
+        Arc::new(EventCounts::default()),
     ));
     let flow = store
         .begin(
@@ -433,6 +498,7 @@ fn cached_unicode_source_truncation_remains_a_visible_flow_gap() {
             rule_id: capture.rule_id,
             outbound: capture.outbound,
             must: Some(capture.must),
+            mark_kind: Some(capture.mark_kind),
             mark: Some(capture.mark),
             input: Some(EvaluationInput::Traffic(capture.input)),
             rules: capture.rules,
@@ -445,4 +511,61 @@ fn cached_unicode_source_truncation_remains_a_visible_flow_gap() {
         detail["trace"]["missing"],
         serde_json::json!(["buffer_overflow"])
     );
+}
+
+fn large_policy_fixture(source: &str) -> (Router, honk_config::Config, RoutingPushPlan) {
+    let ids = HashMap::from([
+        ("direct".into(), 0),
+        ("block".into(), 1),
+        ("proxy".into(), 2),
+    ]);
+    let mut config = honk_config::parser::parse_dae_config(source).unwrap();
+    config.groups.push(honk_config::group::Group {
+        name: "proxy".into(),
+        ..Default::default()
+    });
+    let router = Router::from_config(&config.routing).unwrap();
+    let mut plan = RoutingPushPlan::compile(&router, &ids, DialMode::Domain).unwrap();
+    plan.enable_trace(true);
+    (router, config, plan)
+}
+
+#[test]
+fn large_policies_fit_the_widened_dictionary_budgets() {
+    let mut source = String::from("routing {\n");
+    for port in 1000..1129 {
+        source.push_str(&format!("dport({port}) -> proxy(must)\n"));
+    }
+    source.push_str("fallback: block\n}\n");
+    let (router, config, plan) = large_policy_fixture(&source);
+    // Short rules still fill all 256 trace slots: about 85 KB, above the former 64 KiB bound.
+    assert!(KernelTraceDictionary::fits(&router, &config, &plan));
+    let mut store = KernelTraceDictionaries::default();
+    for policy in 1..=16 {
+        let dictionary =
+            KernelTraceDictionary::prepare("instance", u64::from(policy), &router, &config, &plan)
+                .unwrap();
+        assert!(dictionary.bytes > 64 * 1024);
+        store.bind(policy, plan.fingerprint, dictionary);
+    }
+    // Together they exceed the former 1 MiB retained total, so none may be evicted.
+    assert_eq!(store.owners.len(), 16);
+}
+
+#[test]
+fn oversized_policy_is_still_rejected() {
+    let mut source = String::from("routing {\n");
+    // One condition per rule, each text at the 512-byte display cap: far above 128 KiB in total.
+    for rule in 0..128u32 {
+        let ports = (0..100u32)
+            .map(|offset| (1000 + rule * 100 + offset).to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        source.push_str(&format!("dport({ports}) -> proxy(must)\n"));
+    }
+    source.push_str("fallback: block\n}\n");
+    let (router, config, plan) = large_policy_fixture(&source);
+    assert!(plan.trace_layout().is_some());
+    assert!(!KernelTraceDictionary::fits(&router, &config, &plan));
+    assert!(KernelTraceDictionary::prepare("instance", 17, &router, &config, &plan).is_none());
 }

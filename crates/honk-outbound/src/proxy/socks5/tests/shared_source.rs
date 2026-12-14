@@ -104,7 +104,7 @@ async fn run_full_cone_socks5_server() -> FullConeSocks5Server {
 }
 
 /// The production dispatch path: runtime-pinned preparation, then commit.
-async fn prepare_shared_test_transport(
+pub(super) async fn prepare_shared_test_transport(
     proxy_addr: SocketAddr,
     target: SocketAddr,
     target_domain: Option<&str>,
@@ -120,6 +120,12 @@ async fn prepare_shared_test_transport(
             target_domain,
             std::time::Duration::from_secs(1),
             true,
+            crate::proxy::SharedSourceContext {
+                domain_id: 0,
+                client: "127.0.0.1:4567".parse().unwrap(),
+                reply_destination: None,
+                packet_source: None,
+            },
         )
         .await
         .unwrap()
@@ -317,5 +323,41 @@ async fn socks5_send_to_names_only_the_dialed_destination() {
         .unwrap();
         assert_eq!(&buf[..n], expected);
     }
+    server.close_control();
+}
+
+#[tokio::test]
+async fn socks5_checked_send_admits_the_addressed_datagram() {
+    let mut server =
+        run_udp_associate_test_server(socks5_udp_associate_reply("127.0.0.1:0".parse().unwrap()))
+            .await;
+    let dialed = "127.0.0.1:443".parse().unwrap();
+    let target = "127.0.0.1:5353".parse().unwrap();
+    let transport =
+        prepare_shared_test_transport(server.proxy_addr, dialed, Some("dialed.example.test")).await;
+    let admitted = AtomicBool::new(false);
+    let checked = AtomicBool::new(false);
+    let current = || {
+        checked.store(true, Ordering::Release);
+        true
+    };
+
+    transport
+        .send_to_checked(
+            target,
+            Some("other.example.test"),
+            b"addressed",
+            Some(&admitted),
+            &current,
+        )
+        .await
+        .unwrap();
+    assert!(checked.load(Ordering::Acquire));
+    assert!(admitted.load(Ordering::Acquire));
+    let (packet, _) = peer_recv(&server.relay).await;
+    assert_eq!(
+        packet,
+        expected_socks5_udp_datagram(target, None, 0, b"addressed")
+    );
     server.close_control();
 }

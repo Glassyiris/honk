@@ -1,8 +1,11 @@
 use super::*;
 use crate::ebpf::DomainRouteWriteError;
+use crate::ebpf::common::btf;
+#[cfg(test)]
+use crate::ebpf::interface::TcProgram;
 use crate::ebpf::maps::DOMAIN_MAP_CAPACITY;
 use aya::maps::{ArrayOfMaps as AyaArrayOfMaps, IterableMap};
-use aya::programs::{ProgramError, ProgramFd, SchedClassifier};
+use aya::programs::{ProgramFd, SchedClassifier};
 #[cfg(test)]
 use aya::programs::{TestRun, TestRunOptions};
 use aya_obj::btf::{Btf, BtfKind};
@@ -13,12 +16,6 @@ use std::io;
 use std::mem::{offset_of, size_of};
 use std::os::fd::{FromRawFd, OwnedFd};
 
-const ROUTING_TARGETS: [&str; 4] = [
-    "lan_ingress_l2",
-    "lan_ingress_l3",
-    "wan_egress_l2",
-    "wan_egress_l3",
-];
 const FACT_MAP_CAPACITY: u32 = 2_048_000;
 const BPF_F_NO_PREALLOC: u32 = 1;
 const VERIFIER_LOG_SIZE: usize = 1 << 20;
@@ -37,11 +34,10 @@ pub(super) struct RoutingGeneration {
     _mac: RoutingLpm,
     descriptor: RoutingDescriptor,
     pub(super) trace_policy: u32,
-    #[cfg(feature = "native-api")]
     pub(super) fingerprint: [u8; 32],
     _btf: OwnedFd,
-    _program: OwnedFd,
-    _links: Vec<OwnedFd>,
+    program: OwnedFd,
+    links: Vec<OwnedFd>,
 }
 
 struct RoutingMaps {
@@ -53,10 +49,52 @@ struct RoutingMaps {
     domain: RoutingDomain,
 }
 
-struct Target {
+pub(super) struct Target {
     fd: ProgramFd,
     function_id: u32,
     btf: Btf,
+}
+
+impl Target {
+    fn try_clone(&self) -> anyhow::Result<Self> {
+        Ok(Self {
+            fd: self.fd.try_clone()?,
+            function_id: self.function_id,
+            btf: self.btf.clone(),
+        })
+    }
+}
+
+pub(super) fn prepare_targets(program: &SchedClassifier) -> anyhow::Result<[Target; 2]> {
+    let info = program.info()?;
+    let btf_id = info
+        .btf_id()
+        .ok_or_else(|| anyhow::anyhow!("routing target has no BTF"))?;
+    let kernel_btf = btf_fd_by_id(btf_id)?;
+    let bytes = btf_bytes(&kernel_btf)?;
+    let btf = Btf::parse(&bytes, Default::default())?;
+    let target = |slot_name: &str| -> anyhow::Result<Target> {
+        validate_routing_decision_abi(&bytes, slot_name)?;
+        Ok(Target {
+            fd: program.fd()?.try_clone()?,
+            function_id: btf.id_by_type_name_kind(slot_name, BtfKind::Func)?,
+            btf: btf.clone(),
+        })
+    };
+    Ok([
+        target(ROUTING_SLOT_NAMES[0])?,
+        target(ROUTING_SLOT_NAMES[1])?,
+    ])
+}
+
+#[cfg(test)]
+pub(super) fn prepare_test_target(bpf: &mut Ebpf) -> anyhow::Result<Option<[Target; 2]>> {
+    let Some(program) = bpf.program_mut("routing_test") else {
+        return Ok(None);
+    };
+    let program: &mut SchedClassifier = program.try_into()?;
+    program.load()?;
+    prepare_targets(program).map(Some)
 }
 
 fn bpf_syscall(cmd: bpf_cmd, attr: &mut bpf_attr) -> io::Result<i64> {
@@ -124,6 +162,55 @@ fn validate_routing_decision_abi(data: &[u8], slot: &str) -> anyhow::Result<()> 
     Ok(())
 }
 
+fn routing_input_layout(btf: &btf::Btf, input: usize) -> Option<()> {
+    let fields = [
+        ("src_ip", offset_of!(RoutingInput, src_ip), 16),
+        ("dst_ip", offset_of!(RoutingInput, dst_ip), 16),
+        ("mac", offset_of!(RoutingInput, mac), 16),
+        (
+            "pname",
+            offset_of!(RoutingInput, pname),
+            ROUTING_PROCESS_MAX_LEN as u32,
+        ),
+        ("src_port", offset_of!(RoutingInput, src_port), 0),
+        ("dst_port", offset_of!(RoutingInput, dst_port), 0),
+        ("l4proto", offset_of!(RoutingInput, l4proto), 0),
+        ("ip_version", offset_of!(RoutingInput, ip_version), 0),
+        ("dscp", offset_of!(RoutingInput, dscp), 0),
+        ("is_wan", offset_of!(RoutingInput, is_wan), 0),
+        ("pname_len", offset_of!(RoutingInput, pname_len), 0),
+        ("flags", offset_of!(RoutingInput, flags), 0),
+    ];
+    if btf.u32_at(input + 4)? != (4 << 24) | fields.len() as u32
+        || btf.u32_at(input + 8)? != size_of::<RoutingInput>() as u32
+    {
+        return None;
+    }
+    for (i, (name, offset, count)) in fields.into_iter().enumerate() {
+        let member = input + 12 + i * 12;
+        if btf.string(btf.u32_at(member)?) != Some(name)
+            || btf.u32_at(member + 8)? != offset as u32 * 8
+        {
+            return None;
+        }
+        let ty = btf.u32_at(member + 4)?;
+        if count == 0 {
+            if !btf.unsigned_integer_width(ty, 4) {
+                return None;
+            }
+        } else {
+            let array = btf.resolve_modifiers(ty)?;
+            if btf.kind(array)? != 3
+                || btf.u32_at(array + 20)? != count
+                || !btf.unsigned_integer_width(btf.u32_at(array + 12)?, 1)
+            {
+                return None;
+            }
+        }
+    }
+    Some(())
+}
+
 fn routing_decision_layout(btf: &btf::Btf, slot: &str) -> Option<()> {
     let read = |offset| btf.u32_at(offset);
     let prototype = btf.type_by_id(read(btf.find_type(12, slot)? + 8)?)?;
@@ -144,6 +231,7 @@ fn routing_decision_layout(btf: &btf::Btf, slot: &str) -> Option<()> {
     let output_fields = [
         ("decision", offset_of!(KernelRouteOutput, decision)),
         ("flags", offset_of!(KernelRouteOutput, flags)),
+        ("mark_kind", offset_of!(KernelRouteOutput, mark_kind)),
         ("generation", offset_of!(KernelRouteOutput, generation)),
         ("policy_id", offset_of!(KernelRouteOutput, policy_id)),
         ("fact_state", offset_of!(KernelRouteOutput, fact_state)),
@@ -164,26 +252,15 @@ fn routing_decision_layout(btf: &btf::Btf, slot: &str) -> Option<()> {
         if btf.string(read(member)?) != Some(name) || read(member + 8)? != offset as u32 * 8 {
             return None;
         }
+        if name == "mark_kind" && !btf.unsigned_integer_width(read(member + 4)?, 4) {
+            return None;
+        }
         if name == "input" {
             let input = btf.resolve_composite(read(member + 4)?)?;
-            if input != signature_input
-                || btf.kind(input)? != 4
-                || read(input + 8)? != size_of::<RoutingInput>() as u32
-            {
+            if input != signature_input {
                 return None;
             }
-            let flags = (0..read(input + 4)? & 0xffff).find_map(|index| {
-                let field = input + 12 + index as usize * 12;
-                (btf.string(read(field)?) == Some("flags")).then_some(field)
-            })?;
-            let flags_type = btf.resolve_modifiers(read(flags + 4)?)?;
-            if read(flags + 8)? != offset_of!(RoutingInput, flags) as u32 * 8
-                || btf.kind(flags_type)? != 1
-                || read(flags_type + 8)? != 4
-                || read(flags_type + 12)? & 0x00ff_ffff != 32
-            {
-                return None;
-            }
+            routing_input_layout(btf, input)?;
         }
     }
     let structure = btf.resolve_composite(read(output + 16)?)?;
@@ -274,6 +351,22 @@ fn line_info(
     Ok(records)
 }
 
+fn load_routing_candidate(
+    targets: &[Target],
+    slot_name: &str,
+    plan: &crate::control::routing_matcher::RoutingPushPlan,
+    learned_domains: &[(LpmKey, DomainRouting)],
+) -> anyhow::Result<(RoutingMaps, OwnedFd, OwnedFd)> {
+    let first = targets
+        .first()
+        .ok_or_else(|| anyhow::anyhow!("no routing target for {slot_name}"))?;
+    let maps = create_maps(&plan.facts, learned_domains)?;
+    let bytecode =
+        crate::control::routing_matcher::codegen::emit_routing_program(plan, maps.fds())?;
+    let (btf, program) = load_extension(first, slot_name, &bytecode)?;
+    Ok((maps, btf, program))
+}
+
 fn load_extension(
     target: &Target,
     slot_name: &str,
@@ -354,7 +447,7 @@ fn create_maps(
 ) -> anyhow::Result<RoutingMaps> {
     let mut domain = RoutingDomain::create(DOMAIN_MAP_CAPACITY, BPF_F_NO_PREALLOC)?;
     for (key, value) in domain_entries {
-        domain.insert(key.data, value, 0)?;
+        domain.insert(&key.data, value, 0)?;
     }
     Ok(RoutingMaps {
         destination_v4: create_lpm(&facts.destination_v4)?,
@@ -413,8 +506,8 @@ pub(super) fn open_routing_generation_sequence(
 impl RealEbpfBackend {
     pub(super) fn observed_routing_generation(&self) -> anyhow::Result<Option<u64>> {
         let root = self
-            .bpf()?
-            .map(ROUTING_POLICY_ROOT_NAME)
+            .maps()?
+            .get(ROUTING_POLICY_ROOT_NAME)
             .ok_or_else(|| anyhow::anyhow!("routing root unavailable"))?;
         let root = AyaArrayOfMaps::<_, RoutingDescriptor>::try_from(root)?;
         let descriptor = match root.get(&0, 0) {
@@ -448,7 +541,7 @@ impl RealEbpfBackend {
             .filter(|generation| *generation <= DNS_ROUTE_GENERATION_MAX)
             .ok_or_else(|| anyhow::anyhow!("routing generation counter exhausted"))?;
         // The process singleton lock serializes reservations across backend lifetimes.
-        self.routing_generation_sequence.set(0, generation, 0)?;
+        self.routing_generation_sequence.set(0, &generation, 0)?;
         Ok(generation)
     }
 
@@ -457,10 +550,10 @@ impl RealEbpfBackend {
         value: RoutingPolicyDescriptor,
     ) -> anyhow::Result<RoutingDescriptor> {
         let mut descriptor = RoutingDescriptor::create(1, 0)?;
-        descriptor.set(0, value, 0)?;
+        descriptor.set(0, &value, 0)?;
         let root = self
-            .bpf_mut()?
-            .map_mut(ROUTING_POLICY_ROOT_NAME)
+            .maps_mut()?
+            .get_mut(ROUTING_POLICY_ROOT_NAME)
             .ok_or_else(|| anyhow::anyhow!("map '{ROUTING_POLICY_ROOT_NAME}' not found"))?;
         let mut root = AyaArrayOfMaps::<_, RoutingDescriptor>::try_from(root)?;
         root.set(0, &descriptor, 0)?;
@@ -479,39 +572,32 @@ impl RealEbpfBackend {
         Ok(())
     }
 
-    fn routing_targets(&mut self, slot_name: &str) -> anyhow::Result<Vec<Target>> {
-        let bpf = self.bpf_mut()?;
-        let mut names = ROUTING_TARGETS.to_vec();
-        if bpf.program("routing_test").is_some() {
-            names.push("routing_test");
-        }
-        let mut result = Vec::with_capacity(names.len());
-        for name in names {
-            let program: &mut SchedClassifier = bpf
-                .program_mut(name)
-                .ok_or_else(|| anyhow::anyhow!("routing target '{name}' not found"))?
-                .try_into()?;
-            match program.load() {
-                Ok(()) | Err(ProgramError::AlreadyLoaded) => {}
-                Err(error) => return Err(anyhow::anyhow!("load routing target '{name}': {error}")),
-            }
-            let info = program.info()?;
-            let btf_id = info
-                .btf_id()
-                .ok_or_else(|| anyhow::anyhow!("routing target '{name}' has no BTF"))?;
-            let fd = program.fd()?.try_clone()?;
-            let kernel_btf = btf_fd_by_id(btf_id)?;
-            let bytes = btf_bytes(&kernel_btf)?;
-            validate_routing_decision_abi(&bytes, slot_name)?;
-            let btf = Btf::parse(&bytes, Default::default())?;
-            let function_id = btf.id_by_type_name_kind(slot_name, BtfKind::Func)?;
-            result.push(Target {
-                fd,
-                function_id,
-                btf,
-            });
-        }
-        Ok(result)
+    fn routing_targets(&self, slot: usize) -> anyhow::Result<Vec<Target>> {
+        let targets = self.bindings.routing_targets(slot);
+        #[cfg(test)]
+        let targets = targets.chain(
+            self.routing_test_targets
+                .as_ref()
+                .map(|targets| &targets[slot]),
+        );
+        targets.map(Target::try_clone).collect()
+    }
+
+    /// The active generation is read only at commit, after off-lock verification.
+    pub(super) fn extend_routing_target(
+        &mut self,
+        prepared: &super::bindings::PreparedTcProgram,
+    ) -> anyhow::Result<()> {
+        let Some(targets) = prepared.routing.as_ref() else {
+            return Ok(());
+        };
+        let Some(generation) = self.routing_generation.as_mut() else {
+            return Ok(());
+        };
+        let target = &targets[self.routing_slot as usize];
+        let link = attach_extension(&generation.program, target)?;
+        generation.links.push(link);
+        Ok(())
     }
 
     pub(super) fn publish_compiled_routing(
@@ -519,6 +605,16 @@ impl RealEbpfBackend {
         plan: &crate::control::routing_matcher::RoutingPushPlan,
         learned_domains: &[(LpmKey, DomainRouting)],
     ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            plan.rules
+                .iter()
+                .map(|rule| rule.action.mark)
+                .chain(std::iter::once(plan.fallback.mark))
+                .all(|mark| mark.is_none_or(|value| value
+                    & honk_config::routing::DATAPATH_RESERVED_MARK_MASK
+                    == 0)),
+            "TC routing cannot execute marks with datapath-reserved bits"
+        );
         let generation = self.reserve_routing_generation()?;
         let trace_policy = if plan.trace_enabled() {
             self.next_trace_policy = self.next_trace_policy.saturating_add(1);
@@ -533,11 +629,9 @@ impl RealEbpfBackend {
         );
         let slot = active ^ 1;
         let slot_name = ROUTING_SLOT_NAMES[slot as usize];
-        let targets = self.routing_targets(slot_name)?;
-        let maps = create_maps(&plan.facts, learned_domains)?;
-        let bytecode =
-            crate::control::routing_matcher::codegen::emit_routing_program(plan, maps.fds())?;
-        let (btf, program) = load_extension(&targets[0], slot_name, &bytecode)?;
+        let targets = self.routing_targets(slot as usize)?;
+        let (maps, btf, program) =
+            load_routing_candidate(&targets, slot_name, plan, learned_domains)?;
         let mut links = Vec::with_capacity(targets.len());
         for target in &targets {
             links.push(attach_extension(&program, target)?);
@@ -562,11 +656,10 @@ impl RealEbpfBackend {
             _mac: maps.mac,
             descriptor,
             trace_policy,
-            #[cfg(feature = "native-api")]
             fingerprint: plan.fingerprint,
             _btf: btf,
-            _program: program,
-            _links: links,
+            program,
+            links,
         };
         let previous = self.routing_generation.replace(candidate);
         self.routing_slot = slot;
@@ -593,9 +686,18 @@ impl RealEbpfBackend {
     /// Load the production object without attaching any network or cgroup hook.
     /// The resulting backend can publish a real generated policy and exercise
     /// the optional `routing_test` classifier with `BPF_PROG_TEST_RUN`.
-    pub(crate) fn load_routing_test_fixture(
+    pub(crate) fn load_routing_test_fixture(obj: &[u8], param: DaeParam) -> anyhow::Result<Self> {
+        let programs: Vec<_> = TcProgram::ALL
+            .into_iter()
+            .filter(|program| program.routes())
+            .collect();
+        Self::load_routing_test_fixture_with_programs(obj, param, &programs)
+    }
+
+    pub(crate) fn load_routing_test_fixture_with_programs(
         obj: &[u8],
         mut param: DaeParam,
+        programs: &[TcProgram],
     ) -> anyhow::Result<Self> {
         let version =
             kernel_version().ok_or_else(|| anyhow::anyhow!("cannot determine kernel version"))?;
@@ -609,16 +711,22 @@ impl RealEbpfBackend {
         loader.override_global("PARAM", &param, true);
         let mut bpf = loader.load(obj)?;
         layout::validate_loaded_maps(&bpf)?;
+        let retained_maps = programs::retain_consumer_maps(&mut bpf)?;
         let retirement_grace_inner = retirement::init_retirement_grace(&mut bpf)?;
         let tcp_live_pins = tcp_binding::take_live_pins(&mut bpf)?;
+        let bindings = bindings::InterfaceBindings::preload(&mut bpf, programs)?;
+        let routing_test_targets = prepare_test_target(&mut bpf)?;
+        let (programs, maps) = programs::ProgramLoader::new(bpf, retained_maps, false)?;
         Ok(Self {
-            bpf: Some(bpf),
+            maps: Some(maps),
+            programs: Some(programs),
+            routing_test_targets,
             pin_root: PathBuf::new(),
             pinned_maps: Vec::new(),
-            bindings: Default::default(),
+            bindings,
             cgroup_sock_links: Vec::new(),
             cgroup_sock_addr_links: Vec::new(),
-            pname_mode: process_name::PnameCaptureMode::Argv0,
+            pname_mode: PnameCaptureMode::Argv0,
             dae0_ingress_link: None,
             dae0peer_ingress_link: None,
             sk_lookup_link: None,
@@ -639,14 +747,7 @@ impl RealEbpfBackend {
             routing_generation_counter: 0,
             routing_generation_sequence: AyaArray::create(1, 0)?,
             next_trace_policy: 0,
-            #[cfg(feature = "native-api")]
             trace_dictionaries: Default::default(),
-            #[cfg(feature = "native-api")]
-            receive_trace: None,
-            #[cfg(feature = "native-api")]
-            receive_trace_available: false,
-            #[cfg(feature = "native-api")]
-            receive_trace_attempted: false,
             udp_staging_quiesce_incomplete: false,
             aux_deletes: Default::default(),
         })
@@ -683,9 +784,7 @@ impl RealEbpfBackend {
                 .collect::<Vec<_>>()
         };
         let (lan, wan) = (owned(lan), owned(wan));
-        if self.bindings.programs().is_empty() {
-            self.bindings = bindings::InterfaceBindings::preload(self.bpf_mut().unwrap()).unwrap();
-        }
+        self.load_tc_programs(&TcProgram::ALL).unwrap();
         let (topology, plan) = crate::ebpf::interface::read_and_plan(&lan, &wan).unwrap();
         let report = self.bind_interfaces(&plan, &topology);
         assert!(report.failed.is_empty(), "bind failed: {:?}", report.failed);
@@ -700,8 +799,8 @@ impl RealEbpfBackend {
         self.array_set("ROUTING_TEST_INPUT", 0, input)?;
         let packet = [0u8; 64];
         {
-            let program: &SchedClassifier = self
-                .bpf()?
+            let object = self.bpf()?;
+            let program: &SchedClassifier = object
                 .program("routing_test")
                 .ok_or_else(|| anyhow::anyhow!("routing-test program is absent"))?
                 .try_into()?;

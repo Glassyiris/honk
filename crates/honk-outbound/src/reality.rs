@@ -128,7 +128,14 @@ where
     let tls = tokio_boring::connect(cfg, &config.server_name, stream)
         .await
         .map_err(|e| {
-            anyhow::anyhow!("REALITY handshake with {} failed: {e}", config.server_name)
+            let context = format!("REALITY handshake with {} failed", config.server_name);
+            match e
+                .as_io_error()
+                .and_then(crate::proxy::retain_typed_io_error)
+            {
+                Some(cause) => anyhow::Error::new(cause).context(context),
+                None => anyhow::anyhow!("{context}: {e}"),
+            }
         })?;
     let state = unsafe {
         boring_sys::SSL_get_ex_data(tls.ssl().as_ptr(), reality_ex_index())
@@ -195,7 +202,8 @@ fn reality_session_id(
     hkdf.expand(HKDF_INFO, &mut auth_key).ok()?;
 
     let mut plain = [0u8; 16];
-    plain[..3].copy_from_slice(&[1, 3, 3]); // client version, reality.go
+    // Client version: servers reject one below their minClientVer. 1.8.2 is what sing-box and mihomo send.
+    plain[..3].copy_from_slice(&[1, 8, 2]);
     plain[4..8].copy_from_slice(&timestamp.to_be_bytes());
     plain[8..].copy_from_slice(short_id);
 
@@ -422,7 +430,7 @@ mod tests {
         );
         assert_eq!(
             session_id.as_slice(),
-            unhex("7cfcdadbd3a5640bceef2afc7951caf671f7a737b2ba3f30eadb2d32148c542d").as_slice()
+            unhex("7cf7dbdbd3a5640bceef2afc7951caf688e887f4857ab2b59c1355022da4e0ff").as_slice()
         );
     }
 

@@ -1,12 +1,13 @@
 //! Per-upstream DNS query management with connection reuse.
 
-mod admission {
+pub(super) mod admission {
     use parking_lot::Mutex;
     use tokio::sync::Notify;
 
     #[derive(Clone, Copy, Eq, PartialEq)]
     enum PoolState {
         Open,
+        Resetting,
         Closing,
         Closed,
     }
@@ -17,13 +18,15 @@ mod admission {
         close_owner: bool,
     }
 
-    pub(super) struct AdmissionGate {
+    pub(in crate::dns) struct AdmissionGate {
+        pub(in crate::dns) builder_failed: std::sync::atomic::AtomicBool,
         state: Mutex<AdmissionState>,
         changed: Notify,
+        reset: tokio::sync::watch::Sender<u64>,
     }
 
-    pub(super) struct AdmissionPermit<'a> {
-        gate: &'a AdmissionGate,
+    pub(in crate::dns) struct AdmissionPermit<G: std::ops::Deref<Target = AdmissionGate>> {
+        gate: G,
     }
 
     pub(super) struct ClosePermit<'a> {
@@ -32,36 +35,75 @@ mod admission {
     }
 
     impl AdmissionGate {
-        pub(super) fn new() -> Self {
+        pub(in crate::dns) fn new() -> Self {
             Self {
+                builder_failed: Default::default(),
                 state: Mutex::new(AdmissionState {
                     phase: PoolState::Open,
                     in_flight: 0,
                     close_owner: false,
                 }),
+                reset: tokio::sync::watch::Sender::new(0),
                 changed: Notify::new(),
             }
         }
 
-        pub(super) fn admit(&self) -> Option<AdmissionPermit<'_>> {
+        pub(super) fn admit(&self) -> Option<AdmissionPermit<&Self>> {
+            self.permit(self)
+        }
+
+        pub(in crate::dns) fn admit_builder(
+            self: &std::sync::Arc<Self>,
+        ) -> Option<AdmissionPermit<std::sync::Arc<Self>>> {
+            self.permit(self.clone())
+        }
+
+        pub(super) fn subscribe_reset(&self) -> tokio::sync::watch::Receiver<u64> {
+            let state = self.state.lock();
+            let mut reset = self.reset.subscribe();
+            if state.phase == PoolState::Resetting {
+                reset.mark_changed();
+            }
+            reset
+        }
+        pub(super) fn is_open(&self) -> bool {
+            self.state.lock().phase == PoolState::Open
+        }
+
+        fn permit<G: std::ops::Deref<Target = Self>>(&self, gate: G) -> Option<AdmissionPermit<G>> {
             let mut state = self.state.lock();
             if state.phase != PoolState::Open {
                 return None;
             }
             state.in_flight = state.in_flight.checked_add(1)?;
-            Some(AdmissionPermit { gate: self })
+            Some(AdmissionPermit { gate })
         }
 
-        pub(super) async fn acquire_close(&self) -> Option<ClosePermit<'_>> {
+        pub(super) async fn acquire(&self, closing: bool) -> Option<ClosePermit<'_>> {
             loop {
                 let changed = self.changed.notified();
                 tokio::pin!(changed);
                 changed.as_mut().enable();
                 {
                     let mut state = self.state.lock();
+                    if !closing && state.phase == PoolState::Closing {
+                        return None;
+                    }
+                    if state.phase == PoolState::Resetting && closing {
+                        state.phase = PoolState::Closing;
+                    }
                     match state.phase {
                         PoolState::Open => {
-                            state.phase = PoolState::Closing;
+                            let phase = if closing {
+                                PoolState::Closing
+                            } else {
+                                PoolState::Resetting
+                            };
+                            state.phase = phase;
+                            if !closing {
+                                self.reset
+                                    .send_modify(|epoch| *epoch = epoch.wrapping_add(1));
+                            }
                             state.close_owner = true;
                             return Some(ClosePermit::new(self));
                         }
@@ -69,7 +111,7 @@ mod admission {
                             state.close_owner = true;
                             return Some(ClosePermit::new(self));
                         }
-                        PoolState::Closing => {}
+                        PoolState::Resetting | PoolState::Closing => {}
                         PoolState::Closed => return None,
                     };
                 }
@@ -78,19 +120,11 @@ mod admission {
         }
 
         pub(super) async fn wait_for_idle(&self) {
-            self.wait_until(|state| state.in_flight == 0).await;
-        }
-
-        async fn wait_until(&self, condition: impl Fn(&AdmissionState) -> bool) {
             loop {
                 let changed = self.changed.notified();
                 tokio::pin!(changed);
                 changed.as_mut().enable();
-                let ready = {
-                    let state = self.state.lock();
-                    condition(&state)
-                };
-                if ready {
+                if self.state.lock().in_flight == 0 {
                     return;
                 }
                 changed.await;
@@ -121,13 +155,37 @@ mod admission {
             }
             {
                 let mut state = self.gate.state.lock();
+                if state.phase == PoolState::Resetting {
+                    state.phase = PoolState::Open;
+                }
                 state.close_owner = false;
             }
             self.gate.changed.notify_waiters();
         }
     }
 
-    impl Drop for AdmissionPermit<'_> {
+    #[cfg(test)]
+    #[tokio::test]
+    async fn cancelled_reset_readmits_but_terminal_close_never_does() {
+        let gate = std::sync::Arc::new(AdmissionGate::new());
+        let query = gate.admit().unwrap();
+        let reset = gate.acquire(false).await.unwrap();
+        assert!(gate.admit().is_none());
+        drop(reset);
+        assert!(gate.admit().is_some());
+        let reset = gate.acquire(false).await.unwrap();
+        let mut closing = Box::pin(gate.acquire(true));
+        assert!(futures::poll!(&mut closing).is_pending());
+        drop(reset);
+        assert!(gate.admit().is_none());
+        drop(closing.await.unwrap());
+        assert!(gate.admit().is_none());
+        drop(query);
+        gate.acquire(true).await.unwrap().complete();
+        assert!(gate.admit().is_none());
+    }
+
+    impl<G: std::ops::Deref<Target = AdmissionGate>> Drop for AdmissionPermit<G> {
         fn drop(&mut self) {
             let became_idle = {
                 let mut state = self.gate.state.lock();
@@ -143,17 +201,18 @@ mod admission {
         }
     }
 }
+mod addr_cache;
 mod entries {
-    use super::MAX_UDP_SHARDS;
+    use super::{MAX_UDP_SHARDS, addr_cache::Answer};
     use std::collections::HashMap;
     use std::net::SocketAddr;
     use std::sync::Arc;
 
     use honk_config::dns::{DnsStrategy, DnsUpstream};
 
-    use super::transports::{PooledTransport, TransportKey};
+    use super::transports::TransportSlots;
     use crate::dns::endpoint::DnsEndpoint;
-    use crate::dns::transport::{LifecycleSlot, UdpPool};
+    use crate::dns::transport::UdpPool;
 
     pub(super) struct UdpFamily {
         pub(super) address: SocketAddr,
@@ -163,6 +222,7 @@ mod entries {
     #[derive(Default)]
     pub(super) struct UdpState {
         pub(super) current: Option<SocketAddr>,
+        pub(super) version: std::sync::Weak<Answer>,
         pub(super) pools: [Option<UdpFamily>; 2],
     }
 
@@ -178,12 +238,13 @@ mod entries {
                 .map(|_| current)
         }
 
-        pub(super) fn mark_current(&mut self, address: SocketAddr) {
+        pub(super) fn mark_current(&mut self, address: SocketAddr, version: Option<&Arc<Answer>>) {
             let family = usize::from(address.is_ipv6());
             if self.pools[family].as_ref().is_some_and(|pools| {
                 pools.address == address && pools.shards.iter().any(Option::is_some)
             }) {
                 self.current = Some(address);
+                self.version = version.map(Arc::downgrade).unwrap_or_default();
             }
         }
     }
@@ -191,11 +252,11 @@ mod entries {
     pub(super) struct UpstreamEntry {
         pub(super) protocol: honk_config::types::DnsProtocol,
         pub(super) endpoint: DnsEndpoint,
+        pub(super) host_key: String,
         pub(super) outbound: Option<String>,
-        pub(super) transports:
-            parking_lot::Mutex<HashMap<TransportKey, Arc<LifecycleSlot<PooledTransport>>>>,
+        pub(super) transports: parking_lot::Mutex<TransportSlots>,
         pub(super) udp: parking_lot::Mutex<UdpState>,
-        pub(super) udp_creation: [tokio::sync::Mutex<()>; 2],
+        pub(super) udp_creation: [tokio::sync::Semaphore; 2],
     }
 
     pub(super) fn build_entries(
@@ -223,11 +284,16 @@ mod entries {
                 upstream.name.clone(),
                 UpstreamEntry {
                     protocol: upstream.protocol,
+                    host_key: endpoint
+                        .host
+                        .strip_suffix('.')
+                        .unwrap_or(&endpoint.host)
+                        .to_ascii_lowercase(),
                     endpoint,
                     outbound: upstream.outbound.clone(),
-                    transports: parking_lot::Mutex::new(HashMap::new()),
+                    transports: parking_lot::Mutex::default(),
                     udp: parking_lot::Mutex::new(UdpState::default()),
-                    udp_creation: std::array::from_fn(|_| tokio::sync::Mutex::new(())),
+                    udp_creation: std::array::from_fn(|_| tokio::sync::Semaphore::new(1)),
                 },
             );
         }
@@ -235,6 +301,8 @@ mod entries {
     }
 }
 mod query;
+pub use query::PoolAttempt;
+mod asis;
 mod routing;
 mod transports;
 
@@ -248,14 +316,12 @@ use std::time::Duration;
 
 use honk_config::dns::{DnsStrategy, DnsUpstream};
 use honk_config::node::{Group, Node};
-use honk_outbound::group::{GroupManager, SharedGroupManager};
+use honk_outbound::group::GroupManager;
 #[cfg(test)]
 use tokio::sync::Notify;
-use tokio::sync::RwLock as AsyncRwLock;
 
 use self::admission::AdmissionGate;
 use self::entries::{UpstreamEntry, build_entries};
-use crate::dns::routing::DnsRouter;
 use crate::proxy::ProxyRegistry;
 use crate::routing::Router;
 
@@ -310,17 +376,24 @@ pub(crate) struct DnsIdleResources {
     transport_tasks_failed: Arc<std::sync::atomic::AtomicBool>,
 }
 
+#[cfg(feature = "socket-protect")]
+type Fork = parking_lot::RwLock<Arc<honk_outbound::runtime::OutboundRuntimeRegistry>>;
+#[cfg(not(feature = "socket-protect"))]
+type Fork = Arc<honk_outbound::runtime::OutboundRuntimeRegistry>;
+
 pub struct UpstreamPool {
+    addr_cache: addr_cache::AddrCache,
     entries: Arc<HashMap<String, UpstreamEntry>>,
+    #[cfg(test)]
+    pub(crate) fixture: Option<Arc<dyn crate::dns::fixtures::WireFixture>>,
     proxy_registry: Option<Arc<ProxyRegistry>>,
     client_subnet: Option<ipnet::Ipv4Net>,
     /// DNS-only session runtime fork; never the ordinary control-plane registry.
-    runtime_generation: std::sync::OnceLock<Arc<honk_outbound::runtime::OutboundRuntimeRegistry>>,
+    runtime_generation: std::sync::OnceLock<Fork>,
     nodes: Vec<Node>,
     groups: Vec<Group>,
-    group_manager: parking_lot::RwLock<Option<SharedGroupManager>>,
+    published: std::sync::OnceLock<crate::control::WeakPublishedGeneration>,
     group_manager_snapshot: parking_lot::RwLock<Option<Arc<GroupManager>>>,
-    traffic_router: parking_lot::RwLock<Option<Arc<AsyncRwLock<Router>>>>,
     traffic_router_snapshot: parking_lot::RwLock<Option<Arc<Router>>>,
     dns_query_timeout: Duration,
     dns_dial_timeout: Duration,
@@ -332,6 +405,8 @@ pub struct UpstreamPool {
     idle_resources: Arc<DnsIdleResources>,
     #[cfg(test)]
     admission_pause: parking_lot::Mutex<Option<AdmissionPause>>,
+    #[cfg(test)]
+    pub(crate) routing_pause: parking_lot::Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
 }
 
 #[cfg(test)]
@@ -342,20 +417,23 @@ struct AdmissionPause {
 }
 
 impl UpstreamPool {
-    pub fn new(upstreams: &[DnsUpstream], router: Arc<DnsRouter>) -> anyhow::Result<Self> {
-        Self::new_with_proxy(upstreams, router, None, Vec::new(), Vec::new())
+    #[cfg(any(test, feature = "native-api"))]
+    pub(crate) fn contains_upstream(&self, name: &str) -> bool {
+        self.entries.contains_key(name)
+    }
+
+    pub fn new(upstreams: &[DnsUpstream]) -> anyhow::Result<Self> {
+        Self::new_with_proxy(upstreams, None, Vec::new(), Vec::new())
     }
 
     pub fn new_with_proxy(
         upstreams: &[DnsUpstream],
-        router: Arc<DnsRouter>,
         proxy_registry: Option<Arc<ProxyRegistry>>,
         nodes: Vec<Node>,
         groups: Vec<Group>,
     ) -> anyhow::Result<Self> {
         Self::new_with_proxy_and_bootstrap(
             upstreams,
-            router,
             proxy_registry,
             nodes,
             groups,
@@ -366,7 +444,6 @@ impl UpstreamPool {
 
     pub(crate) fn new_with_proxy_and_bootstrap(
         upstreams: &[DnsUpstream],
-        _router: Arc<DnsRouter>,
         proxy_registry: Option<Arc<ProxyRegistry>>,
         nodes: Vec<Node>,
         groups: Vec<Group>,
@@ -385,15 +462,17 @@ impl UpstreamPool {
             transport_tasks_failed: Arc::clone(&transport_tasks_failed),
         });
         let pool = Self {
+            addr_cache: Default::default(),
             entries,
+            #[cfg(test)]
+            fixture: None,
             proxy_registry,
             client_subnet: None,
             runtime_generation: std::sync::OnceLock::new(),
             nodes,
             groups,
-            group_manager: parking_lot::RwLock::new(None),
+            published: Default::default(),
             group_manager_snapshot: parking_lot::RwLock::new(None),
-            traffic_router: parking_lot::RwLock::new(None),
             traffic_router_snapshot: parking_lot::RwLock::new(None),
             dns_query_timeout: Duration::from_secs(3),
             dns_dial_timeout: Duration::from_secs(10),
@@ -405,6 +484,8 @@ impl UpstreamPool {
             idle_resources,
             #[cfg(test)]
             admission_pause: parking_lot::Mutex::new(None),
+            #[cfg(test)]
+            routing_pause: Default::default(),
         };
         pool.socket_budget.register_idle_owner(&pool.idle_resources);
         Ok(pool)
@@ -450,9 +531,21 @@ impl UpstreamPool {
         generation: Arc<honk_outbound::runtime::OutboundRuntimeRegistry>,
     ) -> anyhow::Result<()> {
         let dns_generation = Arc::new(generation.fork_for_dns()?);
+        #[cfg(feature = "socket-protect")]
+        let dns_generation = parking_lot::RwLock::new(dns_generation);
         self.runtime_generation
             .set(dns_generation)
             .map_err(|_| anyhow::anyhow!("DNS upstream runtime generation is already set"))
+    }
+
+    fn with_generation<T>(
+        &self,
+        action: impl FnOnce(&Arc<honk_outbound::runtime::OutboundRuntimeRegistry>) -> T,
+    ) -> Option<T> {
+        let fork = self.runtime_generation.get()?;
+        #[cfg(feature = "socket-protect")]
+        let fork = &*fork.read();
+        Some(action(fork))
     }
 
     fn reap_udp_shards(&self, now: std::time::Instant) -> usize {
@@ -513,45 +606,33 @@ impl UpstreamPool {
 
     pub(crate) fn reap_idle_resources(&self) -> usize {
         self.reap_udp_shards(std::time::Instant::now())
+            + self.idle_resources.reap_idle(false)
             + self
-                .runtime_generation
-                .get()
-                .map_or(0, |generation| generation.reap_idle_resources())
+                .with_generation(|generation| generation.reap_idle_resources())
+                .unwrap_or(0)
     }
 
     pub(crate) fn tasks_failed(&self) -> bool {
         self.transport_tasks_failed
             .load(std::sync::atomic::Ordering::Acquire)
             || self
-                .runtime_generation
-                .get()
-                .is_some_and(|generation| generation.tasks_failed())
+                .admission
+                .builder_failed
+                .load(std::sync::atomic::Ordering::Acquire)
+            || self
+                .with_generation(|generation| generation.tasks_failed())
+                .unwrap_or(false)
     }
 
-    pub fn set_group_manager(&self, group_manager: Option<SharedGroupManager>) {
-        *self.group_manager.write() = group_manager;
+    pub fn set_published(&self, published: crate::control::WeakPublishedGeneration) {
+        assert!(self.published.set(published).is_ok());
     }
-
-    pub fn with_group_manager(self, group_manager: SharedGroupManager) -> Self {
-        *self.group_manager.write() = Some(group_manager);
-        self
-    }
-
     pub fn set_group_manager_snapshot(&self, group_manager: Arc<GroupManager>) {
         *self.group_manager_snapshot.write() = Some(group_manager);
     }
 
     pub fn with_group_manager_snapshot(self, group_manager: Arc<GroupManager>) -> Self {
         self.set_group_manager_snapshot(group_manager);
-        self
-    }
-
-    pub fn set_traffic_router(&self, router: Option<Arc<AsyncRwLock<Router>>>) {
-        *self.traffic_router.write() = router;
-    }
-
-    pub fn with_traffic_router(self, router: Arc<AsyncRwLock<Router>>) -> Self {
-        *self.traffic_router.write() = Some(router);
         self
     }
 

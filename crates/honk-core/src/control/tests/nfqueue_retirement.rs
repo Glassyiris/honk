@@ -25,9 +25,15 @@ fn netns_nfqueue_reconstruction_refuses_unresolved_retirement() -> anyhow::Resul
             .build()?
             .block_on(async {
                 let root = Path::new("/sys/fs/bpf/nfqueue-reconstruction");
-                let mut backend =
-                    RealEbpfBackend::load(crate::DEFAULT_BPF_OBJECT, root, 12345, &dae0_setup, 0)
-                        .await?;
+                let mut backend = RealEbpfBackend::load(
+                    crate::DEFAULT_BPF_OBJECT,
+                    root,
+                    12345,
+                    &dae0_setup,
+                    0,
+                    &crate::ebpf::interface::TcProgram::ALL,
+                )
+                .await?;
                 let key = TuplesKey {
                     src_ip: In6Addr::from_ipv4_bytes([192, 0, 2, 10]),
                     dst_ip: In6Addr::from_ipv4_bytes([198, 51, 100, 20]),
@@ -62,8 +68,8 @@ fn netns_nfqueue_reconstruction_refuses_unresolved_retirement() -> anyhow::Resul
                     "RETIRE_FENCE",
                 )?)?;
                 fences.insert(
-                    key,
-                    RetirementFence {
+                    &key,
+                    &RetirementFence {
                         owner: 900,
                         decision_token: token,
                         padding: 0,
@@ -94,7 +100,7 @@ fn netns_nfqueue_reconstruction_refuses_unresolved_retirement() -> anyhow::Resul
                 );
                 assert_eq!(fences.get(&key, 0)?.owner, 900);
 
-                let backend: Arc<RwLock<Box<dyn EbpfBackend>>> =
+                let backend: Arc<RwLock<Box<dyn crate::ebpf::PolicyBackend>>> =
                     Arc::new(RwLock::new(Box::new(backend)));
                 let (pending, mut fatal) = PendingUdpVerdicts::new(
                     backend,

@@ -1,16 +1,54 @@
 //! Generation-local and process-wide physical dial admission.
 
 use std::future::Future;
+use std::net::IpAddr;
 use std::sync::{Arc, LazyLock};
 use std::task::Poll;
 
 use super::OutboundRuntimeRegistry;
 
+type ServerPin = (Box<str>, IpAddr);
+
+/// Addresses selected by a probe's captured resolver for its physical entry.
+#[derive(Clone, Default)]
+pub struct PinnedServers(Option<Arc<(ServerPin, Option<ServerPin>)>>);
+
+impl PinnedServers {
+    pub fn new(primary: (&str, IpAddr), secondary: Option<(&str, IpAddr)>) -> Self {
+        fn pin((host, ip): (&str, IpAddr)) -> Option<ServerPin> {
+            // Literals already resolve to themselves, unless the captured resolver
+            // normalized an IPv4-mapped address.
+            let literal = host.trim_matches(['[', ']']).parse::<IpAddr>();
+            (!literal.is_ok_and(|literal| literal == ip))
+                .then(|| (server_pin_name(host).into(), ip))
+        }
+
+        let primary = pin(primary);
+        // A secondary spelling may still need a pin after eliding a literal primary.
+        let secondary = secondary
+            .filter(|(host, _)| {
+                primary
+                    .as_ref()
+                    .is_none_or(|(name, _)| !name.eq_ignore_ascii_case(server_pin_name(host)))
+            })
+            .and_then(pin);
+        let pins = match primary {
+            Some(primary) => Some((primary, secondary)),
+            None => secondary.map(|only| (only, None)),
+        };
+        Self(pins.map(Arc::new))
+    }
+}
+
+fn server_pin_name(host: &str) -> &str {
+    host.trim_matches(['[', ']']).trim_end_matches('.')
+}
+
 #[derive(Clone)]
 struct DialAdmission {
     generation: Arc<tokio::sync::Semaphore>,
     process: Arc<tokio::sync::Semaphore>,
-    endpoint: Option<Arc<(String, std::net::IpAddr)>>,
+    endpoints: PinnedServers,
 }
 
 impl DialAdmission {
@@ -18,7 +56,7 @@ impl DialAdmission {
         Self {
             generation: Arc::clone(&registry.dial_semaphore),
             process: Arc::clone(&registry.dial_ceiling_semaphore),
-            endpoint: None,
+            endpoints: PinnedServers::default(),
         }
     }
 
@@ -54,7 +92,7 @@ static STANDALONE_DIAL_ADMISSION: LazyLock<DialAdmission> = LazyLock::new(|| Dia
     process: Arc::new(tokio::sync::Semaphore::new(
         tokio::sync::Semaphore::MAX_PERMITS,
     )),
-    endpoint: None,
+    endpoints: PinnedServers::default(),
 });
 
 #[derive(Default)]
@@ -186,7 +224,7 @@ pub struct DialPermit {
 pub(crate) struct CapturedDialScope(
     Arc<DialScope>,
     Option<super::flow_observation::FlowObserver>,
-    #[cfg(feature = "owned-tasks")] Option<std::sync::Weak<super::tasks::TaskOwner>>,
+    Option<std::sync::Weak<super::tasks::TaskOwner>>,
 );
 
 impl CapturedDialScope {
@@ -205,7 +243,6 @@ impl CapturedDialScope {
                 progress: Arc::clone(&self.0.progress),
             }),
             self.1.clone(),
-            #[cfg(feature = "owned-tasks")]
             self.2.clone(),
         )
     }
@@ -218,7 +255,6 @@ impl CapturedDialScope {
         Self(
             DialScope::new(DialAdmission::standalone(), None),
             super::flow_observation::current(),
-            #[cfg(feature = "owned-tasks")]
             super::tasks::capture_owner(),
         )
     }
@@ -236,7 +272,6 @@ impl CapturedDialScope {
         async move {
             let future = DIAL_SCOPE.scope(captured.0, future);
             // Inert builds skip this wrapper so the dial future gains no state.
-            #[cfg(feature = "flow-observation")]
             let future = async {
                 if suppressed || super::flow_observation::is_suppressed() {
                     super::flow_observation::without(future).await
@@ -244,10 +279,7 @@ impl CapturedDialScope {
                     super::flow_observation::scope(captured.1, future).await
                 }
             };
-            #[cfg(feature = "owned-tasks")]
             return super::tasks::scope_owner(captured.2, future).await;
-            #[cfg(not(feature = "owned-tasks"))]
-            future.await
         }
     }
 }
@@ -257,16 +289,12 @@ impl CapturedDialScope {
 #[derive(Clone)]
 pub(crate) struct CapturedDialAdmission(
     DialAdmission,
-    #[cfg(feature = "owned-tasks")] Option<std::sync::Weak<super::tasks::TaskOwner>>,
+    Option<std::sync::Weak<super::tasks::TaskOwner>>,
 );
 
 impl CapturedDialAdmission {
     fn standalone() -> Self {
-        Self(
-            DialAdmission::standalone(),
-            #[cfg(feature = "owned-tasks")]
-            super::tasks::capture_owner(),
-        )
+        Self(DialAdmission::standalone(), super::tasks::capture_owner())
     }
 
     pub(crate) async fn scope<F>(self, future: F) -> F::Output
@@ -275,10 +303,7 @@ impl CapturedDialAdmission {
     {
         let future = DIAL_SCOPE.scope(DialScope::new(self.0, None), future);
         let future = super::flow_observation::without(future);
-        #[cfg(feature = "owned-tasks")]
-        return super::tasks::scope_owner(self.1, future).await;
-        #[cfg(not(feature = "owned-tasks"))]
-        future.await
+        super::tasks::scope_owner(self.1, future).await
     }
 }
 
@@ -288,7 +313,6 @@ pub(crate) fn capture_dial_scope() -> CapturedDialScope {
             CapturedDialScope(
                 Arc::clone(scope),
                 super::flow_observation::current(),
-                #[cfg(feature = "owned-tasks")]
                 super::tasks::capture_owner(),
             )
         })
@@ -298,11 +322,7 @@ pub(crate) fn capture_dial_scope() -> CapturedDialScope {
 pub(crate) fn try_capture_dial_admission() -> Option<CapturedDialAdmission> {
     DIAL_SCOPE
         .try_with(|scope| {
-            CapturedDialAdmission(
-                scope.admission.clone(),
-                #[cfg(feature = "owned-tasks")]
-                super::tasks::capture_owner(),
-            )
+            CapturedDialAdmission(scope.admission.clone(), super::tasks::capture_owner())
         })
         .ok()
 }
@@ -311,15 +331,14 @@ pub(crate) fn capture_dial_admission() -> CapturedDialAdmission {
     try_capture_dial_admission().unwrap_or_else(CapturedDialAdmission::standalone)
 }
 
-pub(crate) fn pinned_server_address(host: &str) -> Option<std::net::IpAddr> {
+pub(crate) fn pinned_server_address(host: &str) -> Option<IpAddr> {
     DIAL_SCOPE
         .try_with(|scope| {
-            scope.admission.endpoint.as_ref().and_then(|endpoint| {
-                endpoint
-                    .0
-                    .eq_ignore_ascii_case(host.trim_matches(['[', ']']))
-                    .then_some(endpoint.1)
-            })
+            let (primary, secondary) = scope.admission.endpoints.0.as_deref()?;
+            let host = server_pin_name(host);
+            std::iter::once(primary)
+                .chain(secondary.as_ref())
+                .find_map(|(name, ip)| name.eq_ignore_ascii_case(host).then_some(*ip))
         })
         .ok()
         .flatten()
@@ -384,20 +403,25 @@ impl OutboundRuntimeRegistry {
         DialAdmission::for_registry(self).acquire().await
     }
 
-    /// Pin the configured server without changing its identity or TLS/transport authority.
-    /// Captured dial scopes carry this pin into autonomous session factories.
-    #[cfg(feature = "owned-tasks")]
-    pub async fn scope_pinned_dials<F>(
-        &self,
-        host: &str,
-        ip: std::net::IpAddr,
-        future: F,
-    ) -> F::Output
+    /// Pin one configured server while keeping its TLS and request authority.
+    pub async fn scope_pinned_dials<F>(&self, host: &str, ip: IpAddr, future: F) -> F::Output
     where
         F: Future,
     {
+        self.scope_server_pins(PinnedServers::new((host, ip), None), future)
+            .await
+    }
+
+    /// Bind pre-resolved entry addresses to this operation and its session factories.
+    pub async fn scope_server_pins<F>(&self, pins: PinnedServers, future: F) -> F::Output
+    where
+        F: Future,
+    {
+        if pins.0.is_none() {
+            return self.scope_dials(future).await;
+        }
         let mut admission = DialAdmission::for_registry(self);
-        admission.endpoint = Some(Arc::new((host.trim_matches(['[', ']']).to_owned(), ip)));
+        admission.endpoints = pins;
         DIAL_SCOPE
             .scope(DialScope::new(admission, None), future)
             .await
@@ -436,9 +460,43 @@ impl OutboundRuntimeRegistry {
         for runtime in self.nodes.values() {
             runtime.bind_dial_admission(&CapturedDialAdmission(
                 admission.clone(),
-                #[cfg(feature = "owned-tasks")]
                 runtime.task_owner.as_ref().map(Arc::downgrade),
             ));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::OutboundRuntimeRegistry;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn test_dial_permits_cap_concurrent_callers() {
+        let generation = Arc::new(
+            OutboundRuntimeRegistry::build_reusing(&[], 3, None)
+                .unwrap()
+                .0,
+        );
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let mut tasks = tokio::task::JoinSet::new();
+        for _ in 0..12 {
+            let generation = Arc::clone(&generation);
+            let active = Arc::clone(&active);
+            let peak = Arc::clone(&peak);
+            tasks.spawn(async move {
+                let _permit = generation.acquire_dial_permit().await;
+                let now = active.fetch_add(1, Ordering::AcqRel) + 1;
+                peak.fetch_max(now, Ordering::AcqRel);
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                active.fetch_sub(1, Ordering::AcqRel);
+            });
+        }
+        while tasks.join_next().await.is_some() {}
+        assert_eq!(active.load(Ordering::Acquire), 0);
+        assert_eq!(peak.load(Ordering::Acquire), 3);
     }
 }

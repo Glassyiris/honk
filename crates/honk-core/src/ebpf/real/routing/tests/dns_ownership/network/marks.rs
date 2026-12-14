@@ -27,7 +27,8 @@ fn retire_udp_incarnation(
 
 fn attach_wan(backend: &mut RealEbpfBackend, interface: &str) {
     load_classifier(backend, "wan_egress_l2");
-    aya::programs::tc::qdisc_add_clsact(interface).unwrap();
+    let interface = std::ffi::CString::new(interface).unwrap();
+    aya::programs::tc::qdisc_add_clsact(&interface).unwrap();
     let program: &mut SchedClassifier = backend
         .bpf_mut()
         .unwrap()
@@ -35,7 +36,7 @@ fn attach_wan(backend: &mut RealEbpfBackend, interface: &str) {
         .unwrap()
         .try_into()
         .unwrap();
-    program.attach(interface, TcAttachType::Egress).unwrap();
+    program.attach(&interface, TcAttachType::Egress).unwrap();
 }
 
 // The main table blackholes these destinations. Only the rule-mark table
@@ -264,14 +265,14 @@ fn direct_socket_marks_route_v4_v6_tcp_udp_without_socket_identity_or_recapture(
                         .unwrap();
                         assert_eq!(&bytes[..size], b"udp-reply");
                         assert_eq!(source, destination);
-                        stream.stream.write_all(b"direct-tcp").await.unwrap();
+                        stream.io_mut().write_all(b"direct-tcp").await.unwrap();
                         let mut bytes = [0; 10];
                         accepted.read_exact(&mut bytes).unwrap();
                         assert_eq!(&bytes, b"direct-tcp");
                         accepted.write_all(b"tcp-reply!").unwrap();
                         tokio::time::timeout(
                             Duration::from_secs(2),
-                            stream.stream.read_exact(&mut bytes),
+                            stream.io_mut().read_exact(&mut bytes),
                         )
                         .await
                         .unwrap()
@@ -509,13 +510,13 @@ fn wan_direct_udp_retirement_reselects_marks_on_the_same_tuple() {
                 aya::maps::SkStorage::<_, SocketIdentity>::try_from(
                     fixture
                         .backend
-                        .bpf_mut()
+                        .maps_mut()
                         .unwrap()
-                        .map_mut("SOCKET_IDENTITY")
+                        .get_mut("SOCKET_IDENTITY")
                         .unwrap(),
                 )
                 .unwrap()
-                .insert(&client, identity, 0)
+                .insert(&client, &identity, 0)
                 .unwrap();
                 let policy = |mark| {
                     let must = if must { "must, " } else { "" };
@@ -905,7 +906,7 @@ fn compiled_direct_mark_index_matches_canonical_table_and_absent_actions() {
         routing.rules = rules.into();
         routing.default_must = true;
         // Bit 0 must not seed the generated program's destination-fact READY bit.
-        routing.default_mark = 0x181;
+        routing.default_mark = Some(0x181);
         let router = Router::from_config(&routing).unwrap();
         let plan = RoutingPushPlan::compile(&router, &outbound_ids(), DialMode::Ip).unwrap();
         let mut backend =

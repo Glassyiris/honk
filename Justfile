@@ -17,26 +17,22 @@ build:
 build-core:
     cargo build --release -p honk-core --features "ebpf"
 
-# Build honk-core for VyOS/Debian (static musl, portable)
-# The features argument adds to the crate defaults (clash-api,mimalloc,rprx),
+# Build honk-core for VyOS/Debian (static musl, portable) inside Alpine 3.24.
+# The features argument adds to the crate defaults (clash-api,jemalloc,rprx),
 # so `just build-musl ebpf` is the clash-api-only shape; use build-musl-native
-# for the exact native-api-only feature set.
-# Uses zig cc/c++ as the musl toolchain (ci/zigcc, ci/zigcxx): boring-sys
-# (BoringSSL, C++) needs a clang-compatible compiler — under cross, CMake
-# injects clang-style --target flags into the ASM rules that real GCC rejects
-# ("unrecognized command-line option '--target=...'") and zig rejects in Rust
-# triple spelling, so the wrappers strip them and re-anchor on the zig triple.
-# link-self-contained=no lets zig supply the CRT (Rust's self-contained
-# rcrt1.o + zig's crt1.o both define _start). Requires zig (0.14+) in PATH.
+# for the exact native-api-only feature set. Requires docker or podman.
 build-musl features="ebpf,native-api":
-    ZIGCC_TARGET=x86_64-linux-musl \
-    CC_x86_64_unknown_linux_musl={{justfile_directory()}}/ci/zigcc \
-    CXX_x86_64_unknown_linux_musl={{justfile_directory()}}/ci/zigcxx \
-    CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER={{justfile_directory()}}/ci/zigcc \
-    CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C link-self-contained=no" \
-    BINDGEN_EXTRA_CLANG_ARGS="$({{justfile_directory()}}/ci/zig-bindgen-env x86_64-linux-musl)" \
-    cargo build --release -p honk-core --features "{{features}}" --target x86_64-unknown-linux-musl
-    @echo "Binary: target/x86_64-unknown-linux-musl/release/honk-core"
+    #!/usr/bin/env bash
+    set -euo pipefail
+    features="{{features}}"
+    if [[ -z "${HONK_EBPF_PREBUILT_DIR:-}" ]]; then
+        features=${features//honk-core\//}
+        case ",${features// /,}," in
+            *,ebpf,*|*,legacy-tc,*) {{just_executable()}} build-ebpf legacy-tc ;;
+            *,packet-ebpf,*) {{just_executable()}} build-ebpf packet-ebpf ;;
+        esac
+    fi
+    ci/build-musl.sh honk-core --features "{{features}}"
 
 # build-musl with the pinned doona UI embedded (native-ui implies native-api);
 # fetches it unless HONK_DOONA_DIR is set
@@ -49,24 +45,18 @@ build-musl-embedded-ui:
 # Native-api-only musl build (no clash-api), matching the release asset.
 # Unlike build-musl, this passes --no-default-features for an exact set.
 build-musl-native:
-    ZIGCC_TARGET=x86_64-linux-musl \
-    CC_x86_64_unknown_linux_musl={{justfile_directory()}}/ci/zigcc \
-    CXX_x86_64_unknown_linux_musl={{justfile_directory()}}/ci/zigcxx \
-    CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER={{justfile_directory()}}/ci/zigcc \
-    CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C link-self-contained=no" \
-    BINDGEN_EXTRA_CLANG_ARGS="$({{justfile_directory()}}/ci/zig-bindgen-env x86_64-linux-musl)" \
-    cargo build --release -p honk-core --no-default-features --features "ebpf,native-api,rprx,mimalloc" --target x86_64-unknown-linux-musl
-    @echo "Binary: target/x86_64-unknown-linux-musl/release/honk-core"
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [[ -z "${HONK_EBPF_PREBUILT_DIR:-}" ]]; then {{just_executable()}} build-ebpf; fi
+    ci/build-musl.sh honk-core --no-default-features --features "ebpf,native-api,rprx,jemalloc"
 
-# Build eBPF object standalone (optional; honk-core build.rs auto-builds it)
-# NOTE: an environment RUSTFLAGS overrides crates/honk-ebpf/.cargo/config.toml
-# rustflags (--btf, debuginfo) — the object then silently loses its .BTF
-# section and aya refuses to load it ("no BTF parsed for object").
-build-ebpf:
-    @test -z "${RUSTFLAGS:-}" || echo "warning: RUSTFLAGS is set and overrides crates/honk-ebpf/.cargo/config.toml (--btf) — the object may lack .BTF"
-    cd crates/honk-ebpf && cargo +{{ebpf_toolchain}} build --release -Zbuild-std=core --target bpfel-unknown-none
-    @readelf -S crates/honk-ebpf/target/bpfel-unknown-none/release/honk-ebpf | grep -q '\.BTF' \
-        || (echo "error: eBPF object has no .BTF section (see RUSTFLAGS note above)" && exit 1)
+# Static musl build of honk-tool for gateway deployment (requires docker or podman).
+build-musl-tool:
+    ci/build-musl.sh honk-tool
+
+# Build the selected objects and portable receipts before a stable-only consumer.
+build-ebpf profile="legacy-tc":
+    sh ci/ebpf-objects.sh build "{{profile}}"
 
 # Build all (core with embedded ebpf)
 build-all: build-core
@@ -79,7 +69,7 @@ check:
 
 # Clippy lint all (fetches the pinned doona for native-ui unless HONK_DOONA_DIR is set)
 lint:
-    HONK_DOONA_DIR="${HONK_DOONA_DIR:-$(ci/fetch-doona.sh)}" cargo clippy --all --all-targets --features honk-core/native-ui,honk-core/udp-bench,honk-core/dns-bench -- -D warnings
+    HONK_DOONA_DIR="${HONK_DOONA_DIR:-$(ci/fetch-doona.sh)}" cargo clippy --all --all-targets --features honk-core/native-ui,honk-core/dns-syslog,honk-core/udp-bench,honk-core/dns-bench -- -D warnings
 
 # Format all
 fmt:
@@ -97,12 +87,14 @@ test:
 
 # Workspace CI gate (requires cargo-nextest).
 test-ci:
-    # Without nextest: cargo test --workspace --features honk-core/native-ui --no-fail-fast
-    HONK_DOONA_DIR="${HONK_DOONA_DIR:-$(ci/fetch-doona.sh)}" cargo nextest run --workspace --features honk-core/native-ui --profile ci
+    # Without nextest: cargo test --workspace --features honk-core/native-ui,honk-core/dns-syslog --no-fail-fast
+    HONK_DOONA_DIR="${HONK_DOONA_DIR:-$(ci/fetch-doona.sh)}" cargo nextest run --workspace --features honk-core/native-ui,honk-core/dns-syslog --profile ci
+    cargo test -p honk-core --no-default-features --lib audit_feature_tests::
+    cargo test -p honk-core --no-default-features --features dns-syslog --lib -- audit:: syslog
 
-# Run core + outbound tests
+# Run core + outbound + netstack tests
 test-core:
-    cargo test -p honk-core -p honk-outbound
+    cargo test -p honk-core -p honk-outbound -p honk-netstack
 
 # Run config unit and integration tests
 test-config:
@@ -124,6 +116,7 @@ parser-ci:
 # Replay saved inputs with stable Rust; no Go or nightly required.
 fuzz-replay:
     env -u DAE_PARSE_BIN cargo test -p honk-config --features fuzz-checks --test fuzz_replay -- --nocapture
+    cargo test -p honk-netstack --features fuzz-checks --test fuzz_replay -- --nocapture
 
 # Fuzz one parser target for a while (needs the eBPF nightly and cargo-fuzz);
 # grown inputs go under fuzz/target, the committed seeds stay seeds.
@@ -143,7 +136,7 @@ test-routing:
 # Root-cgroup hooks are not isolated by netns; share the complete disposable VM gate.
 test-netns: test-routing
 
-# Full honk-outbound gate after outbound changes (fmt + clippy + config & outbound suites)
+# Full honk-outbound gate after outbound or netstack changes (fmt + clippy + config, netstack & outbound suites)
 outbound-ci:
     ci/outbound-ci.sh
 

@@ -4,35 +4,57 @@ use crate::config_diagnostics::DiagnosticUpdate;
 /// Build the config produced by merging one subscription's freshly fetched
 /// nodes. A non-empty result replaces the previous node set for
 /// `subscription_id`; an empty result leaves the current config untouched.
-/// Group memberships derived from replaced nodes are pruned and filter-based
-/// membership is re-resolved against the merged node set. Nodes from other
-/// subscriptions and static config nodes are untouched. Re-merging the same
-/// subscription is idempotent — nodes are replaced, never duplicated.
+/// Explicit membership follows matching provider chains before stale IDs are
+/// pruned and filters are recomputed. Other providers and static nodes retain
+/// their declarations. Re-merging the same subscription is idempotent.
 pub(in crate::control) fn config_with_subscription_nodes(
     current: &Config,
     subscription_id: uuid::Uuid,
-    nodes: Vec<Node>,
-) -> Config {
+    mut nodes: Vec<Node>,
+) -> Result<Config, honk_config::error::DetailedConfigError> {
     if nodes.is_empty() {
-        return current.clone();
+        return Ok(current.clone());
+    }
+    let has_incoming_chain = nodes.iter().any(|node| node.chain_hops().is_some());
+    if has_incoming_chain {
+        // Current declarations have unique bound IDs. An exact duplicate in
+        // the new provider body will also fail the assembled ID check.
+        let prior_chains: std::collections::HashMap<_, _> = current
+            .nodes
+            .iter()
+            .filter(|node| node.subscription_id == Some(subscription_id))
+            .filter_map(|node| Some(((node.name.as_str(), node.chain_hops()?), node.id)))
+            .collect();
+        for node in &mut nodes {
+            if let Some(hops) = node.chain_hops() {
+                // Only the admitted provider snapshot can supply membership aliases.
+                node.id = prior_chains
+                    .get(&(node.name.as_str(), hops))
+                    .copied()
+                    .unwrap_or_default();
+            }
+        }
     }
     let mut config = current.clone();
-    config
-        .nodes
-        .retain(|n| n.subscription_id != Some(subscription_id));
+    let mut preserve_membership =
+        has_incoming_chain || config.groups.iter().any(|group| group.exit.is_some());
+    config.nodes.retain(|node| {
+        // Removing the last chain still has explicit chain memberships to prune.
+        preserve_membership = preserve_membership || node.chain_hops().is_some();
+        node.subscription_id != Some(subscription_id)
+    });
     config.nodes.extend(nodes);
-    // Stable node IDs may survive a rename or move between subscriptions, so
-    // prune dead members and rebuild filter-derived membership from provenance.
-    let live: std::collections::HashSet<uuid::Uuid> = config.nodes.iter().map(|n| n.id).collect();
-    for group in &mut config.groups {
-        group.nodes.retain(|id| live.contains(id));
-    }
-    honk_config::parser::resolve_group_filters(
-        &mut config.groups,
-        &config.nodes,
-        &config.subscriptions,
-    );
-    config
+    config.assemble(|groups, nodes, subscriptions| {
+        let live: std::collections::HashSet<_> = nodes.iter().map(|node| node.id).collect();
+        for group in &mut *groups {
+            group.nodes.retain(|id| live.contains(id));
+        }
+        if preserve_membership {
+            honk_config::parser::resolve_programmatic_groups(groups, nodes, subscriptions);
+        } else {
+            honk_config::parser::resolve_group_filters(groups, nodes, subscriptions);
+        }
+    })
 }
 fn subscription_provenance_error(index: usize) -> honk_config::error::DetailedConfigError {
     let ordinal = index + 1;
@@ -50,23 +72,23 @@ fn subscription_provenance_error(index: usize) -> honk_config::error::DetailedCo
 }
 
 impl ControlPlane {
-    async fn merge_subscription_nodes_locked(
+    async fn merge_subscription_with_drain(
         &self,
+        authorization: Option<(&crate::subscription::SubscriptionAuthorizations, u64)>,
         subscription_id: uuid::Uuid,
         mut nodes: Vec<Node>,
         mut diagnostics: Vec<honk_config::diagnostic::DetailedDiagnostic>,
         drain: &DrainTracker,
     ) -> Result<ReloadOutcome, honk_config::error::DetailedConfigError> {
-        if nodes.is_empty() {
-            return Ok(ReloadOutcome::Noop {
-                generation: self
-                    .dns_controller
-                    .runtime_provider()
-                    .current_generation()
-                    .get(),
-            });
+        let serial = self.reload_lock.lock().await;
+        let authorized = || {
+            authorization
+                .is_none_or(|(owners, revision)| owners.authorizes(subscription_id, revision))
+        };
+        if !authorized() {
+            return Ok(ReloadOutcome::Rejected);
         }
-        honk_config::node::validate_node_collection(&nodes)?;
+        honk_config::node::validate_partial_node_collection(&nodes)?;
         if let Some(index) = nodes.iter().position(|node| {
             node.subscription_id
                 .is_some_and(|provider| provider != subscription_id)
@@ -78,11 +100,21 @@ impl ControlPlane {
                 node.subscription_id = Some(subscription_id);
             }
         }
-        let config_guard = self.config.read().await;
-        let current = Arc::clone(&config_guard);
+        let published = self.published.load();
+        let current = &published.config;
+        crate::subscription::drop_nodes_published_elsewhere(
+            &current.nodes,
+            &current.subscriptions,
+            subscription_id,
+            &mut nodes,
+        );
+        if nodes.is_empty() {
+            return Ok(ReloadOutcome::Noop {
+                generation: published.generation,
+            });
+        }
         let incoming_len = nodes.len();
-        let mut new_config = config_with_subscription_nodes(&current, subscription_id, nodes);
-        new_config.validate_assembled()?;
+        let mut new_config = config_with_subscription_nodes(current, subscription_id, nodes)?;
         if let Some(subscription) = current
             .subscriptions
             .iter()
@@ -96,29 +128,44 @@ impl ControlPlane {
         };
         let candidate_start = new_config.nodes.len() - incoming_len;
         if subscription_nodes_unchanged(
-            &current,
+            current,
             subscription_id,
             &mut new_config.nodes[candidate_start..],
         ) {
-            drop(config_guard);
-            let _config = self.config.write().await;
-            self.diagnostics.write().buckets.apply(diagnostic_update);
+            let diagnostics = published.updated_diagnostics(diagnostic_update);
+            if !Arc::ptr_eq(&diagnostics, &published.diagnostics) {
+                self.published.publish(PublishedGeneration {
+                    diagnostics,
+                    ..(*published).clone()
+                });
+            }
             debug!(
                 subscription_id = %subscription_id,
                 "subscription unchanged; skipping runtime rebuild"
             );
             return Ok(ReloadOutcome::Noop {
-                generation: self.diagnostics.read().generation,
+                generation: published.generation,
             });
         }
-        drop(config_guard);
-        crate::dns::ecs::resolve_client_subnet(&mut new_config.dns).await;
+        let Some((serial, prefixes)) = self
+            .resolve_ecs(
+                serial,
+                &mut new_config,
+                crate::dns::ecs_probe::resolve_client_subnet,
+            )
+            .await
+        else {
+            return Ok(ReloadOutcome::Rejected);
+        };
+        if !authorized() {
+            return Ok(ReloadOutcome::Rejected);
+        }
         self.apply_resolved_runtime_config_locked(
-            new_config,
+            &serial,
+            (new_config, prefixes),
             drain,
             diagnostic_update,
             None,
-            #[cfg(feature = "native-api")]
             None,
         )
         .await
@@ -133,17 +180,14 @@ impl ControlPlane {
         diagnostics: Vec<honk_config::diagnostic::DetailedDiagnostic>,
         drain: &DrainTracker,
     ) -> Result<ReloadOutcome, honk_config::error::DetailedConfigError> {
-        let _reload = self.reload_lock.lock().await;
-        if !authorizations.authorizes(subscription_id, revision) {
-            debug!(
-                %subscription_id,
-                revision,
-                "discarding stale subscription refresh"
-            );
-            return Ok(ReloadOutcome::Rejected);
-        }
-        self.merge_subscription_nodes_locked(subscription_id, nodes, diagnostics, drain)
-            .await
+        self.merge_subscription_with_drain(
+            Some((authorizations, revision)),
+            subscription_id,
+            nodes,
+            diagnostics,
+            drain,
+        )
+        .await
     }
 
     /// Publish a programmatic provider candidate and its diagnostics.
@@ -155,9 +199,8 @@ impl ControlPlane {
         diagnostics: Vec<honk_config::diagnostic::DetailedDiagnostic>,
     ) {
         let drain = Arc::clone(&self.drain_tracker);
-        let _reload = self.reload_lock.lock().await;
         if let Err(error) = self
-            .merge_subscription_nodes_locked(subscription_id, nodes, diagnostics, &drain)
+            .merge_subscription_with_drain(None, subscription_id, nodes, diagnostics, &drain)
             .await
         {
             crate::report_runtime_admission_error(&error);

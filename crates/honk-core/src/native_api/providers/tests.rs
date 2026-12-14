@@ -2,6 +2,7 @@ use super::*;
 use crate::{
     control::{ControlCommand, ControlPlane},
     dns::DnsResolver,
+    download_route::Via,
     ebpf::mock::MockEbpfBackend,
     native_api::NativeServer,
     routing::Router,
@@ -40,12 +41,21 @@ async fn provider_get_is_safe_pure_and_counts_accepted_provenance_not_display_na
         ..Default::default()
     };
     let fixture = Fixture::start(config, None, Some(OLD), &mut origin).await;
+    let inline = fixture.get("/api/v1/providers/inline").await;
+    for key in ["format", "user_agent"] {
+        assert_eq!(inline.get(key), Some(&Value::Null));
+    }
     for _ in 0..3 {
         let list = fixture.get("/api/v1/providers").await;
         let detail = fixture
             .get(&format!("/api/v1/providers/{}", subscription.id))
             .await;
         assert_eq!(detail["node_count"], 1);
+        assert_eq!(detail["format"], "uri");
+        assert_eq!(
+            detail["user_agent"],
+            crate::subscription::DEFAULT_SUBSCRIPTION_USER_AGENT
+        );
         assert_eq!(detail["status"], "ok");
         assert!(detail["updated_at"].is_string());
         assert_eq!(detail["url_redacted"], subscription.url);
@@ -72,6 +82,7 @@ async fn provider_get_is_safe_pure_and_counts_accepted_provenance_not_display_na
             .get(&format!("/api/v1/providers/{}", disabled.id))
             .await;
         assert_eq!(disabled["node_count"], 0);
+        assert_eq!(disabled.get("format"), Some(&Value::Null));
         assert_eq!(disabled["status"], "stale");
         assert!(disabled["updated_at"].is_null() && disabled["last_error"].is_null());
     }
@@ -80,6 +91,48 @@ async fn provider_get_is_safe_pure_and_counts_accepted_provenance_not_display_na
         1,
         "GET must never fetch"
     );
+    fixture.stop().await;
+    origin.stop().await;
+}
+
+#[tokio::test]
+async fn provider_format_follows_the_body_accepted_by_publication() {
+    let mut origin = Origin::new().await;
+    let subscription = origin.subscription();
+    let id = subscription.id;
+    let path = format!("/api/v1/providers/{id}");
+    let config = Config {
+        subscriptions: vec![subscription],
+        ..Default::default()
+    };
+    let mut fixture = Fixture::start(config, None, Some(OLD), &mut origin).await;
+    let mut previous = "uri";
+    for (format, body) in [
+        (
+            "clash",
+            "proxies:\n  - {name: c, type: socks5, server: 127.0.0.1, port: 1081}",
+        ),
+        (
+            "sing_box",
+            r#"{"outbounds":[{"type":"socks","tag":"s","server":"127.0.0.1","server_port":1082}]}"#,
+        ),
+        (
+            "sip008",
+            r#"{"version":1,"servers":[{"remarks":"ss","server":"127.0.0.1","server_port":1083,"method":"aes-128-gcm","password":"test"}]}"#,
+        ),
+        ("records", "[Proxy]\nr = socks5, 127.0.0.1, 1084\n"),
+    ] {
+        let operation: Value = fixture.refresh(id, format).await.json().await.unwrap();
+        respond(origin.next().await, body).await;
+        let merge = timeout(WAIT, fixture.merges.recv()).await.unwrap().unwrap();
+        assert_eq!(fixture.get(&path).await["format"], previous);
+        fixture.commands.send(merge).await.unwrap();
+        let done = fixture.terminal(&operation).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        assert_eq!(done["result"]["format"], format);
+        assert_eq!(fixture.get(&path).await["format"], format);
+        previous = format;
+    }
     fixture.stop().await;
     origin.stop().await;
 }
@@ -186,9 +239,9 @@ async fn refresh_replays_before_busy_and_success_waits_for_real_runtime_publicat
     assert!(
         fixture
             .state
+            .published
+            .load()
             .config
-            .read()
-            .await
             .nodes
             .iter()
             .any(|node| node.name == "old")
@@ -202,9 +255,9 @@ async fn refresh_replays_before_busy_and_success_waits_for_real_runtime_publicat
     assert!(
         fixture
             .state
+            .published
+            .load()
             .config
-            .read()
-            .await
             .nodes
             .iter()
             .any(|node| node.name == "new")
@@ -253,9 +306,9 @@ async fn failed_fetch_and_failed_merge_preserve_previously_accepted_nodes() {
     assert!(
         fixture
             .state
+            .published
+            .load()
             .config
-            .read()
-            .await
             .nodes
             .iter()
             .any(|node| node.name == "old" && node.subscription_id == Some(subscription.id))
@@ -264,6 +317,7 @@ async fn failed_fetch_and_failed_merge_preserve_previously_accepted_nodes() {
         .get(&format!("/api/v1/providers/{}", subscription.id))
         .await;
     assert_eq!(provider["updated_at"], after_fetch["updated_at"]);
+    assert_eq!(provider["format"], "uri");
     assert_eq!(provider["last_error"]["code"], "publication_rejected");
     assert_eq!(
         provider["last_error"]["details"],
@@ -292,6 +346,7 @@ async fn cache_load_is_stale_until_ack_and_startup_or_periodic_fetch_shares_api_
         .get(&format!("/api/v1/providers/{}", subscription.id))
         .await;
     assert_eq!(cached["status"], "stale");
+    assert_eq!(cached["format"], "uri");
     assert_eq!(cached["node_count"], 1);
     assert!(cached["updated_at"].is_string());
     assert_eq!(
@@ -351,7 +406,7 @@ async fn removed_provider_late_fetch_is_rejected_and_retained_replay_remains_ava
         .await
         .unwrap();
     let socket = origin.next().await;
-    let mut replacement = fixture.state.config.read().await.as_ref().clone();
+    let mut replacement = fixture.state.published.load().config.as_ref().clone();
     replacement.subscriptions.clear();
     fixture.reload(replacement).await;
     respond(socket, NEW).await;
@@ -360,9 +415,9 @@ async fn removed_provider_late_fetch_is_rejected_and_retained_replay_remains_ava
     assert!(
         fixture
             .state
+            .published
+            .load()
             .config
-            .read()
-            .await
             .nodes
             .iter()
             .all(|node| node.subscription_id != Some(subscription.id))
@@ -413,9 +468,14 @@ async fn failed_initial_fetch_is_error_without_fabricated_success_time() {
         .get(&format!("/api/v1/providers/{}", subscription.id))
         .await;
     assert_eq!(provider["status"], "error");
+    assert_eq!(provider.get("format"), Some(&Value::Null));
     assert_eq!(provider["node_count"], 0);
     assert!(provider["updated_at"].is_null());
     assert_eq!(provider["last_error"]["code"], "fetch_failed");
+    assert_eq!(
+        provider["last_error"]["details"],
+        json!({"stage": "parse_failed", "node": null, "group_id": null})
+    );
     fixture.stop().await;
     origin.stop().await;
 }
@@ -435,7 +495,7 @@ async fn same_uuid_replacement_cannot_publish_old_fetch_or_borrow_new_authorizat
         .await
         .unwrap();
     let socket = origin.next().await;
-    let mut replacement = fixture.state.config.read().await.as_ref().clone();
+    let mut replacement = fixture.state.published.load().config.as_ref().clone();
     replacement.subscriptions[0].url = replacement_origin.subscription().url;
     fixture.reload(replacement).await;
     respond(socket, NEW).await;
@@ -444,9 +504,9 @@ async fn same_uuid_replacement_cannot_publish_old_fetch_or_borrow_new_authorizat
     assert!(
         fixture
             .state
+            .published
+            .load()
             .config
-            .read()
-            .await
             .nodes
             .iter()
             .all(|node| node.name != "new")
@@ -461,9 +521,9 @@ async fn same_uuid_replacement_cannot_publish_old_fetch_or_borrow_new_authorizat
         loop {
             if fixture
                 .state
+                .published
+                .load()
                 .config
-                .read()
-                .await
                 .nodes
                 .iter()
                 .any(|node| node.name == "replacement")
@@ -509,7 +569,7 @@ async fn provider_snapshot_is_immutable_and_unknown_cursor_is_expired() {
         (format!("{snapshot}:1"), 1, StatusCode::BAD_REQUEST),
         (format!("{snapshot}:4"), 1, StatusCode::GONE),
     ] {
-        let mut url = reqwest::Url::parse(&fixture.url("/api/v1/providers")).unwrap();
+        let mut url = url::Url::parse(&fixture.url("/api/v1/providers")).unwrap();
         url.query_pairs_mut()
             .extend_pairs([("limit", limit.to_string()), ("cursor", cursor)]);
         let response = fixture.client.get(url).send().await.unwrap();
@@ -530,9 +590,12 @@ async fn provider_snapshot_is_immutable_and_unknown_cursor_is_expired() {
         resumed["providers"],
         json!(&all["providers"].as_array().unwrap()[2..])
     );
-    let mut changed = fixture.state.config.read().await.as_ref().clone();
+    let mut changed = fixture.state.published.load().config.as_ref().clone();
     changed.subscriptions.clear();
-    *fixture.state.config.write().await = Arc::new(changed);
+    fixture
+        .state
+        .published
+        .update_for_test(|g| g.config = Arc::new(changed));
     let mut rest = Vec::new();
     let mut next = cursor.to_owned();
     loop {
@@ -602,7 +665,7 @@ fn provider_debug_omits_full_url() {
         ),
         ..Default::default()
     };
-    let row = Provider::observed(&subscription, ProviderLoad::default(), 0);
+    let row = Provider::observed(&subscription, ProviderLoad::default(), 0, |_| None);
     assert_eq!(row.url_redacted.as_deref(), Some(subscription.url.as_str()));
     assert!(!format!("{row:?}").contains("url-sentinel"));
 }
@@ -667,11 +730,94 @@ fn provider_rows_report_the_download_route_like_geodata() {
     );
 }
 
+/// A provider whose last fetch failed as `fetch`.
+fn failed_fetch(config: &Config, fetch: Option<FetchFailure>) -> Value {
+    let subscription = Subscription {
+        name: "p".into(),
+        url: "https://example.test/sub".into(),
+        ..Default::default()
+    };
+    let load = ProviderLoad {
+        error: Some("fetch_failed"),
+        fetch,
+        ..Default::default()
+    };
+    let group_id = |name: &str| (name == "proxy").then(|| "group-proxy".to_owned());
+    serde_json::to_value(
+        Provider::observed(&subscription, load, 0, group_id).mask_listener_secrets(config, None),
+    )
+    .unwrap()
+}
+
+#[test]
+fn a_failed_fetch_names_its_stage_node_and_group_without_changing_the_code() {
+    let config = Config::default();
+    let through = |node: &str, group: Option<&str>| FetchFailure {
+        stage: "connection_failed",
+        via: Some(Via {
+            node: node.into(),
+            group: group.map(str::to_owned),
+        }),
+    };
+    let row = failed_fetch(&config, Some(through("hk-1", Some("proxy"))));
+    assert_eq!(row["last_error"]["code"], "fetch_failed");
+    assert_eq!(
+        row["last_error"]["details"],
+        json!({"stage": "connection_failed", "node": "hk-1", "group_id": "group-proxy"})
+    );
+    // A group the catalog does not know, and a node chosen without a group.
+    for group in [Some("gone"), None] {
+        let row = failed_fetch(&config, Some(through("hk-1", group)));
+        assert_eq!(
+            row["last_error"]["details"],
+            json!({"stage": "connection_failed", "node": "hk-1", "group_id": null})
+        );
+    }
+    let direct = FetchFailure {
+        stage: "download_timeout",
+        via: None,
+    };
+    assert_eq!(
+        failed_fetch(&config, Some(direct))["last_error"]["details"],
+        json!({"stage": "download_timeout", "node": null, "group_id": null})
+    );
+    let parse = FetchFailure {
+        stage: "parse_failed",
+        via: None,
+    };
+    assert_eq!(
+        failed_fetch(&config, Some(parse))["last_error"]["details"]["stage"],
+        "parse_failed"
+    );
+    // A failure that names no stage reports none.
+    assert_eq!(
+        failed_fetch(&config, None)["last_error"]["details"],
+        Value::Null
+    );
+}
+
+#[test]
+fn a_failed_fetch_masks_listener_values_in_the_node_name() {
+    let mut config = Config::default();
+    config.experimental.native_api.secret = "native-listener-token".into();
+    let fetch = FetchFailure {
+        stage: "connection_failed",
+        via: Some(Via {
+            node: "node-native-listener-token".into(),
+            group: None,
+        }),
+    };
+    let row = failed_fetch(&config, Some(fetch));
+    assert_eq!(row["last_error"]["details"]["node"], "node-<redacted>");
+    assert!(!row.to_string().contains("native-listener-token"));
+}
+
 #[tokio::test]
 async fn refresh_results_keep_full_urls_except_listener_values() {
     let mut origin = Origin::new().await;
     let mut subscription = origin.subscription();
     subscription.name.push_str("-provider-admin-token");
+    subscription.user_agent = Some("client/provider-admin-token".into());
     let mut config = Config::default();
     config.experimental.clash_api.secret = "private-query".into();
     config.subscriptions.push(subscription.clone());
@@ -685,6 +831,7 @@ async fn refresh_results_keep_full_urls_except_listener_values() {
         .await;
     assert_eq!(before["url_redacted"], expected_url);
     assert_eq!(before["name"], expected_name);
+    assert_eq!(before["user_agent"], "client/<redacted>");
     let accepted: Value = fixture
         .refresh(subscription.id, "masked-refresh")
         .await
@@ -698,6 +845,7 @@ async fn refresh_results_keep_full_urls_except_listener_values() {
     assert_eq!(terminal["result"]["id"], subscription.id.to_string());
     assert_eq!(terminal["result"]["url_redacted"], expected_url);
     assert_eq!(terminal["result"]["name"], expected_name);
+    assert_eq!(terminal["result"]["user_agent"], "client/<redacted>");
     fixture.stop().await;
     origin.stop().await;
 }
@@ -709,9 +857,11 @@ async fn refresh_without_subscription_owner_is_unsupported_not_retryable() {
         url: "http://127.0.0.1:9/provider".into(),
         ..Default::default()
     };
-    Arc::make_mut(&mut *state.config.write().await)
-        .subscriptions
-        .push(subscription.clone());
+    state.published.update_for_test(|g| {
+        Arc::make_mut(&mut g.config)
+            .subscriptions
+            .push(subscription.clone())
+    });
     let request = Request::post(format!("/api/v1/providers/{}/refresh", subscription.id))
         .body(axum::body::Body::empty())
         .unwrap();
@@ -750,6 +900,7 @@ async fn degraded_refresh_reports_userspace_commit_without_a_kernel_generation()
         instance: state.instance_id.clone(),
         display_name: "provider".into(),
         display_url: "https://example.test/sub".into(),
+        display_user_agent: None,
         display_download: None,
     });
     operation.accept();
@@ -838,11 +989,12 @@ async fn refresh_publishes_configured_xhttp_transport_in_node_catalog() {
 fn retained_bytes_charge_the_owned_route_and_error_json() {
     let bare = Provider::inline(0);
     let mut owned = bare.clone();
+    owned.user_agent = Some("u".repeat(80));
     owned.download = Some(json!({"route": "group", "group_id": "g".repeat(64)}));
     owned.last_error = Some(ProviderError {
         code: "rejected",
         message: "rejected",
         details: Some(json!({"diagnostic_code": "d".repeat(100)})),
     });
-    assert!(owned.retained_bytes() >= bare.retained_bytes() + 64 + 100);
+    assert!(owned.retained_bytes() >= bare.retained_bytes() + 80 + 64 + 100);
 }

@@ -1,18 +1,22 @@
 //! SOCKS5 (RFC 1928) with no-auth and user/pass (RFC 1929) authentication.
 
+use crate::proxy::{PacketSend, PacketSlots, RecvUdpFuture, SendUdpFuture};
 use async_trait::async_trait;
 use honk_config::node::Node;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+#[cfg(test)]
+use std::sync::atomic::AtomicBool;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 use tracing::debug;
 
+mod datagram;
 use super::{
-    MultiTargetTransport, PacketOutbound, PacketTransport, PreparedUdpTransport, ProbeableOutbound,
-    ProxyStream, SharedSourceOutbound, TcpOutbound,
+    AsyncReadWrite, AtomicDatagrams, MultiTargetTransport, PacketOutbound, PacketTransport,
+    PreparedUdpTransport, ProbeableOutbound, ProxyStream, SharedSourceOutbound, TcpOutbound,
+    TunnelDialOptions,
 };
 
 const SOCKS5_VERSION: u8 = 0x05;
@@ -59,8 +63,8 @@ impl Socks5Handler {
     }
 
     /// Perform full SOCKS5 handshake.
-    async fn handshake(
-        stream: &mut TcpStream,
+    async fn handshake<S: AsyncRead + AsyncWrite + Unpin + ?Sized>(
+        stream: &mut S,
         target: SocketAddr,
         target_domain: Option<&str>,
         username: Option<&str>,
@@ -73,6 +77,9 @@ impl Socks5Handler {
                 &[SOCKS5_VERSION, 1, METHOD_NO_AUTH]
             };
             stream.write_all(greeting).await?;
+            // A tunneled carrier may buffer writes until flushed; a TCP
+            // flush is a no-op.
+            stream.flush().await?;
 
             // Read: VER(1) | METHOD(1)
             let mut response = [0u8; 2];
@@ -92,6 +99,7 @@ impl Socks5Handler {
                     // Send: VER(1) | ULEN(1) | UNAME(ULEN) | PLEN(1) | PASSWD(PLEN)
                     let auth_req = Self::username_password_auth_request(user, pass)?;
                     stream.write_all(&auth_req).await?;
+                    stream.flush().await?;
 
                     // Read: VER(1) | STATUS(1)
                     let mut auth_resp = [0u8; 2];
@@ -154,10 +162,7 @@ impl Socks5Handler {
                 target
             );
 
-            stream.write_all(&request).await?;
-            crate::runtime::flow_observation::milestone(
-                crate::runtime::flow_observation::Milestone::TargetRequestSent,
-            );
+            super::transport::write_request(&mut *stream, &request).await?;
 
             // Reply: VER | REP | RSV | ATYP | BND.ADDR | BND.PORT
             let mut reply_header = [0u8; 4];
@@ -384,7 +389,9 @@ impl Socks5Handler {
         } else {
             "[::]:0".parse().expect("hardcoded IPv6 bind address")
         };
-        let udp_socket = crate::util::udp_marked_bind(bind_addr).await?;
+        let udp_socket = tokio::net::UdpSocket::from_std(
+            crate::util::udp_bind_for_peer(bind_addr, relay_addr).await?,
+        )?;
         debug!("SOCKS5 UDP: bound to {}", udp_socket.local_addr()?);
 
         Ok((udp_socket, relay_addr, control))
@@ -403,10 +410,11 @@ impl Socks5Handler {
         socket.connect(relay_addr).await?;
         Ok(Socks5UdpTransport {
             socket,
-            control: tokio::sync::Mutex::new(control),
-            recv_buf: tokio::sync::Mutex::new(vec![0u8; u16::MAX as usize]),
+            control,
+            recv_buf: Default::default(),
             target_addr: target,
             target_domain: target_domain.map(Box::from),
+            reply_ports: Default::default(),
         })
     }
 }
@@ -422,13 +430,14 @@ enum WireSource<'a> {
 #[derive(Debug)]
 struct Socks5UdpTransport {
     socket: UdpSocket,
-    control: tokio::sync::Mutex<TcpStream>,
-    /// Reused connected-UDP receive scratch; never reallocated per packet.
-    recv_buf: tokio::sync::Mutex<Vec<u8>>,
+    control: TcpStream,
+    // Only legacy concurrent receivers share storage. A source driver owns its wire slots.
+    recv_buf: tokio::sync::Mutex<Option<Box<[u8]>>>,
     /// Default destination of `send_packet`, and the only name a domain
     /// source may project to.
     target_addr: SocketAddr,
     target_domain: Option<Box<str>>,
+    reply_ports: super::addr::ReplyPorts,
 }
 
 impl Socks5UdpTransport {
@@ -497,57 +506,44 @@ impl Socks5UdpTransport {
         Ok(Some((source, payload_start)))
     }
 
-    /// One datagram: the request header is written straight into the outgoing
-    /// packet, which is the only per-packet allocation.
-    async fn send(
-        &self,
-        target: SocketAddr,
-        domain: Option<&str>,
-        data: &[u8],
-        admitted: Option<&AtomicBool>,
-    ) -> io::Result<()> {
-        let header_len = match (domain, target) {
-            (Some(domain), _) => 7 + domain.len(),
-            (None, SocketAddr::V4(_)) => 10,
-            (None, SocketAddr::V6(_)) => 22,
+    fn decode(&self, wire: &[u8]) -> io::Result<Option<(std::ops::Range<usize>, SocketAddr)>> {
+        let Some((source, start)) = Self::parse_packet(wire)? else {
+            return Ok(None);
         };
-        let mut packet = Vec::with_capacity(header_len + data.len());
-        packet.extend_from_slice(&[0x00, 0x00, 0x00]); // RSV, FRAG
-        match (domain, target) {
-            (Some(domain), _) => {
-                let domain_len = u8::try_from(domain.len()).map_err(|_| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "SOCKS5 UDP domain exceeds 255 bytes",
-                    )
-                })?;
-                packet.extend_from_slice(&[ATYP_DOMAIN, domain_len]);
-                packet.extend_from_slice(domain.as_bytes());
+        let peer = match source {
+            WireSource::Addr(peer) => SocketAddr::new(peer.ip().to_canonical(), peer.port()),
+            WireSource::Domain(domain, port) => {
+                let Some(peer) = self.reply_ports.bind(self.target_domain.as_deref()).peer(
+                    self.target_addr,
+                    domain,
+                    port,
+                ) else {
+                    return Ok(None);
+                };
+                peer
             }
-            (None, SocketAddr::V4(v4)) => {
-                packet.push(ATYP_IPV4);
-                packet.extend_from_slice(&v4.ip().octets());
-            }
-            (None, SocketAddr::V6(v6)) => {
-                packet.push(ATYP_IPV6);
-                packet.extend_from_slice(&v6.ip().octets());
-            }
-        }
-        packet.extend_from_slice(&target.port().to_be_bytes());
-        packet.extend_from_slice(data);
-        self.socket
-            .send(&packet)
-            .await
-            .map_err(super::send_size_refusal)?;
-        if let Some(admitted) = admitted {
-            admitted.store(true, Ordering::Release);
-        }
-        Ok(())
+        };
+        Ok(Some((start..wire.len(), peer)))
     }
 }
 
-#[async_trait]
 impl PacketTransport for Socks5UdpTransport {
+    fn multi_target(&self) -> Option<&dyn crate::proxy::MultiTargetTransport> {
+        Some(self)
+    }
+    fn max_payload_size(&self) -> u16 {
+        let header = self
+            .target_domain
+            .as_ref()
+            .map_or(if self.target_addr.is_ipv4() { 10 } else { 22 }, |name| {
+                7 + name.len()
+            });
+        65_507 - header as u16
+    }
+
+    fn receive_backlog(&self) -> bool {
+        super::datagram::backlog(&self.socket)
+    }
     fn relay_addr(&self) -> SocketAddr {
         self.target_addr
     }
@@ -559,74 +555,37 @@ impl PacketTransport for Socks5UdpTransport {
         true
     }
 
-    async fn send_packet(&self, data: &[u8]) -> io::Result<()> {
-        self.send(self.target_addr, self.target_domain.as_deref(), data, None)
-            .await
+    fn start_send<'a>(&'a self, send: PacketSend<'a>) -> SendUdpFuture<'a> {
+        if send.current.is_some() && send.destination.is_none() {
+            return SendUdpFuture::Rejected(crate::proxy::PacketRejection::Policy);
+        }
+        let (target, domain) = send.target(self.target_addr, self.target_domain.as_deref());
+        SendUdpFuture::Atomic(self, target, domain, send)
     }
 
-    async fn recv_packet(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
-        let mut control = self.control.lock().await;
-        let mut packet = self.recv_buf.lock().await;
-        let mut control_probe = [0u8; 1];
-
-        loop {
-            tokio::select! {
-                received = self.socket.recv(&mut packet) => {
-                    let n = received?;
-                    let Some((source, payload_start)) = Self::parse_packet(&packet[..n])? else {
-                        continue;
-                    };
-                    let peer = match source {
-                        WireSource::Addr(peer) => {
-                            SocketAddr::new(peer.ip().to_canonical(), peer.port())
-                        }
-                        WireSource::Domain(domain, port) => {
-                            let Some(peer) = super::addr::dialed_domain_peer(
-                                self.target_domain.as_deref(),
-                                self.target_addr,
-                                domain,
-                                port,
-                            ) else {
-                                continue;
-                            };
-                            peer
-                        }
-                    };
-                    let payload = &packet[payload_start..n];
-                    if payload.len() > buf.len() {
-                        return Err(Self::invalid_packet("SOCKS5 UDP: payload exceeds receive buffer"));
-                    }
-                    buf[..payload.len()].copy_from_slice(payload);
-                    return Ok((payload.len(), peer));
-                }
-                control_result = control.read(&mut control_probe) => {
-                    match control_result? {
-                        0 => return Err(io::Error::new(
-                            io::ErrorKind::ConnectionAborted,
-                            "SOCKS5 UDP control connection closed",
-                        )),
-                        _ => return Err(Self::invalid_packet(
-                            "SOCKS5 UDP control connection sent unexpected data",
-                        )),
-                    }
-                }
-            }
-        }
+    fn receive<'a>(&'a self, slots: PacketSlots<'a>) -> RecvUdpFuture<'a> {
+        super::datagram::receive_packets(
+            &self.socket,
+            &self.recv_buf,
+            slots,
+            |cx| self.check_control(cx),
+            |wire| self.decode(wire),
+            || {
+                Err(Self::invalid_packet(
+                    "SOCKS5 UDP: payload exceeds receive buffer",
+                ))
+            },
+        )
     }
 }
 
-#[async_trait]
 impl MultiTargetTransport for Socks5UdpTransport {
-    async fn send_to(
-        &self,
-        target: SocketAddr,
-        domain: Option<&str>,
-        data: &[u8],
-        _confirmed: bool,
-        admitted: Option<&AtomicBool>,
-    ) -> io::Result<()> {
-        let domain = crate::proxy::addr::dialed_name(self.target_domain.as_deref(), domain);
-        self.send(target, domain, data, admitted).await
+    fn enable_dialed_domain_reply_ports(&self) {
+        self.reply_ports.enable();
+    }
+
+    fn atomic_datagrams(&self) -> Option<&dyn AtomicDatagrams> {
+        Some(self)
     }
 
     fn carrier_addr(&self) -> Option<SocketAddr> {
@@ -636,6 +595,10 @@ impl MultiTargetTransport for Socks5UdpTransport {
 
 #[async_trait]
 impl TcpOutbound for Socks5Handler {
+    fn confirms_target_on_open(&self) -> bool {
+        true
+    }
+
     async fn dial(
         &self,
         node: &Node,
@@ -645,7 +608,7 @@ impl TcpOutbound for Socks5Handler {
     ) -> anyhow::Result<ProxyStream> {
         let addr = format!("{}:{}", node.host(), node.port);
         debug!("SOCKS5: connecting to {} for target {}", addr, target);
-        let stream = crate::util::connect_outbound(&addr, connect_timeout).await?;
+        let stream = crate::util::connect_proxy(&addr, connect_timeout).await?;
         self.dial_with_tcp(node, target, target_domain, stream, connect_timeout)
             .await
     }
@@ -670,11 +633,27 @@ impl TcpOutbound for Socks5Handler {
             config.password.as_deref(),
         )
         .await?;
-        Ok(ProxyStream {
-            stream: Box::new(stream),
-            target_addr: target,
-            target_domain: target_domain.map(|s| s.to_string()),
-        })
+        Ok(ProxyStream::new(Box::new(stream), target, target_domain))
+    }
+
+    async fn dial_over(
+        &self,
+        runtime: Arc<crate::runtime::NodeRuntime>,
+        mut carrier: Box<dyn AsyncReadWrite>,
+        target: SocketAddr,
+        target_domain: Option<&str>,
+        _options: TunnelDialOptions,
+    ) -> anyhow::Result<ProxyStream> {
+        let config = runtime.node.socks5().unwrap();
+        Self::handshake(
+            &mut carrier,
+            target,
+            target_domain,
+            config.username.as_deref(),
+            config.password.as_deref(),
+        )
+        .await?;
+        Ok(ProxyStream::new(carrier, target, target_domain))
     }
 }
 
@@ -687,6 +666,7 @@ impl SharedSourceOutbound for Socks5Handler {
         target_domain: Option<&str>,
         connect_timeout: std::time::Duration,
         speculative: bool,
+        _context: crate::proxy::SharedSourceContext,
     ) -> anyhow::Result<PreparedUdpTransport<dyn MultiTargetTransport>> {
         let _ = speculative;
         // Publishes no node state, so a losing preparation just drops the

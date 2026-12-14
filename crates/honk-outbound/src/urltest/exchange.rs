@@ -42,8 +42,6 @@ async fn h2_round(
     sender: &mut h2::client::SendRequest<bytes::Bytes>,
     request: &http::Request<()>,
     method: http::Method,
-    reporter: &Option<ScoreReporter>,
-    first_response: bool,
 ) -> Result<(ProbeMeasurement, http::StatusCode), RoundError> {
     std::future::poll_fn(|context| sender.poll_ready(context))
         .await
@@ -53,24 +51,10 @@ async fn h2_round(
     let (response, _) = sender
         .send_request(outgoing, true)
         .map_err(|error| h2_round_error(error, "HTTP/2 request send failed"))?;
-    let uri_bytes = request
-        .uri()
-        .authority()
-        .map_or(0, |authority| authority.as_str().len())
-        .saturating_add(
-            request
-                .uri()
-                .path_and_query()
-                .map_or(1, |target| target.as_str().len()),
-        );
-    reporter_tx(reporter, method.as_str().len().saturating_add(uri_bytes));
     let response = response
         .await
         .map_err(|error| h2_round_error(error, "HTTP/2 response failed"))?;
-    if first_response {
-        reporter_first_response(reporter);
-    }
-    reporter_rx(reporter, 1);
+
     Ok((
         ProbeMeasurement {
             latency: start.elapsed(),
@@ -85,7 +69,7 @@ async fn h2_round(
 pub(super) async fn exchange_http2<S>(
     stream: S,
     request: &http::Request<()>,
-    reporter: &Option<ScoreReporter>,
+    qualified: Option<&mut Option<Duration>>,
     timeout: Duration,
     cold: bool,
 ) -> anyhow::Result<ProbeMeasurement>
@@ -108,32 +92,24 @@ where
         let warm = if cold {
             None
         } else {
-            let (warm, status) = tokio::time::timeout(
-                timeout,
-                h2_round(&mut sender, request, http::Method::HEAD, reporter, true),
-            )
-            .await
-            .map_err(|_| phase_timeout("HTTP probe warm-up request timed out"))?
-            .map_err(RoundError::into_error)?;
+            let (warm, status) =
+                tokio::time::timeout(timeout, h2_round(&mut sender, request, http::Method::HEAD))
+                    .await
+                    .map_err(|_| phase_timeout("HTTP probe warm-up request timed out"))?
+                    .map_err(RoundError::into_error)?;
             validate_status_code(status)?;
             Some(warm)
         };
         match tokio::time::timeout(
             timeout,
-            h2_round(
-                &mut sender,
-                request,
-                request.method().clone(),
-                reporter,
-                false,
-            ),
+            h2_round(&mut sender, request, request.method().clone()),
         )
         .await
         {
             Ok(Ok((measured, status))) => {
                 validate_status_code(status)?;
-                if let Some(reporter) = reporter {
-                    reporter.probe_latency(measured.latency);
+                if let Some(sample) = qualified {
+                    *sample = Some(measured.latency);
                 }
                 Ok(measured)
             }
@@ -168,8 +144,6 @@ pub(super) const MAX_HTTP_RESPONSE_HEAD: usize = 16 * 1024;
 
 async fn read_response_head<S>(
     stream: &mut S,
-    reporter: &Option<ScoreReporter>,
-    first_response: bool,
     response_started: &mut bool,
 ) -> Result<http::StatusCode, RoundError>
 where
@@ -183,7 +157,7 @@ where
                 "HTTP response heads exceed {MAX_HTTP_RESPONSE_HEAD} bytes"
             )));
         }
-        let first_bytes = !*response_started;
+
         let (consumed, complete) = {
             let available = match stream.fill_buf().await {
                 Ok(available) => available,
@@ -221,10 +195,7 @@ where
         };
         stream.consume(consumed);
         total += consumed;
-        if first_response && first_bytes {
-            reporter_first_response(reporter);
-        }
-        reporter_rx(reporter, consumed);
+
         if let Some(end) = complete {
             head.truncate(end);
             let status = validate_response_head(&head).map_err(RoundError::Invalid)?;
@@ -236,14 +207,14 @@ where
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn http1_round<S>(
     stream: &mut S,
     request: &http::Request<()>,
     method: &http::Method,
     close: bool,
-    reporter: &Option<ScoreReporter>,
-    first_response: bool,
     timeout: Duration,
+    flush: bool,
 ) -> Result<(ProbeMeasurement, http::StatusCode), RoundError>
 where
     S: AsyncBufRead + AsyncWrite + Unpin,
@@ -255,9 +226,13 @@ where
         stream.write_all(wire.as_bytes()).await.map_err(|error| {
             RoundError::Transport(anyhow::Error::new(error).context("HTTP probe write failed"))
         })?;
-        reporter_tx(reporter, wire.len());
-        let status =
-            read_response_head(stream, reporter, first_response, &mut response_started).await?;
+        if flush {
+            stream.flush().await.map_err(|error| {
+                RoundError::Transport(anyhow::Error::new(error).context("HTTP probe flush failed"))
+            })?;
+        }
+
+        let status = read_response_head(stream, &mut response_started).await?;
         Ok((
             ProbeMeasurement {
                 latency: start.elapsed(),
@@ -286,9 +261,35 @@ where
 pub(super) async fn exchange_http1<S>(
     stream: &mut S,
     request: &http::Request<()>,
-    reporter: &Option<ScoreReporter>,
+    qualified: Option<&mut Option<Duration>>,
     timeout: Duration,
     cold: bool,
+) -> anyhow::Result<ProbeMeasurement>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    exchange_http1_inner(stream, request, qualified, timeout, cold, false).await
+}
+
+pub(super) async fn exchange_routed_http1<S>(
+    stream: S,
+    request: &http::Request<()>,
+    timeout: Duration,
+) -> anyhow::Result<ProbeMeasurement>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    // A proxy codec can accept the complete request while retaining ciphertext.
+    exchange_http1_inner(stream, request, None, timeout, true, true).await
+}
+
+async fn exchange_http1_inner<S>(
+    stream: S,
+    request: &http::Request<()>,
+    qualified: Option<&mut Option<Duration>>,
+    timeout: Duration,
+    cold: bool,
+    flush: bool,
 ) -> anyhow::Result<ProbeMeasurement>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -302,30 +303,19 @@ where
             request,
             &http::Method::HEAD,
             false,
-            reporter,
-            true,
             timeout,
+            flush,
         )
         .await
         .map_err(RoundError::into_error)?;
         validate_status_code(status)?;
         Some(warm)
     };
-    match http1_round(
-        &mut stream,
-        request,
-        request.method(),
-        true,
-        reporter,
-        false,
-        timeout,
-    )
-    .await
-    {
+    match http1_round(&mut stream, request, request.method(), true, timeout, flush).await {
         Ok((measured, status)) => {
             validate_status_code(status)?;
-            if let Some(reporter) = reporter {
-                reporter.probe_latency(measured.latency);
+            if let Some(sample) = qualified {
+                *sample = Some(measured.latency);
             }
             Ok(measured)
         }

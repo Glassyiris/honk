@@ -81,7 +81,6 @@ fn parse_node_entry(
     if let Some(rest) = raw.strip_prefix("mux")
         && rest.trim_start().starts_with(['=', ':'])
     {
-        let (line, column) = text.source.location(text.span.start);
         let mut error = crate::error::DetailedConfigError::new(
             crate::error::ErrorCategory::Parse,
             "unsupported-node-mux",
@@ -89,9 +88,7 @@ fn parse_node_entry(
             crate::diagnostic::SettingPath::new("nodes").field("mux"),
             "standalone mux is unsupported; set mux on each VLESS share link",
         );
-        error.diagnostic.line = Some(line);
-        error.diagnostic.span = Some(text.span.start..text.span.end);
-        error.diagnostic.byte_column = Some(column);
+        text.source.locate(&mut error.diagnostic, text.span);
         return Err(super::ParseFailure::Detailed(error));
     }
     if text.has_error() {
@@ -113,6 +110,16 @@ fn parse_node_entry(
     } else {
         (None, value)
     };
+
+    if let Some(hops) = chain_hops(uri) {
+        let node = Node::chain(tag.map_or("", |tag| tag.raw()), hops);
+        diagnostics
+            .validate_entry_node(&node)
+            .map_err(super::ParseFailure::Detailed)?;
+        on_entry(&node, text.source.span(text.span.start, text.span.end));
+        nodes.push(node);
+        return Ok(());
+    }
 
     let Some((uri, end)) = complete_quoted_value(uri, diagnostics) else {
         return Ok(());
@@ -148,6 +155,21 @@ fn parse_node_entry(
         }
     }
     Ok(())
+}
+
+/// Split on unquoted `->`. An unquoted `://` takes precedence as a share link,
+/// so a hop name containing `://` must be quoted.
+fn chain_hops(value: Text<'_, '_>) -> Option<Vec<String>> {
+    value.find("->")?;
+    if value.find("://").is_some() {
+        return None;
+    }
+    Some(
+        value
+            .split("->")
+            .map(|hop| hop.unquote().raw().to_owned())
+            .collect(),
+    )
 }
 
 fn complete_quoted_value<'d, 'a>(
@@ -404,7 +426,6 @@ fn parse_subscription_block<'d, 'a>(
     };
     collect_subscription_fields(segment, diagnostics, &mut fields, url.is_none());
     if let (Some(route), Some(_)) = (fields.route, fields.download_detour) {
-        let (line, column) = route.source.location(route.span.start);
         let mut error = crate::error::DetailedConfigError::new(
             crate::error::ErrorCategory::Parse,
             "conflicting-subscription-route",
@@ -416,9 +437,7 @@ fn parse_subscription_block<'d, 'a>(
         );
         error.diagnostic.value =
             crate::diagnostic::SafeValue::Fields(vec!["route", "download_detour"]);
-        error.diagnostic.line = Some(line);
-        error.diagnostic.span = Some(route.span.start..route.span.end);
-        error.diagnostic.byte_column = Some(column);
+        route.source.locate(&mut error.diagnostic, route.span);
         return Err(super::ParseFailure::Detailed(error));
     }
     if let Some(url) = fields.url {

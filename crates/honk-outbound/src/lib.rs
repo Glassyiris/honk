@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 //! Outbound connection management — proxy handlers, alive tracking, group selection.
 //!
 //! ## Modules
@@ -10,23 +12,26 @@ mod address_race;
 pub mod alive;
 pub mod bootstrap;
 pub mod descriptor;
+pub mod fault;
 pub mod group;
 pub mod proxy;
 pub mod quic;
-pub use quic::boring as quic_boring;
 pub mod reality;
 pub mod runtime;
 pub(crate) mod session;
 mod shared_error;
+#[cfg(test)]
+mod test_support;
 pub mod tls;
 pub mod transport_quality;
 pub mod urltest;
 pub mod util;
 
+pub use fault::{AmbiguousKind, FaultOrigin, FaultPhase, HealthEffect, LocalRefusal};
 pub use proxy::{
     AsyncReadWrite, PacketOutbound, PacketTransport, PreparedUdpTransport, ProbeableOutbound,
-    ProtocolEntry, ProxyRegistry, ProxyStream, TcpOutbound, WarmOutcome, WarmRequirement,
-    WarmableOutbound,
+    ProtocolEntry, ProxyRegistry, ProxyStream, RegisteredProtocol, TcpOutbound, WarmOutcome,
+    WarmRequirement, WarmableOutbound,
 };
 pub use shared_error::SharedError;
 pub use util::{connect_marked, connect_marked_addr, connect_outbound, udp_marked_bind};

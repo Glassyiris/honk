@@ -3,7 +3,13 @@
 resolver = "2"
 members = [
     "crates/honk-config",
+    "crates/honk-matcher",
+    "crates/honk-dns",
     "crates/honk-ebpf-common",
+    "crates/honk-netstack",
+    "crates/honk-io",
+    "crates/honk-datapath",
+    "crates/honk-xsk",
     "crates/honk-nfqueue",
     "crates/honk-outbound",
     "crates/honk-core",
@@ -21,7 +27,13 @@ authors = ["glassyiris <honk@catmint.cc> and honk contributors"]
 [workspace.dependencies]
 # Internal
 honk-config = { path = "crates/honk-config" }
+honk-matcher = { path = "crates/honk-matcher" }
+honk-dns = { path = "crates/honk-dns" }
 honk-ebpf-common = { path = "crates/honk-ebpf-common" }
+honk-netstack = { path = "crates/honk-netstack" }
+honk-io = { path = "crates/honk-io" }
+honk-datapath = { path = "crates/honk-datapath" }
+honk-xsk = { path = "crates/honk-xsk" }
 honk-nfqueue = { path = "crates/honk-nfqueue" }
 honk-outbound = { path = "crates/honk-outbound" }
 
@@ -64,11 +76,11 @@ hyper-util = { version = "0.1", features = [
 ] }
 
 # eBPF / Aya
-aya = "0.14"
-aya-obj = "0.3"
-aya-log = "0.3"
-aya-ebpf = "0.2"
-aya-ebpf-bindings = "0.2"
+aya = "0.16"
+aya-obj = "0.6"
+aya-log = "0.4"
+aya-ebpf = "0.3"
+aya-ebpf-bindings = "0.3"
 network-types = "0.2"
 
 # CLI
@@ -102,10 +114,7 @@ subtle = "2.6.1"
 
 # Networking
 socket2 = { version = "0.6", features = ["all"] }
-quinn = "0.11"
-quinn-proto = "0.11"
-h3 = "0.0.8"
-h3-quinn = "0.0.10"
+quiche = { git = "https://github.com/Glassyiris/quiche", rev = "d5434960371af57b5494ff1719211f4c96acf2cf", default-features = false, features = ["boringssl-boring-crate"] }
 tokio-tungstenite = { version = "0.30", default-features = false, features = [
     "connect",
 ] }
@@ -115,7 +124,7 @@ percent-encoding = "2"
 aho-corasick = "1"
 
 # Persistence (state database)
-rusqlite = { version = "0.40", features = ["bundled", "blob"] }
+rusqlite = { version = "0.43", features = ["bundled", "blob"] }
 
 # Misc
 chrono = { version = "0.4", features = ["serde"] }
@@ -130,10 +139,11 @@ libc = "0.2"
 parking_lot = "0.13"
 dashmap = "6"
 libsystemd = "0.7"
-nix = { version = "0.31", features = [
+nix = { version = "0.32", features = [
     "time",
     "fs",
     "net",
+    "poll",
     "sched",
     "mount",
     "resource",
@@ -146,6 +156,17 @@ flate2 = "1.1"
 # Dev/test utilities
 tempfile = "3"
 rcgen = "0.14"
+criterion = { version = "0.8", features = ["html_reports"] }
+smoltcp = { version = "=0.14.0", default-features = false, features = [
+    "std",
+    "proto-ipv4",
+    "proto-ipv6",
+    "medium-ip",
+    "socket-tcp",
+    "socket-tcp-cubic",
+    "socket-udp",
+] }
+stats_alloc = "0.1.10"
 
 [profile.release]
 opt-level = "s"
@@ -180,8 +201,23 @@ strip = true
 [patch.crates-io]
 # honk rprx fork: preset X25519 keyshare + ClientHello fixup hooks (REALITY)
 boring-sys = { git = "https://github.com/Glassyiris/boring-sys", rev = "3beb573b65ecaa69b7eefe3c2fecd074b97facd2" }
-# honk fork (branch `honk-0.11` = upstream 0.11.x + patches, auto-merged): bound receive fragmentation, expose delivery and flow-control state,
-# allow runtime flow-control window tuning, auto-tune the connection receive window, report per-packet events to congestion controllers,
-# let a controller pace by rate, and provide BBRv3 (Glassyiris/quinn#12).
-quinn = { git = "https://github.com/Glassyiris/quinn", rev = "11f1de84c28305a3c98ace6d681c35219a8d1e6c" }
-quinn-proto = { git = "https://github.com/Glassyiris/quinn", rev = "11f1de84c28305a3c98ace6d681c35219a8d1e6c" }
+
+# Packet-processing crates use O3, honk-core uses O2, and other crates keep workspace Os.
+# Cargo 1.100.0 needs explicit symbol stripping on the honk-core package override.
+[profile.release.package.honk-netstack]
+opt-level = 3
+[profile.release.package.honk-io]
+opt-level = 3
+[profile.release.package.honk-xsk]
+opt-level = 3
+[profile.release.package.honk-datapath]
+opt-level = 3
+[profile.release.package.quiche]
+opt-level = 3
+[profile.release.package.honk-matcher]
+opt-level = 2
+[profile.release.package.honk-dns]
+opt-level = 2
+[profile.release.package.honk-core]
+opt-level = 2
+strip = "symbols"

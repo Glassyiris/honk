@@ -97,7 +97,7 @@ fn trojan_pool_ready_streams(node: &Node) -> bool {
     matches!(node.transport().unwrap().transport.as_str(), "" | "tcp")
 }
 
-static DESCRIPTORS: &[ProtocolDescriptor] = &[
+static DESCRIPTORS: [ProtocolDescriptor; PROTOCOL_COUNT] = [
     ProtocolDescriptor {
         protocol: NodeProtocol::SS,
         supports_udp: always,
@@ -118,7 +118,7 @@ static DESCRIPTORS: &[ProtocolDescriptor] = &[
     },
     ProtocolDescriptor {
         protocol: NodeProtocol::VMess,
-        supports_udp: never,
+        supports_udp: |node| node.vmess().unwrap().udp_enabled(),
         pool_ready_streams: never,
         pool_bare_tcp: stream_pool_bare_tcp,
         supports_warm: stream_supports_warm,
@@ -189,6 +189,17 @@ static DESCRIPTORS: &[ProtocolDescriptor] = &[
         generation_runtime: GenerationRuntime::AnyTls,
         share_link_schemes: &["anytls"],
     },
+    // The tunnel is shared per control plane and UDP-only: a pooled bare TCP is meaningless, and
+    // the runtime slot only caches/holds the plane registry's tunnel. Warming completes the handshake.
+    ProtocolDescriptor {
+        protocol: NodeProtocol::WireGuard,
+        supports_udp: network_allows_udp,
+        pool_ready_streams: never,
+        pool_bare_tcp: never,
+        supports_warm: pooled_supports_warm,
+        generation_runtime: GenerationRuntime::WireGuard,
+        share_link_schemes: &["wireguard", "wg"],
+    },
     // Each direct flow owns a socket carrying its own rule or global mark; a
     // pooled socket would hand one flow another flow's mark.
     ProtocolDescriptor {
@@ -209,7 +220,98 @@ static DESCRIPTORS: &[ProtocolDescriptor] = &[
         generation_runtime: GenerationRuntime::None,
         share_link_schemes: &[],
     },
+    // Reusable sessions belong to the physical hops. UDP capability comes
+    // from the captured exit rather than the chain declaration.
+    ProtocolDescriptor {
+        protocol: NodeProtocol::Chain,
+        supports_udp: never,
+        pool_ready_streams: never,
+        pool_bare_tcp: never,
+        supports_warm: no_warm,
+        generation_runtime: GenerationRuntime::None,
+        share_link_schemes: &[],
+    },
 ];
+
+/// How a node's UDP leaves: over its own protocol, or tunneled by `exit`,
+/// the last hop of a configured chain or a multi-hop route, over the stream
+/// the hops before it opened.
+#[derive(Clone, Copy, Debug)]
+pub enum UdpPath<'a> {
+    Own(&'a Node),
+    Tunneled { exit: &'a Node },
+}
+
+/// Whether the configured protocol can carry UDP on this path. Destination-port
+/// policy and installed handler availability are checked separately.
+#[inline]
+pub fn carries_udp(path: UdpPath<'_>) -> bool {
+    match path {
+        UdpPath::Own(node) => (descriptor(node.protocol()).supports_udp)(node),
+        UdpPath::Tunneled { exit } => {
+            (exit.datagram_ingress() && exit.accepts_chain_ingress()
+                || exit.supports_tunneled_udp())
+                && (descriptor(exit.protocol()).supports_udp)(exit)
+        }
+    }
+}
+
+/// Whether built-in handlers can carry UDP for `node` or its bound chain.
+#[inline]
+pub fn node_carries_udp<'a>(
+    node: &Node,
+    lookup: impl FnMut(&uuid::Uuid) -> Option<&'a Node>,
+) -> bool {
+    if node.protocol() == NodeProtocol::Chain {
+        return node
+            .resolved_chain_hops()
+            .is_some_and(|hops| builtin_tunneled_udp_available(hops, lookup));
+    }
+    builtin_udp_available(UdpPath::Own(node))
+}
+
+/// Stream-only UDP chains retain their original entry restrictions.
+pub(crate) fn tunneled_hops_carry_udp<'hops, 'node, T>(
+    hops: &'hops [T],
+    mut lookup: impl FnMut(&'hops T) -> Option<&'node Node>,
+) -> bool {
+    let mut nodes = hops.iter().map(&mut lookup);
+    let Some(Some(entry)) = nodes.next() else {
+        return false;
+    };
+    let mut prior = entry;
+    let mut packet_chain = false;
+    for (i, node) in nodes.enumerate() {
+        let Some(node) = node else { return false };
+        if !node.accepts_chain_from(prior, i == 0) {
+            return false;
+        }
+        packet_chain |= node.datagram_ingress();
+        prior = node;
+    }
+    hops.len() >= 2
+        && (packet_chain || entry.supports_tunneled_dial())
+        && carries_udp(UdpPath::Tunneled { exit: prior })
+}
+
+/// Statically filter synthesized or configured UDP routes in the default build.
+/// A caller-provided registry still checks its actual slots before I/O.
+pub(crate) fn builtin_tunneled_udp_available<'a>(
+    hops: &[uuid::Uuid],
+    mut lookup: impl FnMut(&uuid::Uuid) -> Option<&'a Node>,
+) -> bool {
+    tunneled_hops_carry_udp(hops, |hop| {
+        lookup(hop)
+            .filter(|node| crate::proxy::ProxyRegistry::builtin_protocol_available(node.protocol()))
+    })
+}
+
+pub(crate) fn builtin_udp_available(path: UdpPath<'_>) -> bool {
+    let node = match path {
+        UdpPath::Own(node) | UdpPath::Tunneled { exit: node } => node,
+    };
+    crate::proxy::ProxyRegistry::builtin_protocol_available(node.protocol()) && carries_udp(path)
+}
 
 /// Target policy only; absent UDP capability is handled separately by callers.
 pub fn udp_target_allowed(node: &Node, port: u16) -> bool {
@@ -217,11 +319,28 @@ pub fn udp_target_allowed(node: &Node, port: u16) -> bool {
         .is_none_or(|vless| !vless.udp_enabled() || vless.udp_path(port).is_some())
 }
 
+pub(crate) const PROTOCOL_COUNT: usize = 13;
+
+pub(crate) const fn protocol_index(protocol: NodeProtocol) -> usize {
+    match protocol {
+        NodeProtocol::SS => 0,
+        NodeProtocol::Trojan => 1,
+        NodeProtocol::VMess => 2,
+        NodeProtocol::VLess => 3,
+        NodeProtocol::Socks5 => 4,
+        NodeProtocol::Hysteria2 => 5,
+        NodeProtocol::Tuic => 6,
+        NodeProtocol::Juicity => 7,
+        NodeProtocol::AnyTLS => 8,
+        NodeProtocol::WireGuard => 9,
+        NodeProtocol::Direct => 10,
+        NodeProtocol::Block => 11,
+        NodeProtocol::Chain => 12,
+    }
+}
+
 pub fn descriptor(protocol: NodeProtocol) -> &'static ProtocolDescriptor {
-    DESCRIPTORS
-        .iter()
-        .find(|d| d.protocol == protocol)
-        .expect("every NodeProtocol has a descriptor")
+    &DESCRIPTORS[protocol_index(protocol)]
 }
 
 #[cfg(test)]
@@ -240,8 +359,10 @@ mod tests {
             NodeProtocol::Tuic,
             NodeProtocol::Juicity,
             NodeProtocol::AnyTLS,
+            NodeProtocol::WireGuard,
             NodeProtocol::Direct,
             NodeProtocol::Block,
+            NodeProtocol::Chain,
         ] {
             assert_eq!(descriptor(protocol).protocol, protocol);
         }
@@ -366,6 +487,32 @@ mod tests {
         let ss = descriptor(NodeProtocol::SS).supports_udp;
         let node = Node::default();
         assert!(ss(&node), "SS UDP is not network-gated");
+    }
+
+    #[test]
+    fn wireguard_is_a_warmable_udp_tunnel_without_tcp_pools() {
+        let descriptor = descriptor(NodeProtocol::WireGuard);
+        let mut node = Node {
+            outbound: honk_config::node::OutboundConfig::WireGuard(Default::default()),
+            ..Node::default()
+        };
+        assert!((descriptor.supports_udp)(&node));
+        node.wireguard_mut().unwrap().network = Some("tcp".into());
+        assert!(!(descriptor.supports_udp)(&node));
+        node.wireguard_mut().unwrap().network = Some("TCP, UDP".into());
+        assert!((descriptor.supports_udp)(&node));
+        assert!(!(descriptor.pool_ready_streams)(&node));
+        assert!(!(descriptor.pool_bare_tcp)(&node));
+        assert!(descriptor.supports_warm(&node, WarmRequirement::Session));
+        assert!(descriptor.supports_warm(&node, WarmRequirement::Udp));
+        node.wireguard_mut().unwrap().network = Some("tcp".into());
+        assert!(descriptor.supports_warm(&node, WarmRequirement::Session));
+        assert!(!descriptor.supports_warm(&node, WarmRequirement::Udp));
+        assert_eq!(descriptor.generation_runtime, GenerationRuntime::WireGuard);
+        let registry = crate::proxy::ProxyRegistry::default_resolver().unwrap();
+        let entry = registry.find(NodeProtocol::WireGuard).unwrap();
+        assert!(entry.has_packet() && entry.has_shared());
+        assert!(entry.has_warmable() && entry.has_probeable());
     }
 
     #[test]

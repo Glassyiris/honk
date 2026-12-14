@@ -28,26 +28,59 @@ fn registry_test_node(name: &str, protocol: NodeProtocol) -> Node {
 }
 use super::*;
 
-/// Closes the QUIC carrier under an open UDP relay and requires both directions to report node failure.
-pub(super) async fn assert_udp_carrier_close_is_node_failure(
-    conn: quinn::Connection,
+/// Closes the client side of a QUIC carrier (`LocallyClosed`) and requires
+/// neither direction to report a node failure.
+pub(super) async fn assert_udp_local_close_is_not_node_failure(
+    client_conn: crate::quic::QuicConnection,
     transport: &dyn PacketTransport,
     timeout: std::time::Duration,
 ) {
-    conn.close(quinn::VarInt::from_u32(0), b"carrier closed");
+    client_conn.close(0, b"local close");
     let error = transport.send_packet(b"query").await.unwrap_err();
-    assert_eq!(
-        crate::group::ScoreOutcome::from_io_error(&error),
-        crate::group::ScoreOutcome::NodeFailure
+    assert!(
+        !crate::group::ScoreOutcome::from_io_error(&error).is_node_failure(),
+        "local close send must not report node failure: {error:?}"
     );
     let error = tokio::time::timeout(timeout, transport.recv_packet(&mut [0; 64]))
         .await
         .unwrap()
         .unwrap_err();
-    assert_eq!(
-        crate::group::ScoreOutcome::from_io_error(&error),
-        crate::group::ScoreOutcome::NodeFailure
+    assert!(
+        !crate::group::ScoreOutcome::from_io_error(&error).is_node_failure(),
+        "local close recv must not report node failure: {error:?}"
     );
+}
+
+/// Closes the server side of a QUIC carrier and requires every concurrent flow
+/// (both send and recv) to share the exact same `SharedNodeFailure(episode)`.
+pub(super) async fn assert_udp_peer_close_shares_single_episode(
+    peer_conn: crate::quic::QuicConnection,
+    transports: &[&dyn PacketTransport],
+    timeout: std::time::Duration,
+) -> u64 {
+    use crate::group::ScoreOutcome;
+    let waiters = futures_util::future::join_all(transports.iter().map(|transport| async move {
+        let rx = transport.recv_packet(&mut [0; 64]).await.unwrap_err();
+        let tx = transport.send_packet(b"query").await.unwrap_err();
+        let outcome = ScoreOutcome::from_io_error(&rx);
+        assert_eq!(
+            ScoreOutcome::from_io_error(&tx),
+            outcome,
+            "send and receive disagree: {tx:?}, {rx:?}"
+        );
+        let ScoreOutcome::SharedNodeFailure(ep) = outcome else {
+            panic!("expected a shared carrier failure: {rx:?}")
+        };
+        ep
+    }));
+    let (episodes, ()) = tokio::join!(biased; tokio::time::timeout(timeout, waiters), async { peer_conn.close(0x42, b"peer carrier drop"); });
+    let episodes = episodes.expect("all carrier waiters must finish");
+    let first = *episodes.first().expect("at least one flow");
+    assert!(
+        episodes.iter().all(|ep| *ep == first),
+        "carrier episodes: {episodes:?}"
+    );
+    first
 }
 
 #[test]
@@ -95,22 +128,24 @@ fn packet_error_class_separates_backpressure_from_dead_tunnel() {
         )),
         PacketErrorClass::Other
     );
-    let quic_error = std::io::Error::other(quinn::SendDatagramError::ConnectionLost(
-        quinn::ConnectionError::Reset,
+    let quic_error = std::io::Error::other(crate::quic::SendDatagramError::ConnectionLost(
+        crate::quic::ConnectionError::LocallyClosed,
     ));
     assert_eq!(
         packet_error_class(&quic_error),
         PacketErrorClass::ConnectionDead
     );
-    let too_large = std::io::Error::other(quinn::SendDatagramError::TooLarge);
+    let too_large = std::io::Error::other(crate::quic::SendDatagramError::TooLarge);
     assert_eq!(packet_error_class(&too_large), PacketErrorClass::Congestion);
     for (cause, expected) in [
         (
-            quinn::SendDatagramError::ConnectionLost(quinn::ConnectionError::Reset),
+            crate::quic::SendDatagramError::ConnectionLost(
+                crate::quic::ConnectionError::LocallyClosed,
+            ),
             PacketErrorClass::ConnectionDead,
         ),
         (
-            quinn::SendDatagramError::TooLarge,
+            crate::quic::SendDatagramError::TooLarge,
             PacketErrorClass::Congestion,
         ),
     ] {
@@ -191,11 +226,11 @@ fn failure_provenance_survives_shared_io_context_without_losing_cause() {
     );
 
     let error = anyhow::Error::new(NodeFailure(anyhow::Error::new(
-        quinn::ConnectionError::TimedOut,
+        crate::quic::ConnectionError::TimedOut,
     )));
     assert_eq!(ScoreOutcome::from_error(&error), ScoreOutcome::NodeFailure);
-    let error = std::io::Error::from(quinn::ReadError::ConnectionLost(
-        quinn::ConnectionError::TimedOut,
+    let error = std::io::Error::from(crate::quic::StreamError::ConnectionLost(
+        crate::quic::ConnectionError::TimedOut,
     ));
     let kind = error.kind();
     assert_eq!(ScoreOutcome::from_io_error(&error), ScoreOutcome::Io(kind));
@@ -204,9 +239,9 @@ fn failure_provenance_survives_shared_io_context_without_losing_cause() {
     assert_eq!(ScoreOutcome::from_io_error(&error), ScoreOutcome::Io(kind));
     assert!(!node_failure(&anyhow::Error::new(error)));
 
-    let error = quic_carrier_io_error(std::io::Error::from(quinn::ReadError::ConnectionLost(
-        quinn::ConnectionError::TimedOut,
-    )));
+    let error = quic_carrier_io_error(std::io::Error::from(
+        crate::quic::StreamError::ConnectionLost(crate::quic::ConnectionError::TimedOut),
+    ));
     assert_eq!(error.kind(), kind);
     let shared = crate::SharedError::new(anyhow::Error::new(error).context("proxy carrier"));
     let error = std::io::Error::other(std::io::Error::other(shared));
@@ -218,12 +253,12 @@ fn failure_provenance_survives_shared_io_context_without_losing_cause() {
     assert!(matches!(
         anyhow::Error::new(error)
             .root_cause()
-            .downcast_ref::<quinn::ConnectionError>(),
-        Some(quinn::ConnectionError::TimedOut)
+            .downcast_ref::<crate::quic::ConnectionError>(),
+        Some(crate::quic::ConnectionError::TimedOut)
     ));
     for error in [
-        std::io::Error::from(quinn::ReadError::Reset(quinn::VarInt::from_u32(0))),
-        std::io::Error::from(quinn::WriteError::Stopped(quinn::VarInt::from_u32(0))),
+        std::io::Error::from(crate::quic::StreamError::Reset(0)),
+        std::io::Error::from(crate::quic::StreamError::Stopped(0)),
     ] {
         let error = quic_carrier_io_error(error);
         assert_eq!(
@@ -271,16 +306,18 @@ async fn rprx_off_refuses_vless_vmess_without_handler() {
 #[should_panic(expected = "declares UDP without a packet handler")]
 fn consistency_rejects_missing_packet_implementation() {
     let direct = Arc::new(DirectHandler::new());
-    ProtocolEntry::new(NodeProtocol::Direct, direct).validate_consistency();
+    RegisteredProtocol::Custom(Arc::new(ProtocolEntry::new(NodeProtocol::Direct, direct)))
+        .validate_consistency();
 }
 
 #[test]
 #[should_panic(expected = "generation runtime without a warm handler")]
 fn consistency_rejects_missing_warm_implementation() {
     let anytls = Arc::new(AnyTlsHandler::new());
-    ProtocolEntry::new(NodeProtocol::AnyTLS, anytls.clone())
-        .with_packet(anytls)
-        .validate_consistency();
+    RegisteredProtocol::Custom(Arc::new(
+        ProtocolEntry::new(NodeProtocol::AnyTLS, anytls.clone()).with_packet(anytls),
+    ))
+    .validate_consistency();
 }
 
 #[cfg(feature = "rprx")]
@@ -368,11 +405,7 @@ async fn test_into_tcp_stream_plain_tcp() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
-    let ps = ProxyStream {
-        stream: Box::new(tcp),
-        target_addr: addr,
-        target_domain: None,
-    };
+    let ps = ProxyStream::new(Box::new(tcp), addr, None);
     assert!(
         ps.into_tcp_stream().is_ok(),
         "plain TcpStream must downcast"
@@ -380,32 +413,85 @@ async fn test_into_tcp_stream_plain_tcp() {
 }
 
 #[tokio::test]
-async fn test_raw_fd_plain_tcp() {
-    use std::os::unix::io::AsRawFd;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
-    let expected = tcp.as_raw_fd();
-    let ps = ProxyStream {
-        stream: Box::new(tcp),
-        target_addr: addr,
-        target_domain: None,
+async fn borrowed_fd_covers_plain_tls_and_batched_carriers_with_and_without_owner() {
+    use crate::{tls::BatchRead, transport_quality::tcp::ObservedTcp};
+    use boring::{
+        pkey::PKey,
+        ssl::{SslAcceptor, SslMethod},
+        x509::X509,
     };
-    assert_eq!(ps.raw_fd(), Some(expected));
+    use std::os::fd::AsRawFd;
+    use tokio::net::{TcpListener, TcpStream};
+
+    async fn check<T: AsyncReadWrite + 'static>(wrap: fn(TcpStream) -> T, acceptor: &SslAcceptor) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut node = registry_test_node("tls", NodeProtocol::Trojan);
+        node.tls_mut().unwrap().skip_cert_verify = true;
+        let connector = crate::tls::build_connector(&node).unwrap();
+        for depth in 0..=2 {
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            let expected = tcp.as_raw_fd();
+            let (peer, _) = listener.accept().await.unwrap();
+            let stream = wrap(tcp);
+            let io: Box<dyn AsyncReadWrite> = if depth == 0 {
+                Box::new(stream)
+            } else {
+                let (client, server) = tokio::join!(
+                    connector.connect("localhost", stream),
+                    tokio_boring::accept(acceptor, peer)
+                );
+                server.unwrap();
+                let tls = client.unwrap();
+                if depth == 1 {
+                    Box::new(tls)
+                } else {
+                    Box::new(BatchRead::new(tls))
+                }
+            };
+            let proxy = ProxyStream::new(io, addr, None);
+            assert_eq!(proxy.borrowed_fd().unwrap().as_raw_fd(), expected);
+            let credit = Arc::new(tokio::sync::Semaphore::new(1));
+            let owned = proxy.with_owner(credit.clone().try_acquire_owned().unwrap());
+            assert_eq!(
+                owned.borrowed_fd().expect("owned socket").as_raw_fd(),
+                expected
+            );
+            assert_eq!(credit.available_permits(), 0);
+            let owned = owned
+                .into_tcp_stream()
+                .expect_err("borrowing is not a handoff");
+            assert_eq!(credit.available_permits(), 0);
+            drop(owned);
+            assert_eq!(credit.available_permits(), 1);
+        }
+    }
+
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let mut acceptor = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).unwrap();
+    acceptor
+        .set_certificate(&X509::from_der(cert.cert.der()).unwrap())
+        .unwrap();
+    acceptor
+        .set_private_key(&PKey::private_key_from_der(&cert.signing_key.serialize_der()).unwrap())
+        .unwrap();
+    let acceptor = acceptor.build();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        check(std::convert::identity, &acceptor).await;
+        check(ObservedTcp::new, &acceptor).await;
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
-async fn test_raw_fd_none_for_non_tcp() {
+async fn borrowed_fd_none_for_non_tcp() {
     // A stream without a reachable socket (duplex bridge, as used by
     // the WebSocket transport) must report "cannot probe".
     let (client, _server) = tokio::io::duplex(64);
     let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
-    let ps = ProxyStream {
-        stream: Box::new(client),
-        target_addr: addr,
-        target_domain: None,
-    };
-    assert_eq!(ps.raw_fd(), None);
+    let ps = ProxyStream::new(Box::new(client), addr, None);
+    assert!(ps.borrowed_fd().is_none());
 }
 
 #[tokio::test]
@@ -477,15 +563,14 @@ async fn cancelled_warm_releases_only_its_inserted_retention() {
     let runtime = generation.get(&node.id).unwrap();
     let pool = runtime.anytls_pool().unwrap();
     let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
-    let mut registry = ProxyRegistry::default_resolver().unwrap();
-    registry
-        .entries
-        .iter_mut()
-        .find(|entry| entry.descriptor.protocol == NodeProtocol::AnyTLS)
-        .unwrap()
-        .warmable = Some(Arc::new(PendingWarmable {
-        started: started_tx,
-    }));
+    let mut registry = ProxyRegistry::new();
+    registry.register(
+        ProtocolEntry::new(NodeProtocol::AnyTLS, Arc::new(AnyTlsHandler::new())).with_warmable(
+            Arc::new(PendingWarmable {
+                started: started_tx,
+            }),
+        ),
+    );
     let registry = Arc::new(registry);
 
     let task = tokio::spawn({
@@ -532,13 +617,11 @@ async fn failed_warm_releases_its_policy_retention() {
     );
     let runtime = generation.get(&node.id).unwrap();
     let pool = runtime.anytls_pool().unwrap();
-    let mut registry = ProxyRegistry::default_resolver().unwrap();
-    registry
-        .entries
-        .iter_mut()
-        .find(|entry| entry.descriptor.protocol == NodeProtocol::AnyTLS)
-        .unwrap()
-        .warmable = Some(Arc::new(RejectingWarmable));
+    let mut registry = ProxyRegistry::new();
+    registry.register(
+        ProtocolEntry::new(NodeProtocol::AnyTLS, Arc::new(AnyTlsHandler::new()))
+            .with_warmable(Arc::new(RejectingWarmable)),
+    );
 
     let error = registry
         .warm_session(Arc::clone(&generation), node.id, Duration::from_secs(1))
@@ -602,4 +685,65 @@ async fn speculative_udp_rejects_a_shutdown_generation_before_dispatch() {
             .await
             .is_err()
     );
+}
+
+#[test]
+fn first_registration_keeps_custom_socks5_out_of_plain_packet_relay() {
+    let mut registry = ProxyRegistry::new();
+    registry.register(ProtocolEntry::new(
+        NodeProtocol::Socks5,
+        Arc::new(DirectHandler::new()),
+    ));
+    RegisteredProtocol::install_stock(&mut registry);
+    let node = registry_test_node("socks", NodeProtocol::Socks5);
+    let generation =
+        crate::runtime::OutboundRuntimeRegistry::build(std::slice::from_ref(&node)).unwrap();
+    assert!(
+        registry
+            .plain_packet_relay_node(&generation, &crate::group::OwnedTarget::node(node))
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn owned_tcp_refuses_handoff_and_retains_credit_through_io_drop() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = listener.local_addr().unwrap();
+    let stream = tokio::net::TcpStream::connect(target).await.unwrap();
+    let credit = Arc::new(tokio::sync::Semaphore::new(1));
+    let proxy = ProxyStream::new(Box::new(stream), target, None)
+        .with_owner(credit.clone().try_acquire_owned().unwrap());
+    assert!(!proxy.is_unowned_tcp());
+    let io = proxy
+        .into_tcp_stream()
+        .expect_err("raw handoff would release the admission credit")
+        .into_boxed_io();
+    assert_eq!(credit.available_permits(), 0);
+    drop(io);
+    assert_eq!(credit.available_permits(), 1);
+}
+
+pub(super) async fn assert_pmtud_echo(
+    conn: &crate::quic::QuicConnection,
+    mut stream: ProxyStream,
+    disabled: bool,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let before = conn.stats().acknowledged;
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        stream.stream.write_all(b"ping").await.unwrap();
+        let mut reply = [0; 4];
+        stream.stream.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"ping");
+        // An application ACK can arrive before the path probe has been acknowledged.
+        while conn.stats().acknowledged == before || (!disabled && conn.stats().mtu != 1252) {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("QUIC echo and ACK progress");
+    assert_eq!(conn.revalidate_pmtu_for_test(), !disabled);
+    if disabled {
+        assert_eq!(conn.stats().sent_pmtud_probes, 0);
+    }
 }

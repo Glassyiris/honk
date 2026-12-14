@@ -1,7 +1,10 @@
+use std::collections::BTreeMap;
+
+use super::headers;
 use super::validation::ValidationFailure;
 use crate::types::NodeProtocol;
 
-use super::{VlessConfig, identity_field};
+use super::{VlessConfig, WireGuardConfig, identity_field};
 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct TlsOptions {
@@ -32,6 +35,10 @@ impl TlsOptions {
     /// True when the dial speaks TLS or authenticated REALITY.
     pub fn is_secure(&self) -> bool {
         self.enabled || matches!(self.effective_reality_public_key(), Ok(Some(_)))
+    }
+
+    pub fn uses_ech_discovery(&self) -> bool {
+        self.ech_enabled && self.ech_config.is_none() && self.ech_config_path.is_none()
     }
 
     pub(super) fn check_xhttp_alpn(&self) -> Result<(), &'static str> {
@@ -69,6 +76,8 @@ pub struct StreamTransportOptions {
     pub transport: String,
     pub ws_path: Option<String>,
     pub ws_host: Option<String>,
+    /// Additional WebSocket upgrade headers (`Host` stays in [`Self::ws_host`]).
+    pub ws_headers: BTreeMap<String, String>,
     pub grpc_service: Option<String>,
     pub xhttp: Option<super::XhttpOptions>,
 }
@@ -79,6 +88,7 @@ impl Default for StreamTransportOptions {
             transport: "tcp".to_string(),
             ws_path: None,
             ws_host: None,
+            ws_headers: BTreeMap::new(),
             grpc_service: None,
             xhttp: None,
         }
@@ -90,16 +100,34 @@ impl StreamTransportOptions {
         self.transport == "xhttp"
     }
 
-    pub fn normalize(&mut self) -> Result<(), &'static str> {
-        let kind = crate::options::vocab::xhttp_stream_transport(&self.transport)?;
+    pub fn normalize(&mut self) -> Result<(), (&'static str, &'static str)> {
+        let kind = crate::options::vocab::xhttp_stream_transport(&self.transport)
+            .map_err(|message| ("transport", message))?;
         if kind == "xhttp" {
             self.transport = "xhttp".into();
             self.xhttp
                 .get_or_insert_with(Default::default)
-                .normalize()?;
+                .normalize()
+                .map_err(|message| ("xhttp", message))?;
         }
-        self.check().map_err(|(_, message)| message)
+        headers::normalize(&mut self.ws_headers).map_err(|message| ("ws_headers", message))?;
+        self.check()
     }
+
+    /// Headers tungstenite writes or verifies itself, plus ones that would
+    /// alter framing.
+    const MANAGED_WS_HEADERS: &[&str] = &[
+        "host",
+        "connection",
+        "upgrade",
+        "sec-websocket-key",
+        "sec-websocket-version",
+        "sec-websocket-extensions",
+        "sec-websocket-accept",
+        "sec-websocket-protocol",
+        "content-length",
+        "transfer-encoding",
+    ];
 
     pub(super) fn check(&self) -> Result<(), (&'static str, &'static str)> {
         let kind = crate::options::vocab::xhttp_stream_transport(&self.transport)
@@ -116,11 +144,25 @@ impl StreamTransportOptions {
                 .ok_or(("xhttp", "XHTTP requires canonical options"))?
                 .validate()
                 .map_err(|message| ("xhttp", message))?;
-            if self.ws_path.is_some() || self.ws_host.is_some() || self.grpc_service.is_some() {
+            if self.ws_path.is_some()
+                || self.ws_host.is_some()
+                || !self.ws_headers.is_empty()
+                || self.grpc_service.is_some()
+            {
                 return Err(("xhttp", "XHTTP cannot use WebSocket or gRPC options"));
             }
         } else if self.xhttp.is_some() {
             return Err(("xhttp", "XHTTP options require XHTTP transport"));
+        }
+        if !self.ws_headers.is_empty() {
+            if kind != "ws" {
+                return Err((
+                    "ws_headers",
+                    "WebSocket headers require WebSocket transport",
+                ));
+            }
+            headers::validate(&self.ws_headers, Self::MANAGED_WS_HEADERS)
+                .map_err(|message| ("ws_headers", message))?;
         }
         Ok(())
     }
@@ -130,6 +172,7 @@ impl StreamTransportOptions {
 pub struct QuicOptions {
     pub tls: TlsOptions,
     pub mtu: Option<u16>,
+    pub disable_mtu_discovery: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -159,8 +202,21 @@ pub struct VmessConfig {
     pub uuid: Option<String>,
     pub encryption: Option<String>,
     pub network: Option<String>,
+    pub udp_over_tcp: bool,
     pub transport: StreamTransportOptions,
     pub tls: TlsOptions,
+}
+
+impl VmessConfig {
+    pub fn udp_enabled(&self) -> bool {
+        self.udp_over_tcp
+            && self.network.as_deref().is_none_or(|network| {
+                matches!(
+                    crate::options::vocab::packet_network(network),
+                    Ok(Some(true))
+                )
+            })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -173,7 +229,6 @@ pub struct Hysteria2Config {
     pub hop_interval: Option<u64>,
     pub init_stream_recv_window: Option<u64>,
     pub init_conn_recv_window: Option<u64>,
-    pub disable_mtu_discovery: Option<bool>,
     pub quic: QuicOptions,
 }
 
@@ -205,6 +260,22 @@ pub struct AnyTlsConfig {
     pub tls: TlsOptions,
 }
 
+/// A chain declaration and its snapshot-local binding, both entry first.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChainConfig {
+    pub(super) hops: Vec<String>,
+    pub(super) resolved: Option<std::sync::Arc<[uuid::Uuid]>>,
+}
+
+impl ChainConfig {
+    pub(super) fn new(hops: Vec<String>) -> Self {
+        Self {
+            hops,
+            resolved: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum OutboundConfig {
     Shadowsocks(ShadowsocksConfig),
@@ -216,8 +287,10 @@ pub enum OutboundConfig {
     Tuic(TuicConfig),
     Juicity(JuicityConfig),
     AnyTls(AnyTlsConfig),
+    WireGuard(WireGuardConfig),
     Direct,
     Block,
+    Chain(ChainConfig),
 }
 
 impl Default for OutboundConfig {
@@ -238,8 +311,10 @@ impl OutboundConfig {
             NodeProtocol::Tuic => Self::Tuic(TuicConfig::default()),
             NodeProtocol::Juicity => Self::Juicity(JuicityConfig::default()),
             NodeProtocol::AnyTLS => Self::AnyTls(AnyTlsConfig::default()),
+            NodeProtocol::WireGuard => Self::WireGuard(WireGuardConfig::default()),
             NodeProtocol::Direct => Self::Direct,
             NodeProtocol::Block => Self::Block,
+            NodeProtocol::Chain => Self::Chain(ChainConfig::new(Vec::new())),
         }
     }
 
@@ -254,8 +329,10 @@ impl OutboundConfig {
             Self::Tuic(_) => NodeProtocol::Tuic,
             Self::Juicity(_) => NodeProtocol::Juicity,
             Self::AnyTls(_) => NodeProtocol::AnyTLS,
+            Self::WireGuard(_) => NodeProtocol::WireGuard,
             Self::Direct => NodeProtocol::Direct,
             Self::Block => NodeProtocol::Block,
+            Self::Chain(_) => NodeProtocol::Chain,
         }
     }
 
@@ -268,7 +345,12 @@ impl OutboundConfig {
             Self::Tuic(config) => Some(&config.quic.tls),
             Self::Juicity(config) => Some(&config.quic.tls),
             Self::AnyTls(config) => Some(&config.tls),
-            Self::Shadowsocks(_) | Self::Socks5(_) | Self::Direct | Self::Block => None,
+            Self::Shadowsocks(_)
+            | Self::Socks5(_)
+            | Self::WireGuard(_)
+            | Self::Direct
+            | Self::Block
+            | Self::Chain(_) => None,
         }
     }
 
@@ -281,7 +363,30 @@ impl OutboundConfig {
             Self::Tuic(config) => Some(&mut config.quic.tls),
             Self::Juicity(config) => Some(&mut config.quic.tls),
             Self::AnyTls(config) => Some(&mut config.tls),
-            Self::Shadowsocks(_) | Self::Socks5(_) | Self::Direct | Self::Block => None,
+            Self::Shadowsocks(_)
+            | Self::Socks5(_)
+            | Self::WireGuard(_)
+            | Self::Direct
+            | Self::Block
+            | Self::Chain(_) => None,
+        }
+    }
+
+    pub fn quic(&self) -> Option<&QuicOptions> {
+        match self {
+            Self::Hysteria2(config) => Some(&config.quic),
+            Self::Tuic(config) => Some(&config.quic),
+            Self::Juicity(config) => Some(&config.quic),
+            _ => None,
+        }
+    }
+
+    pub fn quic_mut(&mut self) -> Option<&mut QuicOptions> {
+        match self {
+            Self::Hysteria2(config) => Some(&mut config.quic),
+            Self::Tuic(config) => Some(&mut config.quic),
+            Self::Juicity(config) => Some(&mut config.quic),
+            _ => None,
         }
     }
 
@@ -309,6 +414,15 @@ impl OutboundConfig {
             Self::Vmess(config) => config.network.as_deref(),
             Self::Vless(config) => config.network.as_deref(),
             Self::AnyTls(config) => config.network.as_deref(),
+            Self::WireGuard(config) => config.network.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// Hop names of a proxy chain, entry first.
+    pub fn chain_hops(&self) -> Option<&[String]> {
+        match self {
+            Self::Chain(config) => Some(&config.hops),
             _ => None,
         }
     }
@@ -354,7 +468,8 @@ impl OutboundConfig {
                 config.password.as_deref().unwrap_or(""),
             ]),
             Self::AnyTls(config) => identity_join(&[config.password.as_deref().unwrap_or("")]),
-            Self::Direct | Self::Block => String::new(),
+            Self::WireGuard(config) => config.identity_fingerprint(),
+            Self::Direct | Self::Block | Self::Chain(_) => String::new(),
         }
     }
 
@@ -390,6 +505,14 @@ impl OutboundConfig {
         ]
         .map(identity_field)
         .join("|");
+        if let Some(headers) = transport
+            .map(|transport| &transport.ws_headers)
+            .filter(|headers| !headers.is_empty())
+        {
+            fingerprint.push_str("|ws-headers:");
+            fingerprint
+                .push_str(&serde_json::to_string(headers).expect("WebSocket headers serialize"));
+        }
         if let Self::Vless(config) = self {
             fingerprint.push('|');
             fingerprint.push_str(&config.identity_fingerprint());
@@ -409,6 +532,14 @@ impl OutboundConfig {
             } else {
                 "|xhttp-tls:0"
             });
+        }
+        if let Self::Vmess(config) = self
+            && config.udp_over_tcp
+        {
+            fingerprint.push_str("|uot:v2");
+            if !config.udp_enabled() {
+                fingerprint.push_str("|net:tcp");
+            }
         }
         fingerprint
     }

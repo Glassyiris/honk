@@ -32,6 +32,62 @@ proxies:
 }
 
 #[test]
+fn clash_vmess_udp_claim_imports_the_tcp_node() {
+    let yaml = r#"proxies:
+  - {name: udp-claim, type: vmess, server: vmess.example, port: 443, uuid: 11111111-1111-4111-8111-111111111111, cipher: auto, network: ws, ws-opts: {path: /}, udp: true}
+  - {name: tcp-only, type: vmess, server: vmess.example, port: 443, uuid: 22222222-2222-4222-8222-222222222222, cipher: auto, udp: false}
+"#;
+    let nodes = parse_clash_subscription(yaml, None).unwrap();
+    assert_eq!(
+        nodes
+            .iter()
+            .map(|node| node.name.as_str())
+            .collect::<Vec<_>>(),
+        ["udp-claim", "tcp-only"]
+    );
+    assert_eq!(nodes[0].vmess().unwrap().network, None);
+    assert!(!nodes[0].vmess().unwrap().udp_over_tcp);
+    assert_eq!(nodes[1].vmess().unwrap().network.as_deref(), Some("tcp"));
+    assert!(!honk_outbound::descriptor::carries_udp(
+        honk_outbound::descriptor::UdpPath::Own(&nodes[0])
+    ));
+}
+
+#[test]
+fn clash_vmess_uot_only_imports_supported_wrappers() {
+    let parse = |options: &str| {
+        let body = format!(
+            "proxies:\n  - {{type: vmess, name: n, server: example.com, port: 443, uuid: 11111111-1111-4111-8111-111111111111, {options}}}"
+        );
+        parse_clash_subscription(&body, None)
+    };
+    for options in [
+        "udp_over_tcp: {enabled: true, version: 0}",
+        "udp-over-tcp: true, alter-id: 0",
+    ] {
+        assert!(parse(options).unwrap()[0].vmess().unwrap().udp_enabled());
+    }
+    assert!(parse("alterId: 64").is_ok());
+    for value in ["{enabled: 'true'}", "'true'", "0", "[]"] {
+        assert!(parse(&format!("udp-over-tcp: {value}")).is_err(), "{value}");
+    }
+    for wrapper in [
+        "packet-encoding: xudp",
+        "packet-addr: true",
+        "xudp: true",
+        "mux: true",
+        "smux: {enabled: true}",
+        "multiplex: {enabled: true}",
+        "udp_over_tcp: false",
+    ] {
+        assert!(
+            parse(&format!("udp-over-tcp: true, {wrapper}")).is_err(),
+            "{wrapper}"
+        );
+    }
+}
+
+#[test]
 fn tuic_alpn_defaults_follow_the_subscription_dialect() {
     for (alpn, clash_expected, other_expected) in [
         (None, Some("h3"), None),
@@ -475,6 +531,35 @@ fn clash_ignores_disabled_features_but_not_malformed_tls_pins() {
 }
 
 #[test]
+fn clash_imports_fingerprint_as_certificate_pin() {
+    const PIN: &str = "84c855b4a09bba0ff518c778c0540da87acb9871dd3ae6dc5e8f78423e7ede05";
+    let yaml = format!(
+        r#"proxies:
+  - {{name: tuic, type: tuic, server: tuic.example, port: 443, uuid: 11111111-1111-4111-8111-111111111111, password: secret, fingerprint: {PIN}}}
+  - {{name: trojan, type: trojan, server: trojan.example, port: 443, password: secret, fingerprint: {PIN}}}
+  - {{name: conflict, type: hysteria2, server: hy2.example, port: 443, password: secret, pin-sha256: 0000000000000000000000000000000000000000000000000000000000000000, fingerprint: {PIN}}}
+  - {{name: socks, type: socks5, server: socks.example, port: 1080, fingerprint: {{enabled: false}}}}
+"#
+    );
+    let nodes = parse_clash_subscription(&yaml, None).unwrap();
+    assert_eq!(
+        nodes
+            .iter()
+            .map(|node| node.name.as_str())
+            .collect::<Vec<_>>(),
+        ["tuic", "trojan"]
+    );
+    assert_eq!(
+        nodes[0].tuic().unwrap().quic.tls.pin_sha256.as_deref(),
+        Some(PIN)
+    );
+    assert_eq!(
+        nodes[1].trojan().unwrap().tls.pin_sha256.as_deref(),
+        Some(PIN)
+    );
+}
+
+#[test]
 fn clash_accepts_fixed_h3_alpn_and_tuic_empty_password() {
     let yaml = r#"proxies:
   - name: hy2-h3
@@ -566,6 +651,50 @@ fn clash_restores_fallback_names_and_lazy_ws_host_precedence() {
         nodes[3].vless().unwrap().transport.ws_host.as_deref(),
         Some("headers.example")
     );
+    for protocol in ["vless", "vmess", "trojan"] {
+        let credential = if protocol == "trojan" {
+            "password: secret"
+        } else {
+            "uuid: 11111111-1111-4111-8111-111111111111"
+        };
+        for (headers, expected) in [
+            ("{Host: false}", Some("fallback.example")),
+            ("{Host: [ignored]}", Some("fallback.example")),
+            ("{Host: {ignored: true}}", Some("fallback.example")),
+            ("{Host: .nan}", Some("fallback.example")),
+            ("{Host: null, host: '  '}", Some("fallback.example")),
+            ("{Host: false, host: front.example}", Some("front.example")),
+            ("{Host: front.example, host: false}", Some("front.example")),
+            (
+                "{Host: first.example, host: second.example}",
+                Some("first.example"),
+            ),
+            ("{Host: 5}", Some("5")),
+            ("{Host: front.example, X-Bad: false}", None),
+        ] {
+            let input = format!(
+                "proxies: [{{name: host-case, type: {protocol}, server: ws.example, port: 443, {credential}, tls: true, network: ws, ws-opts: {{headers: {headers}}}, ws-headers: fallback.example, ws-host: {{ignored: true}}}}]"
+            );
+            let result = parse_clash_subscription(&input, None);
+            if let Some(expected) = expected {
+                let nodes = result.unwrap();
+                assert_eq!(nodes[0].name, "host-case");
+                assert_eq!(
+                    nodes[0].transport().unwrap().ws_host.as_deref(),
+                    Some(expected)
+                );
+            } else {
+                assert!(
+                    result.is_err(),
+                    "{protocol}: invalid non-Host header admitted"
+                );
+            }
+        }
+        let invalid_fallback = format!(
+            "proxies: [{{type: {protocol}, server: ws.example, port: 443, {credential}, tls: true, network: ws, ws-opts: {{headers: {{Host: false}}}}, ws-headers: false, ws-host: fallback.example}}]"
+        );
+        assert!(parse_clash_subscription(&invalid_fallback, None).is_err());
+    }
 }
 
 #[test]
@@ -789,7 +918,11 @@ fn c11_clash_anytls_network_aliases_resolve_before_udp() {
     assert_eq!(
         nodes
             .iter()
-            .map(|node| (honk_outbound::descriptor::descriptor(node.protocol()).supports_udp)(node))
+            .map(|node| {
+                honk_outbound::descriptor::carries_udp(honk_outbound::descriptor::UdpPath::Own(
+                    node,
+                ))
+            })
             .collect::<Vec<_>>(),
         [true, true, true, false, true]
     );
@@ -812,4 +945,365 @@ fn c14_feed_duration_aliases_compare_after_ceiling() {
         nodes[1].anytls().unwrap().idle_session_check_interval,
         Some(0)
     );
+}
+
+#[test]
+fn clash_imports_websocket_upgrade_headers() {
+    let yaml = r#"proxies:
+  - name: ws
+    type: vless
+    server: ws.example
+    port: 443
+    uuid: 11111111-1111-4111-8111-111111111111
+    tls: true
+    servername: tls.example
+    network: ws
+    ws-opts:
+      path: /path
+      headers:
+        Host: front.example
+        User-Agent: 'Mozilla/5.0 (X11; Linux x86_64)'
+        X-CDN-Token: abc
+        Ignored: null
+  - name: other-ua
+    type: vless
+    server: ws.example
+    port: 443
+    uuid: 11111111-1111-4111-8111-111111111111
+    tls: true
+    servername: tls.example
+    network: ws
+    ws-opts:
+      path: /path
+      headers:
+        Host: front.example
+        User-Agent: curl/8
+  - {name: nested, type: vless, server: nested.example, port: 443, uuid: 22222222-2222-4222-8222-222222222222, network: ws, ws-opts: {headers: {X-Nested: {a: b}}}}
+  - {name: managed, type: vless, server: managed.example, port: 443, uuid: 33333333-3333-4333-8333-333333333333, network: ws, ws-opts: {headers: {Connection: Upgrade}}}
+"#;
+    let nodes = parse_clash_subscription(yaml, None).unwrap();
+    assert_eq!(nodes.len(), 2);
+    let transport = &nodes[0].vless().unwrap().transport;
+    assert_eq!(transport.ws_host.as_deref(), Some("front.example"));
+    assert_eq!(
+        transport.ws_headers["user-agent"],
+        "Mozilla/5.0 (X11; Linux x86_64)"
+    );
+    assert_eq!(transport.ws_headers["x-cdn-token"], "abc");
+    assert_eq!(transport.ws_headers.len(), 2);
+    assert_eq!(nodes[0].id, nodes[0].derive_id());
+    // The header joins the dial shape, so it changes node identity.
+    assert_eq!(
+        nodes[1].vless().unwrap().transport.ws_headers["user-agent"],
+        "curl/8"
+    );
+    assert_ne!(nodes[0].id, nodes[1].id);
+}
+
+#[test]
+fn clash_hysteria2_coalesces_equivalent_port_hopping_aliases() {
+    let fixture = r#"proxies:
+  - name: hy2-range-both
+    type: hysteria2
+    server: hy2-1.example
+    port: 443
+    password: secret
+    ports: "35000-39000"
+    mport: "35000-39000"
+  - name: hy2-mixed-both
+    type: hysteria2
+    server: hy2-2.example
+    port: 443
+    password: secret
+    ports: "443,5000-5010"
+    mport: "443,5000-5010"
+  - name: hy2-single-port
+    type: hysteria2
+    server: hy2-3.example
+    port: 443
+    password: secret
+  - name: vless-control
+    type: vless
+    server: vless.example
+    port: 443
+    uuid: 11111111-1111-4111-8111-111111111111
+    tls: true
+"#;
+    let mut diagnostics = Vec::new();
+    let nodes = parse_subscription_content_with_diagnostics(
+        &Subscription {
+            sub_type: SubscriptionType::Clash,
+            ..Default::default()
+        },
+        fixture,
+        &mut diagnostics,
+    )
+    .unwrap();
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    assert_eq!(
+        nodes
+            .iter()
+            .map(|node| node.name.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "hy2-range-both",
+            "hy2-mixed-both",
+            "hy2-single-port",
+            "vless-control"
+        ]
+    );
+    assert_eq!(
+        nodes[0].hysteria2().unwrap().port_hopping.as_deref(),
+        Some("35000-39000")
+    );
+    assert_eq!(
+        nodes[1].hysteria2().unwrap().port_hopping.as_deref(),
+        Some("443,5000-5010")
+    );
+    assert_eq!(nodes[2].hysteria2().unwrap().port_hopping, None);
+    assert_eq!(nodes[3].protocol(), NodeProtocol::VLess);
+
+    let equivalent = r#"proxies:
+  - name: seq-and-reordered
+    type: hysteria2
+    server: eq-1.example
+    port: 443
+    password: secret
+    ports: ["4000:5000", 6000]
+    mport: "6000, 4000-5000"
+  - name: adjacent-merged
+    type: hysteria2
+    server: eq-2.example
+    port: 443
+    password: secret
+    ports: "5000-5005,5006-5010"
+    mport: "5000-5010"
+  - name: colon-and-hyphen
+    type: hysteria2
+    server: eq-3.example
+    port: 443
+    password: secret
+    mport: "4000:5000"
+    port-hopping: "4000-5000"
+    port_hopping: "4000:5000"
+"#;
+    let nodes = parse_clash_subscription(equivalent, None).unwrap();
+    assert_eq!(
+        nodes
+            .iter()
+            .map(|node| (
+                node.name.as_str(),
+                node.hysteria2().unwrap().port_hopping.as_deref()
+            ))
+            .collect::<Vec<_>>(),
+        [
+            ("seq-and-reordered", Some("4000-5000,6000")),
+            ("adjacent-merged", Some("5000-5005,5006-5010")),
+            ("colon-and-hyphen", Some("4000-5000")),
+        ]
+    );
+}
+
+#[test]
+fn clash_hysteria2_port_hopping_handles_blank_null_conflict_and_invalid_aliases() {
+    let valid_absent = r#"proxies:
+  - name: blank-mport
+    type: hysteria2
+    server: absent-1.example
+    port: 443
+    password: secret
+    ports: "35000-39000"
+    mport: ""
+  - name: null-mport
+    type: hysteria2
+    server: absent-2.example
+    port: 443
+    password: secret
+    ports: "35000-39000"
+    mport: null
+    port-hopping: "  "
+    port_hopping: []
+  - name: standalone-empty-string
+    type: hysteria2
+    server: absent-3.example
+    port: 443
+    password: secret
+    ports: ""
+  - name: standalone-empty-seq
+    type: hysteria2
+    server: absent-4.example
+    port: 443
+    password: secret
+    ports: []
+"#;
+    let nodes = parse_clash_subscription(valid_absent, None).unwrap();
+    assert_eq!(
+        nodes
+            .iter()
+            .map(|node| (
+                node.name.as_str(),
+                node.hysteria2().unwrap().port_hopping.as_deref()
+            ))
+            .collect::<Vec<_>>(),
+        [
+            ("blank-mport", Some("35000-39000")),
+            ("null-mport", Some("35000-39000")),
+            ("standalone-empty-string", None),
+            ("standalone-empty-seq", None),
+        ]
+    );
+
+    let rejected = r#"proxies:
+  - name: genuine-conflict
+    type: hysteria2
+    server: conflict.example
+    port: 443
+    password: secret
+    ports: "35000-39000"
+    mport: "20000-25000"
+  - name: invalid-beside-valid
+    type: hysteria2
+    server: invalid-1.example
+    port: 443
+    password: secret
+    ports: "35000-39000"
+    mport: "bad"
+  - name: duplicate-port-beside-valid
+    type: hysteria2
+    server: invalid-2.example
+    port: 443
+    password: secret
+    ports: "35000-39000"
+    mport: "35000-39000,35000"
+  - name: comma-only
+    type: hysteria2
+    server: invalid-3.example
+    port: 443
+    password: secret
+    ports: ","
+  - name: spaced-comma-only
+    type: hysteria2
+    server: invalid-4.example
+    port: 443
+    password: secret
+    ports: " , "
+  - name: seq-empty-string
+    type: hysteria2
+    server: invalid-5.example
+    port: 443
+    password: secret
+    ports: [""]
+  - name: seq-null-entry
+    type: hysteria2
+    server: invalid-6.example
+    port: 443
+    password: secret
+    ports: [null]
+  - name: survivor
+    type: hysteria2
+    server: survivor.example
+    port: 443
+    password: secret
+"#;
+    let mut diagnostics = Vec::new();
+    let nodes = parse_subscription_content_with_diagnostics(
+        &Subscription {
+            sub_type: SubscriptionType::Clash,
+            ..Default::default()
+        },
+        rejected,
+        &mut diagnostics,
+    )
+    .unwrap();
+    assert_eq!(
+        nodes
+            .iter()
+            .map(|node| node.name.as_str())
+            .collect::<Vec<_>>(),
+        ["survivor"]
+    );
+    assert_eq!(diagnostics.len(), 7);
+    for (index, diagnostic) in diagnostics.iter().enumerate() {
+        assert_eq!(diagnostic.code, "malformed-subscription-entry");
+        assert_eq!(diagnostic.entry_index, Some(index + 1));
+    }
+    assert_eq!(
+        diagnostics[0].message,
+        "Hysteria2 port hopping aliases conflict"
+    );
+}
+
+#[test]
+fn clash_hysteria2_ports_only_and_ports_with_mport_preserve_identity_and_reuse() {
+    use honk_outbound::runtime::OutboundRuntimeRegistry;
+    use std::sync::Arc;
+
+    let ports_only = parse_clash_subscription(
+        r#"proxies:
+  - name: hy2
+    type: hysteria2
+    server: 127.0.0.1
+    port: 443
+    password: secret
+    ports: ["4000:5000", 6000]
+"#,
+        None,
+    )
+    .unwrap()
+    .remove(0);
+    let with_mport = parse_clash_subscription(
+        r#"proxies:
+  - name: hy2
+    type: hysteria2
+    server: 127.0.0.1
+    port: 443
+    password: secret
+    ports: ["4000:5000", 6000]
+    mport: "6000,4000-5000"
+"#,
+        None,
+    )
+    .unwrap()
+    .remove(0);
+
+    assert_eq!(ports_only.id, with_mport.id);
+    assert_eq!(
+        ports_only.hysteria2().unwrap().port_hopping,
+        with_mport.hysteria2().unwrap().port_hopping
+    );
+    assert_eq!(
+        with_mport.hysteria2().unwrap().port_hopping.as_deref(),
+        Some("4000-5000,6000")
+    );
+    assert_eq!(ports_only.outbound, with_mport.outbound);
+
+    let first = OutboundRuntimeRegistry::build(std::slice::from_ref(&ports_only)).unwrap();
+    let original = first.get(&ports_only.id).unwrap();
+    let (next, reused) =
+        OutboundRuntimeRegistry::build_reusing(std::slice::from_ref(&with_mport), 64, Some(&first))
+            .unwrap();
+    assert!(reused.contains(&with_mport.id));
+    assert!(Arc::ptr_eq(&original, &next.get(&with_mport.id).unwrap()));
+}
+
+#[test]
+fn quic_pmtud_clash_aliases_and_scope() {
+    let body = r#"proxies:
+  - {type: hysteria2, server: a.test, port: 443, disable-path-mtu-discovery: true}
+  - {type: tuic, server: b.test, port: 443, uuid: 11111111-1111-4111-8111-111111111111, disablePathMTUDiscovery: true, disable_mtu_discovery: true}
+  - {type: juicity, server: c.test, port: 443, uuid: 11111111-1111-4111-8111-111111111111, password: p, disable_path_mtu_discovery: true, disable-mtu-discovery: null}
+  - {type: hysteria2, server: d.test, port: 443, disable-mtu-discovery: false}
+  - {type: hysteria2, server: e.test, port: 443, disable_mtu_discovery: false, disable-mtu-discovery: true}
+  - {type: hysteria2, server: f.test, port: 443, disable_mtu_discovery: 'true'}
+  - {type: socks5, server: g.test, port: 443, disable_mtu_discovery: true}
+"#;
+    let nodes = parse_clash_subscription(body, None).unwrap();
+    assert_eq!(
+        nodes
+            .iter()
+            .map(|n| n.outbound.quic().unwrap().disable_mtu_discovery)
+            .collect::<Vec<_>>(),
+        [true, true, true, false]
+    );
+    assert_eq!(nodes[1].tuic().unwrap().alpn.as_deref(), Some("h3"));
 }

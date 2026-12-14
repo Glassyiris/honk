@@ -12,7 +12,27 @@ struct Location {
     source: SourceRef,
     line: Option<usize>,
     span: Option<std::ops::Range<usize>>,
+    span_end: Option<(usize, usize)>,
     byte_column: Option<usize>,
+}
+
+/// Node tags are not schema fields: every diagnostic about a node written in
+/// an entry, from its share link or its own validation, belongs to that entry.
+fn locate_entry(location: &Location, entry: Option<usize>, diagnostic: &mut DetailedDiagnostic) {
+    diagnostic.source = location.source.clone();
+    diagnostic.line = location.line;
+    diagnostic.span = location.span.clone();
+    diagnostic.span_end = location.span_end;
+    diagnostic.byte_column = location.byte_column;
+    diagnostic.entry_index = entry;
+    if let Some(SettingSegment::Field(root)) = diagnostic.setting.0.first_mut()
+        && *root == "config"
+    {
+        *root = "nodes";
+    }
+    if let Some(index) = entry {
+        diagnostic.setting.0.insert(1, SettingSegment::Index(index));
+    }
 }
 
 #[derive(Clone)]
@@ -54,6 +74,7 @@ impl<'a> ParserDiagnostics<'a> {
                 source,
                 line: None,
                 span: None,
+                span_end: None,
                 byte_column: None,
             },
             fields: HashMap::new(),
@@ -81,32 +102,23 @@ impl<'a> ParserDiagnostics<'a> {
         let source = self.source();
         let location = &self.current;
         let entry = self.entry;
-        // Node tags are not schema fields: every link diagnostic belongs to this entry.
-        let locate_entry = |diagnostic: &mut DetailedDiagnostic| {
-            diagnostic.source = source.clone();
-            diagnostic.line = location.line;
-            diagnostic.span = location.span.clone();
-            diagnostic.byte_column = location.byte_column;
-            diagnostic.entry_index = entry;
-            if let Some(crate::diagnostic::SettingSegment::Field(root)) =
-                diagnostic.setting.0.first_mut()
-                && *root == "config"
-            {
-                *root = "nodes";
-            }
-            if let Some(index) = entry {
-                diagnostic
-                    .setting
-                    .0
-                    .insert(1, crate::diagnostic::SettingSegment::Index(index));
-            }
-        };
         crate::node::Node::parse_share_link(link, &source, &mut |mut diagnostic| {
-            locate_entry(&mut diagnostic);
+            locate_entry(location, entry, &mut diagnostic);
             self.output.push(diagnostic);
         })
         .map_err(|mut error| {
-            locate_entry(error.diagnostic.as_mut());
+            locate_entry(location, entry, error.diagnostic.as_mut());
+            error
+        })
+    }
+
+    /// Locate validation failures at the current entry, as for share links.
+    pub fn validate_entry_node(
+        &self,
+        node: &crate::node::Node,
+    ) -> Result<(), crate::error::DetailedConfigError> {
+        node.validate_detailed().map_err(|mut error| {
+            locate_entry(&self.current, self.entry, error.diagnostic.as_mut());
             error
         })
     }
@@ -116,6 +128,7 @@ impl<'a> ParserDiagnostics<'a> {
             source,
             line: None,
             span: None,
+            span_end: None,
             byte_column: None,
         };
         self.fields.clear();
@@ -127,6 +140,7 @@ impl<'a> ParserDiagnostics<'a> {
             source: text.source.reference(),
             line: Some(line),
             span: Some(text.span.start..text.span.end),
+            span_end: Some(text.source.location(text.span.end)),
             byte_column: Some(column),
         }
     }
@@ -256,6 +270,7 @@ impl<'a> ParserDiagnostics<'a> {
             diagnostic.line = location.line;
         }
         diagnostic.span = location.span;
+        diagnostic.span_end = location.span_end;
         diagnostic.byte_column = location.byte_column;
         self.output.push(diagnostic);
     }
@@ -294,6 +309,7 @@ impl<'a> ParserDiagnostics<'a> {
             diagnostic.source = location.source.clone();
             diagnostic.line = location.line;
             diagnostic.span = location.span.clone();
+            diagnostic.span_end = location.span_end;
             diagnostic.byte_column = location.byte_column;
         }
         diagnostic.entry_index = self.entry;
@@ -367,6 +383,7 @@ impl<'a> ParserDiagnostics<'a> {
         error.diagnostic.source = location.source.clone();
         error.diagnostic.line = location.line;
         error.diagnostic.span = location.span.clone();
+        error.diagnostic.span_end = location.span_end;
         error.diagnostic.byte_column = location.byte_column;
         if error.diagnostic.code == "unknown-traffic-predicate"
             && let Some(index) = self.entry

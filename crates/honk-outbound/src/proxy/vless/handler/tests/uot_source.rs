@@ -1,4 +1,5 @@
 use super::*;
+use crate::proxy::uot::stream::StreamUotTransport;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 // An independent UoT v2 non-connect peer: every byte is spelled out from the
@@ -40,13 +41,14 @@ fn uot_pair(
     target: &str,
     domain: Option<&str>,
     request: &'static [u8],
-) -> (Arc<VlessUotTransport>, tokio::io::DuplexStream) {
+) -> (Arc<StreamUotTransport>, tokio::io::DuplexStream) {
     let (client, server) = tokio::io::duplex(1 << 20);
-    let transport = VlessUotTransport::new(
+    let transport = StreamUotTransport::new(
         Box::new(client),
         sock(target),
-        domain,
+        domain.map(Into::into),
         bytes::Bytes::from_static(request),
+        Some(false),
     );
     (Arc::new(transport), server)
 }
@@ -63,7 +65,7 @@ async fn read_exact(wire: &mut tokio::io::DuplexStream, len: usize) -> Vec<u8> {
     buffer
 }
 
-async fn recv(transport: &VlessUotTransport) -> (Vec<u8>, SocketAddr) {
+async fn recv(transport: &StreamUotTransport) -> (Vec<u8>, SocketAddr) {
     let mut buffer = vec![0; u16::MAX as usize];
     let (size, peer) = tokio::time::timeout(
         std::time::Duration::from_secs(2),
@@ -76,6 +78,126 @@ async fn recv(transport: &VlessUotTransport) -> (Vec<u8>, SocketAddr) {
     (buffer, peer)
 }
 
+#[tokio::test]
+async fn recv_future_layout() {
+    let (transport, _peer) = uot_pair(A, None, &A_REQUEST);
+    let mut out = [0; 16];
+    let f = transport.recv_packet(&mut out);
+    let bytes = size_of_val(&f);
+    eprintln!("VLESS_UOT_RECV_FUTURE_BYTES={bytes}");
+    assert!(
+        bytes < 320,
+        "UoT receive future retained a large buffer: {bytes}"
+    );
+}
+
+#[tokio::test]
+async fn idle_and_drained_decoder_residency() {
+    use crate::test_support::ALLOCATOR;
+    use stats_alloc::Region;
+    if crate::bootstrap::run_global_test_in_child(
+        "proxy::vless::handler::tests::uot_source::idle_and_drained_decoder_residency",
+    ) {
+        return;
+    }
+    let (idle, _peer) = uot_pair(A, None, &A_REQUEST);
+    let mut empty = [];
+    {
+        let mut pending = std::pin::pin!(idle.recv_packet(&mut empty));
+        let region = Region::new(ALLOCATOR);
+        assert!(futures_util::poll!(pending.as_mut()).is_pending());
+        let delta = region.change();
+        assert_eq!(
+            (delta.allocations, delta.reallocations),
+            (0, 0),
+            "idle receive allocated decoder backing"
+        );
+    }
+    let payload = vec![0x5a; u16::MAX as usize];
+    let mut wire = packet(&B_ADDR, 5302, &payload);
+    wire.extend(packet(&C_ADDR, 5303, b"tail"));
+    let (reader, reads) =
+        crate::test_support::stream_frame::observed_read(std::io::Cursor::new(wire));
+    let stream = tokio::io::join(reader, tokio::io::sink());
+    let t = StreamUotTransport::new(
+        Box::new(stream),
+        sock(A),
+        None,
+        bytes::Bytes::from_static(&A_REQUEST),
+        Some(false),
+    );
+    let mut output = vec![0; payload.len()];
+    let region = Region::new(ALLOCATOR);
+    assert_eq!(
+        t.recv_packet(&mut output).await.unwrap(),
+        (payload.len(), sock(B))
+    );
+    assert_eq!(output, payload);
+    let polls = reads.polls.load(Ordering::Relaxed);
+    assert_eq!(t.recv_packet(&mut output).await.unwrap(), (4, sock(C)));
+    assert_eq!(&output[..4], b"tail");
+    assert_eq!(
+        polls,
+        reads.polls.load(Ordering::Relaxed),
+        "tail was not retained with the jumbo"
+    );
+    let delta = region.change();
+    assert_eq!(
+        delta.bytes_allocated, delta.bytes_deallocated,
+        "drained jumbo retained its backing"
+    );
+}
+
+#[tokio::test]
+async fn warm_frame_io() {
+    use crate::test_support::stream_frame::measure;
+    if crate::bootstrap::run_global_test_in_child(
+        "proxy::vless::handler::tests::uot_source::warm_frame_io",
+    ) {
+        return;
+    }
+    let (t, mut peer) = uot_pair(A, Some("Exact.example"), &A_REQUEST);
+    let addr = domain_address("Exact.example");
+    for warm in [false, true] {
+        let (result, tx) =
+            measure(t.send_to(sock(B), Some("Exact.example"), b"dns", false, None)).await;
+        result.unwrap();
+        let frame = packet(&addr, 5302, b"dns");
+        let want = [if warm { &[] } else { A_REQUEST.as_slice() }, &frame].concat();
+        assert_eq!(read_exact(&mut peer, want.len()).await, want);
+        peer.write_all(&packet(&B_ADDR, 5302, b"ok")).await.unwrap();
+        let mut out = [0; 2];
+        let (got, rx) = measure(t.recv_packet(&mut out)).await;
+        assert_eq!(got.unwrap(), (2, sock(B)));
+        assert_eq!(out, *b"ok");
+        if warm {
+            assert_eq!(
+                (tx, rx),
+                ((0, 0), (0, 0)),
+                "warm UoT stream framing allocated"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn single_datagram_waits_for_flush() {
+    let (stream, peer) = tokio::io::duplex(1);
+    let transport = StreamUotTransport::new(
+        Box::new(tokio::io::BufWriter::with_capacity(128, stream)),
+        sock(A),
+        None,
+        bytes::Bytes::from_static(&A_REQUEST),
+        Some(false),
+    );
+    let expected = [A_REQUEST.as_slice(), &packet(&A_ADDR, 5301, b"one")].concat();
+    crate::test_support::stream_frame::assert_flush(
+        transport.send_packet_confirmed(b"one"),
+        peer,
+        &expected,
+    )
+    .await;
+}
 /// The request names the first destination once; every datagram, first or
 /// later, to any destination, carries its own address.
 #[tokio::test]
@@ -117,6 +239,80 @@ async fn uot_send_to_addresses_each_datagram_and_sends_the_request_once() {
     transport.send_packet(b"dflt").await.unwrap();
     let ordinary = packet(&A_ADDR, 5301, b"dflt");
     assert_eq!(read_exact(&mut wire, ordinary.len()).await, ordinary);
+}
+
+#[tokio::test]
+async fn checked_uot_send_retains_setup_before_custody_and_completes_after_custody() {
+    for free in [0, 1] {
+        let (mut client, mut wire) = tokio::io::duplex(32);
+        let prior = vec![0xee; 32 - free];
+        client.write_all(&prior).await.unwrap();
+        let transport = StreamUotTransport::new(
+            Box::new(client),
+            sock(A),
+            None,
+            bytes::Bytes::from_static(&A_REQUEST),
+            Some(false),
+        );
+        let current = AtomicBool::new(true);
+        let allowed = || current.load(Ordering::Acquire);
+        let admitted = AtomicBool::new(false);
+        let mut send = std::pin::pin!(transport.send_to_checked(
+            sock(A),
+            None,
+            b"first",
+            Some(&admitted),
+            &allowed,
+        ));
+        assert!(futures_util::poll!(send.as_mut()).is_pending());
+        assert_eq!(admitted.load(Ordering::Acquire), free != 0);
+        current.store(false, Ordering::Release);
+        assert_eq!(read_exact(&mut wire, prior.len()).await, prior);
+
+        let mut sibling = packet(&B_ADDR, 5302, b"sibling");
+        if free == 0 {
+            let error = send.await.unwrap_err();
+            assert_eq!(
+                crate::proxy::io_packet_rejection(&error),
+                Some(PacketRejection::Cancelled),
+            );
+            assert!(!admitted.load(Ordering::Acquire));
+            sibling = [&A_REQUEST[..], &sibling].concat();
+        } else {
+            send.await.unwrap();
+            let first = [&A_REQUEST[..], &packet(&A_ADDR, 5301, b"first")].concat();
+            assert_eq!(read_exact(&mut wire, first.len()).await, first);
+        }
+        assert!(!transport.frame_stream_torn());
+        transport
+            .send_to(sock(B), None, b"sibling", false, None)
+            .await
+            .unwrap();
+        assert_eq!(read_exact(&mut wire, sibling.len()).await, sibling);
+    }
+}
+
+#[tokio::test]
+async fn checked_uot_first_flush_reports_its_request() {
+    use crate::proxy::request_observation_support::{milestones, observed};
+    use crate::runtime::flow_observation::Milestone;
+
+    let (client, mut wire) = tokio::io::duplex(64);
+    let transport = StreamUotTransport::new(
+        Box::new(client),
+        sock(A),
+        None,
+        bytes::Bytes::from_static(&A_REQUEST),
+        Some(false),
+    );
+    let (observer, events) = observed();
+    observer
+        .scope(transport.send_to_checked(sock(A), None, b"first", None, &|| true))
+        .await
+        .unwrap();
+    let first = [&A_REQUEST[..], &packet(&A_ADDR, 5301, b"first")].concat();
+    assert_eq!(read_exact(&mut wire, first.len()).await, first);
+    assert_eq!(milestones(&events.lock(), Milestone::TargetRequestSent), 1);
 }
 
 /// A server pins its outbound form by the first destination: the dialed name
@@ -275,11 +471,12 @@ async fn dropping_a_uot_transport_closes_its_stream() {
 #[tokio::test]
 async fn uot_cancelled_partial_write_poisons_the_shared_stream() {
     let (client, mut wire) = tokio::io::duplex(16);
-    let transport = VlessUotTransport::new(
+    let transport = StreamUotTransport::new(
         Box::new(client),
         sock(A),
         None,
         bytes::Bytes::from_static(&A_REQUEST),
+        Some(false),
     );
     let stalled = tokio::time::timeout(
         std::time::Duration::from_millis(50),

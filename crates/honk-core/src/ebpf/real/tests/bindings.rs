@@ -9,13 +9,15 @@
 
 use super::super::bindings as owner;
 use super::*;
-use crate::ebpf::EbpfBackend;
 use crate::ebpf::interface::{
     Binding, BindingSnapshot, Direction, InterfacePlan, TcProgram, Topology,
     plan as plan_interfaces, read_topology,
 };
+use crate::ebpf::{EbpfBackend, PolicyBackend};
 use crate::netlink::NlSock;
-use aya_obj::generated::{BPF_F_AFTER, bpf_attach_type, bpf_attr, bpf_cmd, bpf_prog_type};
+use aya_obj::generated::{
+    BPF_F_AFTER, bpf_attach_type, bpf_attr, bpf_cmd, bpf_prog_info, bpf_prog_type,
+};
 use std::collections::BTreeMap;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -73,7 +75,7 @@ fn foreign_link(ifindex: u32, direction: Direction) -> io::Result<Foreign> {
     load.__bindgen_anon_3.insn_cnt = 2;
     load.__bindgen_anon_3.insns = insns.as_ptr() as u64;
     load.__bindgen_anon_3.license = c"GPL".as_ptr() as u64;
-    let program = unsafe { syscall::bpf_syscall(bpf_cmd::BPF_PROG_LOAD as _, &mut load) }
+    let program = unsafe { bpf_syscall(bpf_cmd::BPF_PROG_LOAD as _, &mut load) }
         .map_err(|errno| io::Error::from_raw_os_error(errno as i32))?;
     let program = unsafe { OwnedFd::from_raw_fd(program as i32) };
     let mut create: bpf_attr = unsafe { core::mem::zeroed() };
@@ -81,7 +83,7 @@ fn foreign_link(ifindex: u32, direction: Direction) -> io::Result<Foreign> {
     create.link_create.__bindgen_anon_2.target_ifindex = ifindex;
     create.link_create.attach_type = attach_type(direction);
     create.link_create.flags = BPF_F_AFTER;
-    let link = unsafe { syscall::bpf_syscall(bpf_cmd::BPF_LINK_CREATE as _, &mut create) }
+    let link = unsafe { bpf_syscall(bpf_cmd::BPF_LINK_CREATE as _, &mut create) }
         .map_err(|errno| io::Error::from_raw_os_error(errno as i32))?;
     let link = unsafe { OwnedFd::from_raw_fd(link as i32) };
     let id = owner::link_info(link.as_raw_fd())?.id;
@@ -132,7 +134,7 @@ impl Lab {
             DaeParam::default(),
         )
         .expect("load embedded production object");
-        // Preloads the eight TC variants and binds nothing.
+        // Loads every TC variant and binds nothing.
         backend.bind_test_interfaces(&[], &[]);
         Self {
             backend,
@@ -288,14 +290,32 @@ fn assert_truthful(held: &[Held], programs: &BTreeMap<TcProgram, u32>) {
     }
 }
 
+/// Kernel ID of each TC program the owner holds, read from its own FDs: a
+/// variant loaded on first use has no ID before then.
+fn held_program_ids(snapshot: &BindingSnapshot) -> BTreeMap<TcProgram, u32> {
+    snapshot
+        .programs
+        .iter()
+        .map(|(program, fd)| {
+            let mut info: bpf_prog_info = unsafe { std::mem::zeroed() };
+            super::raw_bpf::program_info(fd.as_raw_fd(), &mut info).unwrap();
+            (*program, info.id)
+        })
+        .collect()
+}
+
 /// `held_of` for a backend behind the daemon's lock, proven against the kernel.
-async fn kernel_held(
-    ebpf: &RwLock<Box<dyn EbpfBackend>>,
-    programs: &BTreeMap<TcProgram, u32>,
-) -> Vec<Held> {
-    let snapshot = ebpf.read().await.interface_binding_snapshot().unwrap();
+async fn kernel_held(ebpf: &RwLock<Box<dyn crate::ebpf::PolicyBackend>>) -> Vec<Held> {
+    let snapshot = ebpf
+        .read()
+        .await
+        .tc()
+        .unwrap()
+        .interface_binding_snapshot()
+        .unwrap();
+    let programs = held_program_ids(&snapshot);
     let held = held_of(snapshot);
-    assert_truthful(&held, programs);
+    assert_truthful(&held, &programs);
     held
 }
 

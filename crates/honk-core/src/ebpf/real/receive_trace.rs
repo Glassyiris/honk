@@ -12,7 +12,7 @@ use honk_ebpf_common::receive_trace::{
     RECEIVE_TRACE_BATCH_SIZE, RECEIVE_TRACE_VALID, ReceiveTraceBatch, ReceiveTracePacket,
 };
 
-use super::btf::Btf as OffsetBtf;
+use crate::ebpf::common::btf::Btf as OffsetBtf;
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct ReceiveTraceOffsets {
@@ -98,11 +98,11 @@ fn attach_family(
 impl ReceiveTrace {
     #[cfg(test)]
     fn load_unattached_for_test() -> anyhow::Result<(Ebpf, Vec<u8>, Btf)> {
-        let (data, kernel_btf) = super::btf::load_kernel()?;
+        let (data, kernel_btf) = crate::ebpf::common::btf::load_kernel()?;
         let offsets = detect(&data)
             .ok_or_else(|| anyhow::anyhow!("receive trace BTF offsets unavailable"))?;
         let mut loader = EbpfLoader::new();
-        loader.btf(Some(&kernel_btf));
+        loader.btf(&kernel_btf);
         offsets.configure(&mut loader);
         let bpf = loader.load(crate::DEFAULT_BPF_OBJECT)?;
         drop(loader);
@@ -112,11 +112,16 @@ impl ReceiveTrace {
     #[cfg(test)]
     pub(crate) fn load_for_test() -> anyhow::Result<(Ebpf, Arc<Self>)> {
         let (mut bpf, _, kernel_btf) = Self::load_unattached_for_test()?;
-        let trace = Self::attach(&mut bpf, &kernel_btf)?;
+        let map = bpf.take_map("RECEIVE_TRACE");
+        let trace = Self::attach(&mut bpf, &kernel_btf, map.as_ref())?;
         Ok((bpf, trace))
     }
 
-    pub(super) fn attach(bpf: &mut Ebpf, btf: &Btf) -> anyhow::Result<Arc<Self>> {
+    pub(super) fn attach(
+        bpf: &mut Ebpf,
+        btf: &Btf,
+        map: Option<&Map>,
+    ) -> anyhow::Result<Arc<Self>> {
         // Both recvmsg paths consume the candidate from this shared helper.
         let candidate = attach_exit(bpf, btf, "honk_udp_receive_candidate", "__skb_recv_udp")?;
         let ipv4 = attach_family(
@@ -145,7 +150,7 @@ impl ReceiveTrace {
                 );
             }
         }
-        let Some(Map::HashMap(map)) = bpf.map("RECEIVE_TRACE") else {
+        let Some(Map::HashMap(map)) = map else {
             anyhow::bail!("missing RECEIVE_TRACE hash map");
         };
         Ok(Arc::new(Self {
@@ -186,7 +191,7 @@ impl ReceiveTrace {
             return Err(io::Error::other("invalid owned UDP socket cookie"));
         }
         let mut map = handle(self.map.map())?;
-        map.insert(cookie, ReceiveTraceBatch::default(), 1)
+        map.insert(&cookie, &ReceiveTraceBatch::default(), 1)
             .map_err(io::Error::other)?;
         Ok(ReceiveRegistration {
             _trace: self.clone(),
@@ -224,8 +229,8 @@ impl ReceiveRegistration {
         self.armed = self
             .map
             .insert(
-                self.cookie,
-                ReceiveTraceBatch {
+                &self.cookie,
+                &ReceiveTraceBatch {
                     epoch,
                     active: 1,
                     ..Default::default()
@@ -322,7 +327,8 @@ mod tests {
                     missing_btf = without_target(data, target)?;
                     &missing_btf
                 };
-                let trace = ReceiveTrace::attach(&mut bpf, attach_btf)
+                let map = bpf.take_map("RECEIVE_TRACE");
+                let trace = ReceiveTrace::attach(&mut bpf, attach_btf, map.as_ref())
                     .expect("one family must survive a sibling hook failure");
                 if fail_exit {
                     let failed_entry_id = bpf.program(enter).unwrap().info()?.id();
@@ -353,7 +359,8 @@ mod tests {
         }
         let (mut bpf, data, _) = ReceiveTrace::load_unattached_for_test()?;
         let missing_btf = without_target(data, "__skb_recv_udp")?;
-        assert!(ReceiveTrace::attach(&mut bpf, &missing_btf).is_err());
+        let map = bpf.take_map("RECEIVE_TRACE");
+        assert!(ReceiveTrace::attach(&mut bpf, &missing_btf, map.as_ref()).is_err());
         Ok(())
     }
 
@@ -425,7 +432,7 @@ mod tests {
                 3 => batch.depth = 1,
                 _ => batch.lost = 1,
             }
-            registration.map.insert(cookie, batch, 2)?;
+            registration.map.insert(&cookie, &batch, 2)?;
             let result = registration.finish(3);
             if loss == 0 {
                 let packets = result.expect("located candidate hole retains other slots");
@@ -462,7 +469,7 @@ mod tests {
         assert!(registration.begin(receiver.as_raw_fd()));
         let mut marked = trace.map.get(&cookie, 0)?;
         marked.packets[RECEIVE_TRACE_BATCH_SIZE - 1].priority = 99;
-        registration.map.insert(cookie, marked, 2)?;
+        registration.map.insert(&cookie, &marked, 2)?;
         // Would-block receives skip `finish`; neither they nor `begin` may touch the map.
         for _ in 0..2 {
             assert!(registration.begin(receiver.as_raw_fd()));

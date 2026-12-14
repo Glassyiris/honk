@@ -1,4 +1,5 @@
 use honk_config::node::{Udp443Policy, VlessMultiplex, VlessUdpEncoding};
+use honk_config::types::NodeProtocol;
 use serde_yaml::{Mapping, Value};
 
 use super::super::yaml_value;
@@ -57,6 +58,41 @@ fn parse_xray_multiplex(mapping: &Mapping) -> Result<Option<VlessMultiplex>, &'s
         signed_i16(options, "xudpConcurrency")?,
         udp443,
     )))
+}
+
+pub(super) fn parse_uot(mapping: &Mapping, protocol: NodeProtocol) -> Result<bool, &'static str> {
+    match raw_alias(mapping, &["udp-over-tcp", "udp_over_tcp"])? {
+        None => Ok(false),
+        Some(Value::Bool(enabled)) => Ok(*enabled),
+        Some(value) if protocol == NodeProtocol::VLess && !active(value) => Ok(false),
+        Some(Value::Mapping(options)) => {
+            let enabled = yaml_value(options, "enabled")
+                .map(|value| {
+                    value
+                        .as_bool()
+                        .ok_or("udp-over-tcp.enabled must be boolean")
+                })
+                .transpose()?
+                .unwrap_or(false);
+            if enabled {
+                for (key, value) in options {
+                    if !matches!(key.as_str(), Some("enabled" | "version")) && active(value) {
+                        return Err("unsupported udp-over-tcp setting");
+                    }
+                }
+                if let Some(version) = yaml_value(options, "version") {
+                    let version = version
+                        .as_u64()
+                        .ok_or("udp-over-tcp.version must be an integer")?;
+                    if !matches!(version, 0 | 2) {
+                        return Err("unsupported udp-over-tcp version");
+                    }
+                }
+            }
+            Ok(enabled)
+        }
+        Some(_) => Err("udp-over-tcp must be boolean or a mapping"),
+    }
 }
 
 pub(in crate::subscription) fn parse_vless_external_options(
@@ -137,85 +173,74 @@ pub(in crate::subscription) fn parse_vless_external_options(
             if protocol.is_some_and(|protocol| protocol != "h2mux") {
                 return Err("unsupported VLESS multiplex protocol");
             }
-            if bool_alias(options, &["only-tcp", "only_tcp"])? == Some(true) {
-                return Err("VLESS multiplex.only-tcp is unsupported");
-            }
-            if let Some(value) = raw_alias(options, &["brutal", "brutal-opts", "brutal_opts"])? {
-                let disabled = match value {
-                    Value::Bool(false) => true,
-                    Value::Mapping(brutal) if brutal.is_empty() => true,
-                    Value::Mapping(brutal) => match yaml_value(brutal, "enabled") {
-                        Some(value) => !value
-                            .as_bool()
-                            .ok_or("VLESS multiplex Brutal enabled must be boolean")?,
-                        None => false,
-                    },
-                    _ => false,
-                };
-                if !disabled {
-                    return Err("VLESS multiplex Brutal is unsupported");
-                }
-            }
-            for keys in [
-                ["max-connections", "max_connections"],
-                ["min-streams", "min_streams"],
-                ["max-streams", "max_streams"],
-            ] {
-                if u64_alias(options, &keys)?.is_some_and(|limit| limit != 0) {
-                    return Err("VLESS multiplex tuning is unsupported");
-                }
-            }
-            let padding = yaml_value(options, "padding")
-                .map(|value| {
-                    value
-                        .as_bool()
-                        .ok_or("VLESS multiplex.padding must be boolean")
-                })
-                .transpose()?;
-            if protocol.is_none() && padding.is_none() {
-                return Err(
-                    "enabled VLESS multiplex requires an explicit protocol or padding setting",
-                );
-            }
-            h2_multiplex = Some(VlessMultiplex::H2 {
-                padding: padding.unwrap_or(false),
-            });
+            h2_multiplex = Some(h2_settings(options, protocol)?);
         }
     }
 
-    let mut uot_enabled = false;
-    if let Some(value) =
-        raw_alias(mapping, &["udp-over-tcp", "udp_over_tcp"])?.filter(|value| active(value))
-    {
-        match value {
-            Value::Bool(enabled) => uot_enabled = *enabled,
-            Value::Mapping(options) => {
-                uot_enabled = yaml_value(options, "enabled")
-                    .map(|value| {
-                        value
-                            .as_bool()
-                            .ok_or("VLESS udp-over-tcp.enabled must be boolean")
-                    })
-                    .transpose()?
-                    .unwrap_or(false);
-                if uot_enabled {
-                    let version = yaml_value(options, "version")
-                        .map(|value| {
-                            value
-                                .as_u64()
-                                .ok_or("VLESS udp-over-tcp.version must be an integer")
-                        })
-                        .transpose()?
-                        .unwrap_or(0);
-                    if !matches!(version, 0 | 2) {
-                        return Err("unsupported VLESS udp-over-tcp version");
-                    }
-                }
-            }
-            _ => return Err("VLESS udp-over-tcp must be boolean or a mapping"),
+    let uot_enabled = parse_uot(mapping, NodeProtocol::VLess)?;
+    vless_packet_options(
+        udp,
+        packet_encoding,
+        h2_multiplex,
+        xray_multiplex,
+        uot_enabled,
+    )
+}
+
+pub(in crate::subscription) fn h2_settings(
+    options: &Mapping,
+    protocol: Option<&str>,
+) -> Result<VlessMultiplex, &'static str> {
+    if bool_alias(options, &["only-tcp", "only_tcp"])? == Some(true) {
+        return Err("VLESS multiplex.only-tcp is unsupported");
+    }
+    if let Some(value) = raw_alias(options, &["brutal", "brutal-opts", "brutal_opts"])? {
+        let disabled = match value {
+            Value::Bool(false) => true,
+            Value::Mapping(brutal) if brutal.is_empty() => true,
+            Value::Mapping(brutal) => match yaml_value(brutal, "enabled") {
+                Some(value) => !value
+                    .as_bool()
+                    .ok_or("VLESS multiplex Brutal enabled must be boolean")?,
+                None => false,
+            },
+            _ => false,
+        };
+        if !disabled {
+            return Err("VLESS multiplex Brutal is unsupported");
         }
     }
+    for keys in [
+        ["max-connections", "max_connections"],
+        ["min-streams", "min_streams"],
+        ["max-streams", "max_streams"],
+    ] {
+        if u64_alias(options, &keys)?.is_some_and(|limit| limit != 0) {
+            return Err("VLESS multiplex tuning is unsupported");
+        }
+    }
+    let padding = yaml_value(options, "padding")
+        .map(|value| {
+            value
+                .as_bool()
+                .ok_or("VLESS multiplex.padding must be boolean")
+        })
+        .transpose()?;
+    if protocol.is_none() && padding.is_none() {
+        return Err("enabled VLESS multiplex requires an explicit protocol or padding setting");
+    }
+    Ok(VlessMultiplex::H2 {
+        padding: padding.unwrap_or(false),
+    })
+}
 
+pub(in crate::subscription) fn vless_packet_options(
+    udp: Option<bool>,
+    packet_encoding: Option<VlessUdpEncoding>,
+    h2_multiplex: Option<VlessMultiplex>,
+    xray_multiplex: Option<VlessMultiplex>,
+    uot_enabled: bool,
+) -> Result<(VlessUdpEncoding, VlessMultiplex, bool), &'static str> {
     if h2_multiplex.is_some() && xray_multiplex.is_some() {
         return Err("VLESS H2 and Xray multiplex cannot both be enabled");
     }

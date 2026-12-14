@@ -6,9 +6,9 @@ use crate::node::{
     Hysteria2Config, Node, OutboundConfig, QuicOptions, Udp443Policy, VlessConfig, VlessMultiplex,
     VlessUdpEncoding,
 };
+use crate::options::OptionReader;
 use crate::options::vocab::{
-    coalesce_equal, optional_flow, optional_text, verification_text, vmess_cipher,
-    xhttp_stream_transport,
+    optional_flow, optional_text, verification_text, vmess_cipher, xhttp_stream_transport,
 };
 use crate::types::{NodeProtocol, parse_duration_secs};
 
@@ -79,8 +79,31 @@ pub(super) fn parse_query(
     let legacy = |error| DetailedConfigError::from_legacy(error, source.clone());
     let shadowrocket_vmess = shadowrocket && protocol == NodeProtocol::VMess;
     let mut query = Query(Vec::new(), super::xhttp::is_xhttp_link(url));
-    for (key, value) in url.query_pairs() {
-        let key = key.into_owned();
+    for segment in url
+        .query()
+        .unwrap_or_default()
+        .split('&')
+        .filter(|s| !s.is_empty())
+    {
+        let (key, raw) = segment.split_once('=').unwrap_or((segment, ""));
+        let form = |s: &str| {
+            String::from_utf8(super::decode_uri_bytes(s, true))
+                .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+        };
+        let key = form(key);
+        let value = if matches!(key.as_str(), "ech" | "ech_config" | "echconfig") {
+            // Base64 '+' is data, not an encoded space.
+            String::from_utf8(super::percent_decode_bytes(raw)).map_err(|_| {
+                query_error(
+                    source,
+                    &["ech_config"],
+                    "invalid-config-value",
+                    "ECH query parameter must be valid UTF-8",
+                )
+            })?
+        } else {
+            form(raw)
+        };
         if shadowrocket_vmess
             && !(query.1 && super::xhttp::is_xhttp_parameter(&key))
             && !matches!(
@@ -93,6 +116,7 @@ pub(super) fn parse_query(
                     | "type"
                     | "network"
                     | "obfs"
+                    | "udp"
                     | "scy"
                     | "encryption"
                     | "security"
@@ -112,14 +136,14 @@ pub(super) fn parse_query(
                 "VLESS vless_mode was removed; use packetEncoding and mux",
             ));
         }
-        query.push(key, value.into_owned());
+        query.push(key, value);
     }
     if protocol != NodeProtocol::VLess
         && (query.contains_key("vless_mode")
-            || query.get("packetEncoding").is_some_and(|v| v != "none"))
+            || (!shadowrocket_vmess && query.get("packetEncoding").is_some_and(|v| v != "none")))
     {
         return Err(legacy(ConfigError::Parse(
-            "vless_mode/packetEncoding are valid only for VLESS share links".into(),
+            "unsupported vless_mode or packetEncoding for this share link".into(),
         )));
     }
     if shadowrocket_vmess {
@@ -164,29 +188,31 @@ pub(super) fn apply_tls(
             "TLS security claims must be supported and agree",
         )
     };
-    let security = coalesce_equal(
-        query.values("security").map(|value| {
-            if shadowrocket_vmess && !matches!(value, "none" | "tls") {
-                vmess_cipher([value])
-            } else {
-                Ok(Some(value))
-            }
-        }),
-        "conflicting security parameters",
-    )
-    .map_err(|_| invalid_tls())?;
-    let explicit_tls = coalesce_equal(
-        query.values("tls").map(|value| match value {
-            "0" => Ok(Some(false)),
-            "1" => Ok(Some(true)),
-            _ if protocol == NodeProtocol::VLess || shadowrocket_vmess => {
-                Err("unsupported tls parameter")
-            }
-            _ => Ok(None),
-        }),
-        "conflicting tls parameters",
-    )
-    .map_err(|_| invalid_tls())?;
+    let security = OptionReader(query.values("security"))
+        .read(
+            |value| {
+                if shadowrocket_vmess && !matches!(value, "none" | "tls") {
+                    vmess_cipher([value])
+                } else {
+                    Ok(Some(value))
+                }
+            },
+            "conflicting security parameters",
+        )
+        .map_err(|_| invalid_tls())?;
+    let explicit_tls = OptionReader(query.values("tls"))
+        .read(
+            |value| match value {
+                "0" => Ok(Some(false)),
+                "1" => Ok(Some(true)),
+                _ if protocol == NodeProtocol::VLess || shadowrocket_vmess => {
+                    Err("unsupported tls parameter")
+                }
+                _ => Ok(None),
+            },
+            "conflicting tls parameters",
+        )
+        .map_err(|_| invalid_tls())?;
     let security_tls = match security {
         Some("none") => Some(false),
         Some("tls" | "reality") => Some(true),
@@ -284,12 +310,7 @@ pub(super) fn apply_tls(
             .get("pinSHA256")
             .or_else(|| query.get("pin_sha256"))
             .cloned();
-        if let Some(value) = query.get("ech_config").or_else(|| query.get("echconfig")) {
-            tls.ech_enabled = true;
-            tls.ech_config = Some(value.clone());
-        } else if let Some(value) = query.get("ech") {
-            tls.ech_enabled = value == "1" || value.eq_ignore_ascii_case("true");
-        }
+        super::ech::apply_ech(tls, query, source)?;
         if reality {
             tls.enabled = true;
             tls.reality_public_key = query.get("pbk").cloned();
@@ -443,6 +464,19 @@ pub(super) fn apply_protocol(
             }
         }
         OutboundConfig::Vmess(config) if shadowrocket => {
+            config.udp_over_tcp = match query.get("packetEncoding").map(String::as_str) {
+                None | Some("none") => false,
+                Some("uot-v2") => true,
+                Some(_) => {
+                    return Err(legacy(ConfigError::Parse(
+                        "unsupported VMess packetEncoding".into(),
+                    )));
+                }
+            };
+            config.network = (udp_permission(query)
+                .map_err(|e| legacy(ConfigError::Parse(e.into())))?
+                == Some(false))
+            .then(|| "tcp".into());
             config.encryption = vmess_cipher(
                 query.values("encryption").chain(query.values("scy")).chain(
                     query
@@ -470,7 +504,6 @@ pub(super) fn apply_protocol(
                     emit(warning);
                 }
             }
-            apply_mtu(&mut config.quic, query);
         }
         OutboundConfig::Tuic(config) => {
             for value in query
@@ -499,9 +532,7 @@ pub(super) fn apply_protocol(
                 .map(|value| value.trim())
                 .filter(|value| !value.is_empty())
                 .map(str::to_string);
-            apply_mtu(&mut config.quic, query);
         }
-        OutboundConfig::Juicity(config) => apply_mtu(&mut config.quic, query),
         OutboundConfig::AnyTls(config) => {
             config.idle_session_check_interval = query
                 .get("idle_session_check_interval")
@@ -515,6 +546,9 @@ pub(super) fn apply_protocol(
                 .map(usize::from);
         }
         _ => {}
+    }
+    if let Some(quic) = node.outbound.quic_mut() {
+        apply_quic(quic, query);
     }
     Ok(())
 }
@@ -569,13 +603,10 @@ fn apply_hysteria2(
     config.init_conn_recv_window = query
         .get("initConnReceiveWindow")
         .and_then(|value| value.parse().ok());
-    config.disable_mtu_discovery = query
-        .get("disablePathMTUDiscovery")
-        .map(|value| value == "1" || value.eq_ignore_ascii_case("true"));
     Ok(())
 }
 
-fn apply_mtu(quic: &mut QuicOptions, query: &Query) {
+fn apply_quic(quic: &mut QuicOptions, query: &Query) {
     if let Some(mtu) = query
         .get("mtu")
         .and_then(|value| value.parse::<u16>().ok())
@@ -583,6 +614,26 @@ fn apply_mtu(quic: &mut QuicOptions, query: &Query) {
     {
         quic.mtu = Some(mtu);
     }
+    quic.disable_mtu_discovery = query
+        .get("disablePathMTUDiscovery")
+        .or_else(|| query.get("disable_mtu_discovery"))
+        .or_else(|| query.get("disable-mtu-discovery"))
+        .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"));
+}
+
+fn udp_permission(query: &Query) -> Result<Option<bool>, &'static str> {
+    OptionReader(query.values("udp")).read(
+        |value| {
+            if value == "1" || value.eq_ignore_ascii_case("true") {
+                Ok(Some(true))
+            } else if value == "0" || value.eq_ignore_ascii_case("false") {
+                Ok(Some(false))
+            } else {
+                Err("unsupported udp value (expected 1/true or 0/false)")
+            }
+        },
+        "conflicting udp parameters",
+    )
 }
 
 fn apply_vless(
@@ -762,19 +813,7 @@ fn apply_vless(
         }
     };
 
-    if let Some(enabled) = coalesce_equal(
-        query.values("udp").map(|value| {
-            if value == "1" || value.eq_ignore_ascii_case("true") {
-                Ok(Some(true))
-            } else if value == "0" || value.eq_ignore_ascii_case("false") {
-                Ok(Some(false))
-            } else {
-                Err("unsupported VLESS udp value (expected 1/true or 0/false)")
-            }
-        }),
-        "conflicting VLESS udp parameters",
-    )
-    .map_err(|_| {
+    if let Some(enabled) = udp_permission(query).map_err(|_| {
         invalid(
             &["network"],
             "VLESS udp must be 1/true or 0/false; repeated values must agree",

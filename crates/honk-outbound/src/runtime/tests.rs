@@ -1,6 +1,9 @@
 use super::*;
 use honk_config::types::NodeProtocol;
+mod chain_runtime;
 mod dial_admission;
+mod route_runtime;
+#[cfg(feature = "rprx")]
 mod vless_runtime;
 mod xhttp_runtime;
 
@@ -147,7 +150,7 @@ fn registry_admission_rechecks_dns_fork_source_state() {
 }
 
 #[derive(Default)]
-struct FakeQuicClient {
+pub(super) struct FakeQuicClient {
     force_closed: AtomicBool,
     warm_released: AtomicBool,
 }
@@ -223,6 +226,7 @@ async fn retirement_releases_cached_non_flow_state() {
 async fn warm_retention_releases_only_after_last_owner() {
     for node in [
         node("anytls-retained", NodeProtocol::AnyTLS),
+        #[cfg(feature = "rprx")]
         vless_node(
             "vless-retained",
             honk_config::node::VlessMultiplex::H2 { padding: false },
@@ -235,6 +239,7 @@ async fn warm_retention_releases_only_after_last_owner() {
         runtime.retain_warm(WarmRetention::Udp).await.commit();
         let retained = || match &runtime.runtime {
             ProtocolRuntime::AnyTls(anytls) => anytls.pool.is_warm_retained(),
+            #[cfg(feature = "rprx")]
             ProtocolRuntime::Vless(vless) => {
                 vless.pool_is_warm_retained(honk_config::node::VlessUdpPath::H2)
             }
@@ -343,11 +348,21 @@ async fn dns_fork_owns_sessions_but_preserves_dial_limits() {
 #[test]
 fn udp_capability_matrix() {
     let anytls = node("x", NodeProtocol::AnyTLS);
-    assert!((crate::descriptor::descriptor(anytls.protocol()).supports_udp)(&anytls));
-    let vmess = node("x", NodeProtocol::VMess);
-    assert!(!(crate::descriptor::descriptor(vmess.protocol()).supports_udp)(&vmess));
+    assert!(crate::descriptor::carries_udp(
+        crate::descriptor::UdpPath::Own(&anytls)
+    ));
+    let mut vmess = node("x", NodeProtocol::VMess);
+    assert!(!crate::descriptor::carries_udp(
+        crate::descriptor::UdpPath::Own(&vmess)
+    ));
+    vmess.vmess_mut().unwrap().udp_over_tcp = true;
+    assert!(crate::descriptor::carries_udp(
+        crate::descriptor::UdpPath::Own(&vmess)
+    ));
     let hy2 = node("x", NodeProtocol::Hysteria2);
-    assert!((crate::descriptor::descriptor(hy2.protocol()).supports_udp)(&hy2));
+    assert!(crate::descriptor::carries_udp(
+        crate::descriptor::UdpPath::Own(&hy2)
+    ));
 }
 
 #[test]
@@ -486,7 +501,7 @@ async fn cancelled_last_quic_release_still_clears_the_client_slot() {
     let node = node("tuic-release", NodeProtocol::Tuic);
     let registry = OutboundRuntimeRegistry::build(std::slice::from_ref(&node)).unwrap();
     let runtime = registry.get(&node.id).unwrap();
-    let profiles = runtime.quic_flow_control_profiles().unwrap();
+    let profiles = runtime.quic().unwrap().flow_control_profiles();
     let client: Arc<FakeQuicClient> = runtime
         .quic_client(|| async { Ok(Arc::new(FakeQuicClient::default())) })
         .await
@@ -529,7 +544,7 @@ async fn cancelled_last_quic_release_still_clears_the_client_slot() {
     assert!(client.warm_released.load(Ordering::Acquire));
     assert!(Arc::ptr_eq(
         &profiles,
-        &runtime.quic_flow_control_profiles().unwrap()
+        &runtime.quic().unwrap().flow_control_profiles()
     ));
 }
 
@@ -566,7 +581,6 @@ async fn retirement_is_terminal_and_shutdown_remains_idempotent() {
     );
 }
 
-#[cfg(feature = "owned-tasks")]
 #[tokio::test]
 async fn native_terminal_rebuild_is_fresh_and_keeps_process_admission() {
     use futures_util::FutureExt as _;
@@ -583,6 +597,7 @@ async fn native_terminal_rebuild_is_fresh_and_keeps_process_admission() {
     .unwrap();
     let old = first.get(&node.id).unwrap();
     let held_dial = first.acquire_dial_permit().await;
+    #[cfg(feature = "rprx")]
     let held_carrier = old.acquire_vless_carrier().unwrap();
     first.shutdown().await;
     let (resumed, reused) = OutboundRuntimeRegistry::build_reusing_with_dial_ceiling(
@@ -601,14 +616,19 @@ async fn native_terminal_rebuild_is_fresh_and_keeps_process_admission() {
         &first.dial_ceiling_semaphore,
         &resumed.dial_ceiling_semaphore
     ));
+    #[cfg(feature = "rprx")]
     assert!(Arc::ptr_eq(
         &first.vless_carrier_semaphore,
         &resumed.vless_carrier_semaphore
     ));
     assert!(resumed.acquire_dial_permit().now_or_never().is_none());
+    #[cfg(feature = "rprx")]
     assert!(fresh.acquire_vless_carrier().is_err());
-    drop((held_dial, held_carrier));
+    drop(held_dial);
+    #[cfg(feature = "rprx")]
+    drop(held_carrier);
     assert!(resumed.acquire_dial_permit().now_or_never().is_some());
+    #[cfg(feature = "rprx")]
     assert!(fresh.acquire_vless_carrier().is_ok());
     let ProtocolRuntime::AnyTls(anytls) = &fresh.runtime else {
         panic!("AnyTLS expected")
@@ -616,7 +636,7 @@ async fn native_terminal_rebuild_is_fresh_and_keeps_process_admission() {
     assert!(!anytls.pool.is_retired());
     assert!(old.scope_tasks(async { Ok(()) }).await.is_err());
     let fork = resumed.fork_for_dns().unwrap();
-    assert!(fork.owns_tasks());
+    assert!(fork.own_node_tasks);
     resumed.shutdown().await;
     assert!(
         fork.get(&node.id)
@@ -628,7 +648,6 @@ async fn native_terminal_rebuild_is_fresh_and_keeps_process_admission() {
     fork.shutdown().await;
 }
 
-#[cfg(feature = "owned-tasks")]
 #[tokio::test]
 async fn native_generation_deposits_stop_without_closing_reused_node_tasks() {
     let node = canonical_node("moved-tasks");
@@ -687,7 +706,6 @@ async fn generation_shutdown_joins_background_jobs_without_native_tracking() {
     assert!(!generation.tasks_failed());
 }
 
-#[cfg(feature = "owned-tasks")]
 #[tokio::test]
 async fn ephemeral_close_reports_reaped_panic_but_not_intentional_abort() {
     for panic in [true, false] {
@@ -720,7 +738,6 @@ async fn ephemeral_close_reports_reaped_panic_but_not_intentional_abort() {
     }
 }
 
-#[cfg(feature = "owned-tasks")]
 #[tokio::test]
 async fn cancelled_ephemeral_close_retains_owner_until_joined() {
     use futures_util::FutureExt as _;
@@ -789,6 +806,81 @@ mod fallible_factory_tests {
             NodeRuntime::try_ephemeral(&node).unwrap_err(),
             "invalid-config-value",
             0,
+        );
+    }
+}
+
+#[cfg(feature = "socket-protect")]
+#[tokio::test]
+async fn network_transition_retires_quic_and_replaces_mutable_node_sessions() {
+    if crate::bootstrap::run_global_test_in_child(
+        "runtime::tests::network_transition_retires_quic_and_replaces_mutable_node_sessions",
+    ) {
+        return;
+    }
+    let quic = node("mobile", NodeProtocol::Tuic);
+    let any = node("tls", NodeProtocol::AnyTLS);
+    let previous = Arc::new(OutboundRuntimeRegistry::build(&[quic.clone(), any.clone()]).unwrap());
+    let cell = parking_lot::RwLock::new(previous.clone());
+    let old_node = previous.get(&quic.id).unwrap();
+    let old_pool = previous.get(&any.id).unwrap().anytls_pool().unwrap();
+    let cached = old_node
+        .quic_client(|| async { Ok(Arc::new(FakeQuicClient::default())) })
+        .await
+        .unwrap();
+    previous
+        .invalidate_network_state(|fresh| *cell.write() = fresh)
+        .await
+        .unwrap();
+    let next = cell.read().clone();
+    assert!(previous.is_shutdown() && !next.is_shutdown());
+    assert!(cached.warm_released.load(Ordering::Acquire));
+    assert!(!cached.force_closed.load(Ordering::Acquire));
+    assert!(!Arc::ptr_eq(
+        &old_pool,
+        &next.get(&any.id).unwrap().anytls_pool().unwrap()
+    ));
+    let fresh = next
+        .get(&quic.id)
+        .unwrap()
+        .quic_client(|| async { Ok(Arc::new(FakeQuicClient::default())) })
+        .await
+        .unwrap();
+    assert!(!Arc::ptr_eq(&cached, &fresh));
+    next.shutdown().await;
+}
+
+#[test]
+fn implicit_tls_preflight_precedes_runtime_reuse() {
+    for protocol in [
+        NodeProtocol::Hysteria2,
+        NodeProtocol::Tuic,
+        NodeProtocol::Juicity,
+        NodeProtocol::AnyTLS,
+    ] {
+        let mut n = node("implicit", protocol);
+        let first = OutboundRuntimeRegistry::build(std::slice::from_ref(&n)).unwrap();
+        if let Some(quic) = n.outbound.quic_mut() {
+            quic.disable_mtu_discovery = true;
+            let (_, reused) =
+                OutboundRuntimeRegistry::build_reusing(std::slice::from_ref(&n), 64, Some(&first))
+                    .unwrap();
+            assert!(reused.is_empty());
+        }
+        let tls = n.tls_mut().unwrap();
+        assert!(!tls.enabled && tls.alpn.is_empty());
+        tls.pin_sha256 = Some("private-pin".into());
+        let build = |n: &Node| {
+            OutboundRuntimeRegistry::build_reusing(std::slice::from_ref(n), 64, Some(&first))
+        };
+        assert!(matches!(build(&n), Err(RuntimeRegistryError::Tls(None))));
+        let tls = n.tls_mut().unwrap();
+        tls.pin_sha256 = None;
+        tls.ech_config_path = Some(format!("/missing-{}", uuid::Uuid::new_v4()));
+        let err = build(&n).unwrap_err();
+        assert!(!format!("{err:?}").contains("missing-"));
+        assert!(
+            matches!(err,RuntimeRegistryError::Tls(Some(e)) if e.kind()==std::io::ErrorKind::NotFound)
         );
     }
 }

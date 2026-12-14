@@ -39,7 +39,7 @@ pub(super) async fn mutate_conn(
     let mut conns = conn_map()?;
     let mut state = conns.get(key, MAP_LOCK)?.value;
     change(&mut state);
-    conns.insert(*key, FlowMapValue::new(state), 2 | MAP_LOCK)?;
+    conns.insert(key, &FlowMapValue::new(state), 2 | MAP_LOCK)?;
     Ok(())
 }
 
@@ -52,7 +52,7 @@ pub(super) async fn mutate_handoff(
     let mut handoffs = handoff_map()?;
     let mut entry = handoffs.get(key, MAP_LOCK)?.value;
     change(&mut entry);
-    handoffs.insert(*key, FlowMapValue::new(entry), 2 | MAP_LOCK)?;
+    handoffs.insert(key, &FlowMapValue::new(entry), 2 | MAP_LOCK)?;
     Ok(())
 }
 
@@ -65,7 +65,13 @@ pub(super) async fn await_conn(
 ) -> anyhow::Result<ConnState> {
     tokio::time::timeout(NETNS_TEST_TIMEOUT, async {
         loop {
-            let conn = handle.ebpf.read().await.conn_state_lookup(key)?;
+            let conn = handle
+                .ebpf
+                .read()
+                .await
+                .tc()
+                .unwrap()
+                .conn_state_lookup(key)?;
             if let Some(conn) = conn.filter(&ready) {
                 return Ok::<_, anyhow::Error>(conn);
             }

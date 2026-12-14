@@ -1,5 +1,7 @@
 //! Shared-source UDP against REAL sing-box inbounds (Shadowsocks legacy and
-//! 2022, Trojan, SOCKS5, AnyTLS, VLESS UoT v2 and H2MUX), through the public
+//! 2022, Trojan, SOCKS5, AnyTLS, VLESS UoT v2 and H2MUX, VMess UoT v2, and
+//! Trojan and VMess through a
+//! chain fronted by the SOCKS5 inbound), through the public
 //! `ProxyRegistry::prepare_shared_source` entry. Needs only `sing-box` (`HONK_SING_BOX_BIN`
 //! or PATH); every listener and peer is loopback.
 //!
@@ -194,6 +196,24 @@ fn protos(cert: &str, key: &str) -> Vec<Proto> {
     #[cfg(feature = "rprx")]
     {
         use honk_config::node::{VlessMultiplex, VlessUdpEncoding};
+        let port = free_port();
+        out.push(Proto {
+            name: "vmess-uot-v2",
+            inbound: listen(
+                "vmess",
+                port,
+                &format!(r#""users": [{{ "uuid": "{UUID}" }}]"#),
+            ),
+            node: node(
+                "vmess-uot-v2",
+                port,
+                OutboundConfig::Vmess(honk_config::node::VmessConfig {
+                    uuid: Some(UUID.into()),
+                    udp_over_tcp: true,
+                    ..Default::default()
+                }),
+            ),
+        });
         for (name, encoding, multiplex, mux) in [
             (
                 "vless-uot-v2",
@@ -317,7 +337,19 @@ async fn open(
 ) -> Result<Arc<dyn MultiTargetTransport>, String> {
     ProxyRegistry::default_resolver()
         .unwrap()
-        .prepare_shared_source(Arc::clone(runtime), target, domain, SETUP_TIMEOUT, false)
+        .prepare_shared_source(
+            Arc::clone(runtime),
+            target,
+            domain,
+            SETUP_TIMEOUT,
+            false,
+            honk_outbound::proxy::SharedSourceContext {
+                domain_id: 0,
+                client: "127.0.0.1:4567".parse().unwrap(),
+                reply_destination: None,
+                packet_source: None,
+            },
+        )
         .await
         .map_err(|error| format!("prepare: {error:#}"))?
         .commit()
@@ -476,11 +508,32 @@ async fn sing_box_shared_source_eim_eif_and_domain_matrix() {
     };
     let (a, b) = (peers.a.addr, peers.b.addr);
 
+    let mut cases: Vec<(&str, Vec<Node>)> = protos
+        .iter()
+        .map(|proto| (proto.name, vec![proto.node.clone()]))
+        .collect();
+    let hop = |name: &str| {
+        protos
+            .iter()
+            .find(|proto| proto.name == name)
+            .unwrap()
+            .node
+            .clone()
+    };
+    let (front, exit) = (hop("socks5"), hop("trojan"));
+    let via = Node::chain_from_nodes("via", &[&front, &exit]).expect("bind UDP chain");
+    cases.push(("trojan via socks5 chain", vec![via, front, exit]));
+    #[cfg(feature = "rprx")]
+    {
+        let (front, exit) = (hop("socks5"), hop("vmess-uot-v2"));
+        let via = Node::chain_from_nodes("via", &[&front, &exit]).unwrap();
+        cases.push(("vmess-uot-v2 via socks5 chain", vec![via, front, exit]));
+    }
+
     let mut matrix = Vec::new();
-    for proto in &protos {
-        let nodes = [proto.node.clone()];
-        let registry = Arc::new(OutboundRuntimeRegistry::build(&nodes).unwrap());
-        let runtime = registry.get(&proto.node.id).unwrap();
+    for (name, nodes) in &cases {
+        let registry = Arc::new(OutboundRuntimeRegistry::build(nodes).unwrap());
+        let runtime = registry.get(&nodes[0].id).unwrap();
         let (eim, eif) = eim_eif(&runtime, &peers).await;
         let rows = [
             ("EIM a,b,a,b numeric", eim),
@@ -543,7 +596,7 @@ async fn sing_box_shared_source_eim_eif_and_domain_matrix() {
             ),
         ];
         for (label, result) in rows {
-            matrix.push((proto.name, label, result));
+            matrix.push((*name, label, result));
         }
         registry.shutdown().await;
     }

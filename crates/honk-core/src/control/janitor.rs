@@ -18,14 +18,21 @@
 //! 85%, and every two-second tick / 4096 candidates under pressure. A bounded
 //! auxiliary scan keeps that aggressive cadence until its backlog is drained.
 
+use super::TcKernelController;
 use super::connection::TcpFlowPins;
 use super::udp_endpoint::UdpEndpointPool;
-use crate::ebpf::{EbpfBackend, RETIRE_BATCH_CAPACITY};
+#[cfg(test)]
+use crate::ebpf::EbpfBackend;
+use crate::ebpf::RETIRE_BATCH_CAPACITY;
 use health::{AuxMap, HealthLatches};
-use honk_ebpf_common::conn::{BpfStatsKey, MAX_CONN_STATE_NUM};
+#[cfg(test)]
+use honk_ebpf_common::conn::BpfStatsKey;
+use honk_ebpf_common::conn::MAX_CONN_STATE_NUM;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{RwLock, watch};
+#[cfg(test)]
+use tokio::sync::RwLock;
+use tokio::sync::watch;
 use tracing::{debug, error, info, warn};
 
 /// Janitor tick interval: 2 seconds.
@@ -134,7 +141,7 @@ struct PressureState {
 /// Runs background cleanup of stale eBPF map entries to prevent map overflow
 /// and memory pressure. The janitor adapts its behaviour based on map pressure.
 pub struct BpfJanitor {
-    ebpf: Arc<RwLock<Box<dyn EbpfBackend>>>,
+    tc: Arc<TcKernelController>,
     tcp_flow_pins: Arc<TcpFlowPins>,
     udp_pool: Option<Arc<UdpEndpointPool>>,
     scan_cursors: [Arc<parking_lot::Mutex<crate::ebpf::FlowScanCursor>>; 3],
@@ -142,16 +149,17 @@ pub struct BpfJanitor {
     blocking_read_hook: Option<Arc<dyn Fn() + Send + Sync>>,
     #[cfg(test)]
     before_delete_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Lets a test that counts candidates per tick lift the wall-clock scan
+    /// budget, which a loaded debug build trips at random.
+    #[cfg(test)]
+    unbounded_scan_time: bool,
 }
 
 impl BpfJanitor {
     /// Create a new janitor bound to the given eBPF backend.
-    pub(super) fn new(
-        ebpf: Arc<RwLock<Box<dyn EbpfBackend>>>,
-        tcp_flow_pins: Arc<TcpFlowPins>,
-    ) -> Self {
+    pub(super) fn new(tc: Arc<TcKernelController>, tcp_flow_pins: Arc<TcpFlowPins>) -> Self {
         Self {
-            ebpf,
+            tc,
             tcp_flow_pins,
             udp_pool: None,
             scan_cursors: std::array::from_fn(|_| Arc::default()),
@@ -159,6 +167,8 @@ impl BpfJanitor {
             blocking_read_hook: None,
             #[cfg(test)]
             before_delete_hook: None,
+            #[cfg(test)]
+            unbounded_scan_time: false,
         }
     }
 

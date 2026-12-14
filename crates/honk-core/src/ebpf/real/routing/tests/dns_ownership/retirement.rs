@@ -37,15 +37,6 @@ fn proxy_fixture() -> (RealEbpfBackend, RoutingPushPlan, TproxyListeners) {
     )])
 }
 
-fn now_ns() -> u64 {
-    let mut time: libc::timespec = unsafe { mem::zeroed() };
-    assert_eq!(
-        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut time) },
-        0
-    );
-    time.tv_sec as u64 * 1_000_000_000 + time.tv_nsec as u64
-}
-
 // Debug projections include every value field, not repr(C) padding bytes.
 fn owned_values(backend: &RealEbpfBackend, key: &TuplesKey) -> String {
     format!(
@@ -130,7 +121,7 @@ fn retirement_fence_refuses_forward_reverse_and_reply_writers_without_mutation()
                         "lan_ingress_l2"
                     };
                     seed(&backend, publisher, &key, src, dst);
-                    let old = now_ns().saturating_sub(2_000_000_000);
+                    let old = super::now_ns().saturating_sub(2_000_000_000);
                     let mut state = backend.conn_state_lookup(&key).unwrap().unwrap();
                     state.last_seen_ns = old;
                     backend.udp_conn_state_store(&key, &state).unwrap();
@@ -398,9 +389,9 @@ fn final_56_bit_incarnation_survives_tcp_carrier_and_exhaustion_stays_closed() {
                 );
                 let sequence = Array::<_, FlowIncarnationSequence>::try_from(
                     backend
-                        .bpf()
+                        .maps()
                         .unwrap()
-                        .map("FLOW_INCARNATION_SEQUENCE")
+                        .get("FLOW_INCARNATION_SEQUENCE")
                         .unwrap(),
                 )
                 .unwrap()
@@ -430,21 +421,16 @@ fn actual_expiry_hints_preserve_kernel_entries_and_batch_revalidates_ownership()
     isolated(|| {
         // A fresh VM may have <120s uptime. Wait once for a genuine old
         // monotonic timestamp, rather than fabricating a future/wrapped age.
-        let wait_ns = 121_000_000_000u64.saturating_sub(now_ns());
+        let wait_ns = 121_000_000_000u64.saturating_sub(super::now_ns());
         if wait_ns != 0 {
             std::thread::sleep(Duration::from_nanos(wait_ns));
         }
         let (src, dst) = PEERS[0];
         for side in ["lan_ingress_l2", "wan_egress_l2"] {
             let (mut backend, _, _listeners) = proxy_fixture();
-            let mut ring = RingBuf::try_from(
-                backend
-                    .bpf_mut()
-                    .unwrap()
-                    .take_map("EVENT_RINGBUF")
-                    .unwrap(),
-            )
-            .unwrap();
+            let mut ring =
+                RingBuf::try_from(backend.maps_mut().unwrap().remove("EVENT_RINGBUF").unwrap())
+                    .unwrap();
             let mut keys = [TuplesKey::default(); 3];
             let mut owners = [0; 3];
             for index in 0..3 {
@@ -497,7 +483,7 @@ fn actual_expiry_hints_preserve_kernel_entries_and_batch_revalidates_ownership()
             assert_ne!(handoff(&backend, &keys[1]).incarnation, owners[1]);
             // Delay another hint across refresh of the same incarnation.
             let mut refreshed = backend.conn_state_lookup(&keys[2]).unwrap().unwrap();
-            refreshed.last_seen_ns = now_ns() - 2_000_000_000;
+            refreshed.last_seen_ns = super::now_ns() - 2_000_000_000;
             backend.udp_conn_state_store(&keys[2], &refreshed).unwrap();
             let bytes = packet(src, dst, IPPROTO_UDP, keys[2].src_port, 443, 19, 0);
             assert_eq!(
@@ -517,21 +503,21 @@ fn actual_expiry_hints_preserve_kernel_entries_and_batch_revalidates_ownership()
                             key: keys[0],
                             kind: RetireKind::ExpiryHint {
                                 incarnation: owners[0],
-                                now_ns: now_ns(),
+                                now_ns: super::now_ns(),
                             },
                         },
                         RetireRequest {
                             key: keys[1],
                             kind: RetireKind::ExpiryHint {
                                 incarnation: owners[1],
-                                now_ns: now_ns(),
+                                now_ns: super::now_ns(),
                             },
                         },
                         RetireRequest {
                             key: keys[2],
                             kind: RetireKind::ExpiryHint {
                                 incarnation: owners[2],
-                                now_ns: now_ns(),
+                                now_ns: super::now_ns(),
                             },
                         },
                     ],
@@ -611,7 +597,7 @@ fn assert_claim_fence(backend: &RealEbpfBackend, key: &TuplesKey) {
         })
     );
     assert_eq!(
-        Array::<_, u32>::try_from(backend.bpf().unwrap().map("RETIRE_ACTIVE").unwrap())
+        Array::<_, u32>::try_from(backend.maps().unwrap().get("RETIRE_ACTIVE").unwrap())
             .unwrap()
             .get(&0, 0)
             .unwrap(),
@@ -676,7 +662,7 @@ fn controlled_pre_fence_udp_claim_completes_terminally_then_retires_and_republis
         // Aborted is eligible immediately. For a successful publication,
         // advance only the supplied expiry clock past its normal timeout.
         let expiry_clock = if published.state == UdpDecisionState::Aborted as u8 {
-            now_ns()
+            super::now_ns()
         } else {
             published.last_seen_ns + UDP_CONN_STATE_TIMEOUT_NS + 1
         };
@@ -753,7 +739,7 @@ fn controlled_udp_abort_retains_owned_metadata_until_fenced_retirement_then_repu
             key,
             RetireKind::ExpiryHint {
                 incarnation,
-                now_ns: now_ns(),
+                now_ns: super::now_ns(),
             },
         );
         assert_eq!(
@@ -859,7 +845,7 @@ fn controlled_udp_abort_preserves_foreign_auxiliaries_and_newer_owner() {
                 key,
                 RetireKind::ExpiryHint {
                     incarnation,
-                    now_ns: now_ns(),
+                    now_ns: super::now_ns(),
                 },
             );
             assert_eq!(counts, RetireCounts::default());
@@ -886,7 +872,7 @@ fn udp_preparing_and_aborted_followers_do_not_renew_claim_timestamp() {
     isolated(|| {
         // Keep the age strictly above lazy refresh and below UDP expiry, even
         // in a guest booted immediately before this exact test selection.
-        let wait_ns = 3_000_000_000u64.saturating_sub(now_ns());
+        let wait_ns = 3_000_000_000u64.saturating_sub(super::now_ns());
         if wait_ns != 0 {
             std::thread::sleep(Duration::from_nanos(wait_ns));
         }
@@ -904,7 +890,7 @@ fn udp_preparing_and_aborted_followers_do_not_renew_claim_timestamp() {
                 } else {
                     0
                 };
-                preparing.last_seen_ns = now_ns() - 2_000_000_000;
+                preparing.last_seen_ns = super::now_ns() - 2_000_000_000;
                 backend.udp_conn_state_store(&key, &preparing).unwrap();
                 assert_eq!(
                     run(&backend, side, &bytes, SkbInput::default()).verdict,

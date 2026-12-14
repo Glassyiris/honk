@@ -3,11 +3,13 @@ use honk_config::parser::{check_dae_source, parse_dae_sources};
 
 impl Worker {
     pub(super) async fn validate(&self, request: ValidationRequest) -> Result<Value, ApiError> {
-        let active = self.active.read().await.clone();
+        let active = self.active.load().config.clone();
         let log_files = self.log_files.clone();
-        let generation = self.diagnostics.read().generation;
+        let startup_downgrades = self.startup_downgrades.clone();
+        let generation = self.active.load().generation;
         let instance = self.service.instance_id.clone();
         let store = self.store.clone();
+        let profile = self.service.profile;
         let accepted = self.service.sources.accepted.read().clone();
         let data_dir = self.data_dir.clone();
         let deferred = if request.mode == "syntax" {
@@ -45,9 +47,9 @@ impl Worker {
                             check_dae_source(path,content)?;
                         }
                     }
-                    let validated=offline::validate_for_coordinator(loaded,store.dependency_root(),&active,&data_dir,SourceLimits::DEFAULT,&mut diagnostics,&deferred,None,&documents)?;
+                    let validated=offline::validate_for_coordinator(profile,loaded,store.dependency_root(),&active,&data_dir,SourceLimits::DEFAULT,&mut diagnostics,&deferred,None,&documents)?;
                     // A save of this candidate would be refused; a dry run only warns.
-                    diagnostics.extend(restart_diagnostics(&active,&validated.config,&log_files,&validated.sources[0].source,Severity::Warning));
+                    diagnostics.extend(restart_diagnostics(&active,&validated.config,&log_files,&startup_downgrades,&validated.sources[0].source,Severity::Warning));
                     Ok(LoadedConfig {config:validated.config,sources:validated.sources})
                 })()};
             if let Err(error)=&result {
@@ -63,12 +65,14 @@ impl Worker {
     }
 
     pub(super) async fn candidate_check(&self) -> Result<CandidateCheck, ApiError> {
-        let active = self.active.read().await.clone();
+        let active = self.active.load().config.clone();
         Ok(CandidateCheck {
+            profile: self.service.profile,
             store: self.store.clone(),
             secrets: self.service.secrets_with(&active),
             active,
             log_files: self.log_files.clone(),
+            startup_downgrades: self.startup_downgrades.clone(),
             data_dir: self.data_dir.clone(),
             deferred: self
                 .subscriptions
@@ -81,11 +85,13 @@ impl Worker {
 
 /// What a candidate validates against, captured before blocking work.
 pub(super) struct CandidateCheck {
+    pub(super) profile: crate::native_api::AdmissionProfile,
     pub(super) store: SourceStore,
     /// The set the source listing's `writable` uses, so a write it offers is not refused here.
     pub(super) secrets: ListenerSecrets,
     pub(super) active: Arc<Config>,
     pub(super) log_files: LogFiles,
+    pub(super) startup_downgrades: StartupDowngrades,
     pub(super) data_dir: PathBuf,
     pub(super) deferred: Vec<honk_config::subscription::Subscription>,
 }
@@ -105,6 +111,7 @@ impl CandidateCheck {
         let active = &self.active;
         let parsed_sources = loaded.sources.clone();
         let validated = offline::validate_for_coordinator(
+            self.profile,
             loaded,
             self.store.dependency_root(),
             active,
@@ -184,6 +191,7 @@ impl CandidateCheck {
             active,
             &validated.config,
             &self.log_files,
+            &self.startup_downgrades,
             &written.source,
             Severity::Error,
         );
@@ -251,25 +259,31 @@ pub(super) fn restart_diagnostics(
     active: &Config,
     candidate: &Config,
     log_files: &LogFiles,
+    startup_downgrades: &StartupDowngrades,
     source: &honk_config::diagnostic::SourceRef,
     severity: Severity,
 ) -> Vec<DetailedDiagnostic> {
     use honk_config::diagnostic::{SafeValue, SettingPath, SettingSegment};
 
-    crate::control::restart_required_fields(active, candidate, log_files)
-        .into_iter()
-        .map(|field| {
-            let mut diagnostic = DetailedDiagnostic::warning(
-                "restart-required",
-                source.clone(),
-                SettingPath(field.path.split('.').map(SettingSegment::Field).collect()),
-                SafeValue::Empty,
-                field.message,
-            );
-            diagnostic.severity = severity;
-            diagnostic
-        })
-        .collect()
+    crate::control::reload::restart_required_fields(
+        active,
+        candidate,
+        log_files,
+        startup_downgrades,
+    )
+    .into_iter()
+    .map(|field| {
+        let mut diagnostic = DetailedDiagnostic::warning(
+            "restart-required",
+            source.clone(),
+            SettingPath(field.path.split('.').map(SettingSegment::Field).collect()),
+            SafeValue::Empty,
+            field.message,
+        );
+        diagnostic.severity = severity;
+        diagnostic
+    })
+    .collect()
 }
 
 fn is_limit(error: &honk_config::error::DetailedConfigError) -> bool {

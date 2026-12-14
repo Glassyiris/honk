@@ -1,4 +1,3 @@
-use super::score::started_score_reporter_count;
 use super::*;
 
 #[tokio::test]
@@ -31,36 +30,37 @@ async fn relay_outcome_is_settled_once_even_when_retirement_fails() -> anyhow::R
                 config.routing.default_outbound = "score".into();
                 config.global.dial_mode = "ip".into();
                 let router = Router::from_config(&config.routing)?;
-                let plane = ControlPlane::new(
+                let plane = ControlPlane::new_with_dns(
                     config,
                     Box::new(crate::ebpf::mock::MockEbpfBackend::new()),
                     router,
                     Arc::new(ProxyRegistry::default_resolver()?),
-                    DnsResolver::new(&honk_config::dns::DnsConfig::default())?,
                     test_dns_forwarder(),
                 )?;
                 let handle = plane.spawn_handle();
                 let (fatal_tx, mut removal_errors) = mpsc::unbounded_channel();
                 let removals = spawn_retirement_worker(
                     Arc::clone(&plane.udp_pool),
-                    Arc::clone(&handle.ebpf),
+                    handle.tc_kernel.clone().unwrap(),
                     Arc::clone(&handle.connection_tracker),
                     fatal_tx,
                     Arc::clone(&handle.tcp_flow_pins),
                     Arc::clone(&handle.retirement),
                 );
-                let manager = handle.group_manager.read().clone();
-                let seed = manager
-                    .feedback_for_node(
-                        nodes[0].id,
-                        crate::group::ScoreSelectionContext::aggregate(
-                            SelectionNetwork::Tcp,
-                            ProbeDomain::Tcp,
-                            IpVersion::V4,
-                        ),
-                    )
-                    .unwrap()
-                    .start();
+                let manager = handle.published.load().group_manager.clone();
+                let seed = crate::observe::meter::CoreFlowMeter::admit(
+                    &(manager
+                        .score_route_for_node(
+                            nodes[0].id,
+                            crate::group::ScoreSelectionContext::aggregate(
+                                SelectionNetwork::Tcp,
+                                ProbeDomain::Tcp,
+                                IpVersion::V4,
+                            ),
+                        )
+                        .unwrap()),
+                )
+                .unwrap();
                 seed.setup_succeeded();
                 seed.tx(1);
                 seed.rx(1);
@@ -101,19 +101,9 @@ async fn relay_outcome_is_settled_once_even_when_retirement_fails() -> anyhow::R
                 let result = serving.await?;
                 assert_eq!(result.is_err(), retirement_fails);
                 let counters = manager.score_budget_counters("score", SelectionNetwork::Tcp);
-                assert_eq!(counters.spent, 1, "fixture must execute a scored trial");
-                assert_eq!(
-                    (
-                        counters.trial_success,
-                        counters.trial_failure,
-                        counters.trial_cancelled
-                    ),
-                    (u64::from(!relay_fails), u64::from(relay_fails), 0),
-                );
-                assert_eq!(
-                    handle.stats.snapshot()["score"].errors,
-                    u32::from(relay_fails)
-                );
+                assert_eq!(counters.business_starts, 2);
+                assert_eq!(counters.trial_starts, 0);
+                assert_eq!(handle.stats.snapshot()["score"].errors, 0);
                 if retirement_fails {
                     assert!(
                         tokio::time::timeout(Duration::from_millis(20), async {
@@ -127,7 +117,7 @@ async fn relay_outcome_is_settled_once_even_when_retirement_fails() -> anyhow::R
                         "failed retirement must not replenish the pool"
                     );
                 }
-                let runtime = handle.runtime_registry.read().clone();
+                let runtime = handle.published.load().runtime_registry.clone();
                 runtime.shutdown().await;
                 plane.udp_pool.shutdown().await;
                 handle.retirement.sink.lock().take();
@@ -138,68 +128,6 @@ async fn relay_outcome_is_settled_once_even_when_retirement_fails() -> anyhow::R
         Ok::<_, anyhow::Error>(())
     })
     .await?
-}
-
-#[test]
-fn pending_warm_refill_refunds_trial_without_starting_business() {
-    let nodes = [
-        Node::from_share_link("socks5://127.0.0.1:1080#a").unwrap(),
-        Node::from_share_link("socks5://127.0.0.1:1081#b").unwrap(),
-    ];
-    let group = honk_config::group::Group {
-        name: "score".into(),
-        policy: honk_config::group::GroupPolicy::Score,
-        nodes: nodes.iter().map(|node| node.id).collect(),
-        ..Default::default()
-    };
-    let manager = crate::group::GroupManager::new(&[group], &nodes);
-    // Trials only serve challengers trailing the selection's completions.
-    let seed = manager
-        .feedback_for_node(
-            nodes[0].id,
-            crate::group::ScoreSelectionContext::aggregate(
-                SelectionNetwork::Tcp,
-                ProbeDomain::Tcp,
-                IpVersion::V4,
-            ),
-        )
-        .unwrap()
-        .start();
-    seed.setup_succeeded();
-    seed.tx(1);
-    seed.rx(1);
-    seed.finish(crate::group::ScoreOutcome::Success);
-    let context = tcp_score_context("192.0.2.1:443".parse().unwrap(), None, IpVersion::V4);
-    let mut plan = manager.selection_plan_for_target("score", &context);
-    let attempt = plan.entries[0].feedback.take().unwrap();
-    drop(plan);
-    assert!(attempt.continuation().is_err());
-    assert_eq!(
-        manager
-            .score_budget_counters("score", SelectionNetwork::Tcp)
-            .reserved,
-        1
-    );
-    let warm = attempt.start_warmup(context.clone());
-    warm.setup_succeeded();
-    warm.tx(1);
-    warm.rx(1);
-    warm.finish(crate::group::ScoreOutcome::Success);
-    let refill = warm.start_warmup(context);
-    refill.setup_succeeded();
-    refill.finish_setup_only();
-    let counters = manager.score_budget_counters("score", SelectionNetwork::Tcp);
-    assert_eq!(
-        (
-            counters.business_starts,
-            counters.spent,
-            counters.reserved,
-            counters.refunded
-        ),
-        (0, 0, 0, 1)
-    );
-    assert_eq!(counters.cold_available, counters.cold_allowance);
-    assert_eq!(manager.score_state().root_business_starts(), 0);
 }
 
 #[tokio::test]
@@ -229,10 +157,16 @@ async fn client_reset_preserves_score_availability_but_upstream_reset_revokes_ta
             let manager = crate::group::GroupManager::new(&[group], std::slice::from_ref(&node));
             let address = "127.0.0.1:443".parse().unwrap();
             let context = tcp_score_context(address, None, IpVersion::V4);
-            let feedback = manager.feedback_for_node(node.id, context.clone()).unwrap();
-            feedback.start().finish(ScoreOutcome::Timeout);
+            let feedback = || {
+                manager
+                    .score_route_for_node(node.id, context.clone())
+                    .unwrap()
+            };
+            crate::observe::meter::CoreFlowMeter::admit(&feedback())
+                .unwrap()
+                .finish(ScoreOutcome::Timeout);
             for _ in 0..4 {
-                let seed = feedback.start();
+                let seed = crate::observe::meter::CoreFlowMeter::admit(&feedback()).unwrap();
                 seed.setup_succeeded();
                 seed.tx(1);
                 seed.rx(1);
@@ -255,17 +189,13 @@ async fn client_reset_preserves_score_availability_but_upstream_reset_revokes_ta
                 ),
                 (1, 0)
             );
-            let reporter = feedback.start();
+            let reporter = crate::observe::meter::CoreFlowMeter::admit(&feedback()).unwrap();
             reporter.setup_succeeded();
             let progress = relay::RelayProgress {
                 upload: Arc::new(AtomicU64::new(0)),
                 download: Arc::new(AtomicU64::new(0)),
-                outbound_upload: None,
-                outbound_download: None,
-                first_response: Some(Arc::new({
-                    let reporter = reporter.clone();
-                    move || reporter.first_response()
-                })),
+                outbound: None,
+                first_response: None,
                 on_transfer: Some(Arc::new({
                     let reporter = reporter.clone();
                     move |up, down| {
@@ -320,8 +250,8 @@ async fn client_reset_preserves_score_availability_but_upstream_reset_revokes_ta
                     after_counts.usable_selections - before_counts.usable_selections,
                     after_counts.provisional_selections - before_counts.provisional_selections,
                 ),
-                if client_reset { (1, 0) } else { (0, 1) },
-                "only an upstream reset revokes observed usability for the next target flow"
+                (1, 0),
+                "one target reset cannot invalidate factual node availability"
             );
         }
     })
@@ -361,35 +291,79 @@ fn tcp_score_context_uses_target_family_not_health_family() {
 }
 
 #[test]
-fn unpack_tcp_score_plan_deduplicates_shared_leaf_metadata() {
-    let node = Node {
-        id: uuid::Uuid::new_v4(),
-        name: "shared".into(),
+fn tcp_candidates_keep_first_row_per_dial_path() {
+    use crate::control::reload::{OutboundConstraint, resolve_outbound_plan_for_target};
+    use honk_outbound::group::{DialKey, ScoreAttribution};
+
+    let node = Node::from_share_link("socks5://127.0.0.1:1080#shared").unwrap();
+    let exit = Node::from_share_link("socks5://127.0.0.1:1081#exit").unwrap();
+    let mut groups = ["outer", "duplicate", "via"]
+        .map(|name| Group {
+            name: name.into(),
+            policy: GroupPolicy::Score,
+            final_outbound: Some("leaf".into()),
+            exit: (name == "via").then(|| exit.name.clone()),
+            ..Default::default()
+        })
+        .to_vec();
+    groups.push(Group {
+        name: "leaf".into(),
+        policy: GroupPolicy::Score,
+        nodes: vec![node.id],
+        ..Default::default()
+    });
+    let config = Config {
+        nodes: vec![node.clone(), exit.clone()],
+        groups,
         ..Default::default()
     };
-    let plan = crate::control::reload::ResolvedScorePlan {
-        mode: SelectionPlanMode::ColdUrlTest,
-        nodes: vec![node.clone(), node],
-        health_family: IpVersion::V4,
-        feedback: vec![None, None],
-        selection_chains: vec![
-            vec!["outer".into(), "shared".into()],
-            vec!["duplicate".into(), "shared".into()],
-        ],
-        final_owners: vec![Vec::new(), Vec::new()],
-        #[cfg(feature = "native-api")]
-        observation: None,
+    let manager = GroupManager::new(&config.groups, &config.nodes);
+    let context = tcp_score_context("192.0.2.1:443".parse().unwrap(), None, IpVersion::V4);
+    let resolve = |name| {
+        resolve_outbound_plan_for_target(&config, &manager, name, &context, OutboundConstraint::Any)
     };
-    let (nodes, mode, feedback, selection_chains, _, family) = unpack_tcp_score_plan(plan);
-
-    assert_eq!(nodes.len(), 1);
-    assert_eq!(mode, SelectionPlanMode::ColdUrlTest);
-    assert!(feedback.is_empty());
+    let mut plan = resolve("outer");
+    plan.mode = SelectionPlanMode::ColdUrlTest;
+    for name in ["via", "duplicate"] {
+        let extra = resolve(name);
+        assert_eq!(extra.candidates.len(), 1);
+        plan.candidates.extend(extra.candidates);
+    }
+    assert_eq!(plan.candidates.len(), 3);
+    let bare = DialKey::Node(node.id);
     assert_eq!(
-        selection_chains[&nodes[0].id],
-        ["outer".to_owned(), "shared".to_owned()]
+        plan.candidates[2].target.key(),
+        bare,
+        "fixture must repeat the bare key"
     );
-    assert_eq!(family, IpVersion::V4);
+
+    retain_tcp_candidates(&mut plan.candidates, 3, None);
+    assert_eq!(plan.candidates.len(), 2);
+    assert_eq!(plan.mode, SelectionPlanMode::ColdUrlTest);
+    assert_eq!(plan.health_family, IpVersion::V4);
+    assert_eq!(plan.candidates[0].target.key(), bare);
+    let via = plan.candidates[1].target.key();
+    let DialKey::Route(route) = via else {
+        panic!("the same leaf through the exit must keep its own dial key");
+    };
+    assert_eq!(plan.candidates[1].target.node.id, node.id);
+    assert_eq!(route.leaf(), node.id);
+    assert_eq!(route.hops(), [node.id, exit.id]);
+
+    for (row, (key, root)) in plan.candidates.iter().zip([(bare, "outer"), (via, "via")]) {
+        assert_eq!(row.target.key(), key);
+        let attempt = row.feedback.as_ref().unwrap();
+        assert_eq!(attempt.context(), &context);
+        assert_eq!(
+            attempt.attributions().cloned().collect::<Vec<_>>(),
+            [root, "leaf"].map(|group| ScoreAttribution {
+                group: group.into(),
+                node_id: node.id,
+            })
+        );
+        assert_eq!(row.selection_chain, [root, "leaf", "shared"]);
+        assert_eq!(row.final_owners, [root]);
+    }
 }
 
 #[test]
@@ -415,10 +389,21 @@ fn timeout_helper_finishes_started_reporter_before_abort_drop() {
     let manager = crate::group::GroupManager::new(&[group], &nodes);
     let context = tcp_score_context("192.0.2.1:443".parse().unwrap(), None, IpVersion::V4);
     let feedback = manager
-        .feedback_for_node(nodes[0].id, context.clone())
+        .score_route_for_node(nodes[0].id, context.clone())
         .unwrap();
-    let reporters = parking_lot::Mutex::new(vec![feedback.start()]);
-    assert_eq!(started_score_reporter_count(&reporters), 1);
+    let fresh = || {
+        manager
+            .score_route_for_node(nodes[0].id, context.clone())
+            .unwrap()
+    };
+    let reporters = parking_lot::Mutex::new(vec![(
+        crate::observe::meter::CoreFlowMeter::admit(&(feedback)).unwrap(),
+        false,
+    )]);
+    for _ in 0..2 {
+        let f = crate::observe::meter::CoreFlowMeter::admit(&fresh()).unwrap();
+        f.finish(crate::group::ScoreOutcome::Timeout);
+    }
     timeout_started_score_reporters(&reporters);
     drop(reporters);
 

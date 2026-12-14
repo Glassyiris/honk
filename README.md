@@ -4,7 +4,7 @@
 
 **An experimental transparent-proxy engine for Linux, written in Rust.**
 
-**[Documentation](doc/README.md)** / **[Web UI demo](https://demo.daeuniverse.org/)** / **[Releases](https://github.com/daeuniverse/honk/releases)**
+**[Documentation](https://daeuniverse.org/honk/)** / **[Web UI demo](https://demo.daeuniverse.org/)** / **[Releases](https://github.com/daeuniverse/honk/releases)**
 
 English / [简体中文](README.zh.md)
 
@@ -18,9 +18,9 @@ honk follows the design of dae's eBPF datapath and configuration syntax, and of 
 
 ## Capabilities
 
-- Transparent TCP/UDP for LAN-forwarded and host-originated traffic through TC eBPF, `dae0`/`daens`, and compiled routing.
-- Outbounds: SOCKS5, Shadowsocks/2022, Trojan, AnyTLS, Hysteria2, TUIC, Juicity, VMess, VLESS, `direct`, and `block`. Trojan/VMess/VLESS support H2 XHTTP (`packet-up`, `stream-up`, `stream-one`); VMess is TCP-only. See [protocol limits](doc/en/reference/nodes.md).
-- Groups: Selector (the default), URLTest, LoadBalance, Fallback, and Score. Score uses business observations and bounded validation; see [group policies](doc/en/reference/groups.md#score-policy).
+- Transparent TCP/UDP for LAN-forwarded and host-originated traffic through TC eBPF, `dae0`/`daens`, and compiled routing. An explicitly configured [XDP backend](doc/en/design/datapath.md#full-xdp-startup) provides Endpoint execution with no automatic fallback.
+- Outbounds include SOCKS5, Shadowsocks/2022, Trojan, AnyTLS, Hysteria2, TUIC, Juicity, VMess, VLESS, single-peer WireGuard, `direct`, and `block`. Trojan, VMess, and VLESS support H2 XHTTP (`packet-up`, `stream-up`, `stream-one`). VMess supports opt-in UDP over TCP (UoT v2). [Proxy chains](doc/en/reference/nodes.md#proxy-chains) (`front -> land`) carry TCP through two to four supported proxies. UDP chains require a compatible prefix and an eligible Trojan, VMess UoT v2, native VLESS or QUIC exit. See [protocol limits](doc/en/reference/nodes.md).
+- Groups: Selector (the default), URLTest, LoadBalance, Fallback, and Score. Score uses business observations and bounded validation; see [group policies](doc/en/reference/groups.md#score-policy). A group [`exit`](doc/en/reference/groups.md#exit) appends a fixed exit to the selected path. Multi-hop UDP follows the same hop requirements as a chain.
 - DNS: UDP, TCP, DoT, DoH, DoQ, and DoH3 upstreams, optionally through a node or group, with routing and caching.
 - Configuration and control: dae syntax, subscriptions, reload, a Clash-compatible REST/WebSocket API, and the `honk-tool` CLI toolbox.
 
@@ -36,9 +36,9 @@ Download an archive for your platform from [Releases](https://github.com/daeuniv
 | `native-api` | Yes | No | No |
 | `clash-api` | No | Yes | No |
 
-Every build comes as a static musl binary; `full` also comes linked against glibc (`gnu`). Archives with `stock` in the name use the system allocator instead of mimalloc. Each release's Downloads section lists checksums and provenance.
+Every build comes as a static musl binary; `full` also comes linked against glibc (`gnu`). Archives with `stock` in the name use the system allocator instead of jemalloc. Each release's Downloads section lists checksums and provenance.
 
-For OpenWrt, use the [daeuniverse package feed](https://openwrt.daeuniverse.org/en/).
+Packages for Debian, Ubuntu, Fedora, openSUSE and Arch Linux are covered in the [installation guide](https://daeuniverse.org/honk/installation/). For OpenWrt, use the [daeuniverse package feed](https://daeuniverse.org/openwrt/).
 
 For source builds, follow [Build from source](doc/en/how-to-start.md#build-from-source). Release binaries embed eBPF; plain `cargo build --release` does not enable the real datapath.
 
@@ -51,11 +51,11 @@ honk works with two kinds of web UI:
 - [doona](https://github.com/Zakkaus/doona) uses the native API, which adds observations, diagnostics and configuration editing. doona lite is a lighter preview edition. Try the [demo](https://demo.daeuniverse.org/) or the [lite demo](https://demo.daeuniverse.org/lite/).
 - Clash dashboards such as [zashboard](https://github.com/Zephyruso/zashboard) use the Clash-compatible API.
 
-![doona Activity page with traffic charts and status cards](https://doona.daeuniverse.org/screenshots/en/activity-light.webp)
+![doona Activity page with traffic charts and status cards](https://daeuniverse.org/doona/screenshots/en/activity-light.webp)
 
-![doona lite Nodes page](https://doona.daeuniverse.org/images/lite-nodes-light.webp)
+![doona lite Nodes page](https://daeuniverse.org/doona/images/lite-nodes-light.webp)
 
-For doona, enable `experimental.native_api` and set `ui: 'embedded'` in a `full` build, or `ui: 'embedded-lite'` for doona lite; the [doona quick start](https://doona.daeuniverse.org/en/quick-start.html) walks through it. A `native-api` build can serve a separately [installed doona](https://doona.daeuniverse.org/en/install.html) from its directory instead. For a Clash dashboard, set `experimental.clash_api`; honk downloads zashboard on first start. The [experimental settings](doc/en/reference/experimental.md) list every field of both.
+For doona, enable `experimental.native_api` and set `ui: 'embedded'` in a `full` build, or `ui: 'embedded-lite'` for doona lite; the [doona quick start](https://daeuniverse.org/doona/quick-start) walks through it. A `native-api` build can serve a separately [installed doona](https://daeuniverse.org/doona/install) from its directory instead. For a Clash dashboard, set `experimental.clash_api`; honk downloads zashboard on first start. The [experimental settings](doc/en/reference/experimental.md) list every field of both.
 
 ## Documentation
 
@@ -70,7 +70,7 @@ The [documentation index](doc/README.md) links configuration guides, native and 
 
 ## Development
 
-The workspace contains configuration, shared eBPF types, NFQUEUE, outbound, core, and tooling crates; `crates/honk-ebpf` builds separately. See the [Justfile](Justfile) and [contribution policy](CONTRIBUTING.md).
+The workspace contains configuration, shared eBPF types, NFQUEUE, netstack, datapath, XSK, outbound, core, and tooling crates; `crates/honk-ebpf` builds separately. See the [Justfile](Justfile) and [contribution policy](CONTRIBUTING.md).
 
 Use [mock mode](doc/en/how-to-start.md#unprivileged-development) for unprivileged userspace development. `--mock-ebpf` does not intercept traffic or test the datapath.
 
@@ -81,6 +81,8 @@ The rolling [Debug prerelease](https://github.com/daeuniverse/honk/releases/tag/
 Report proxy, routing, and DNS problems in [honk issues](https://github.com/daeuniverse/honk/issues); report web interface problems in [doona issues](https://github.com/Zakkaus/doona/issues).
 
 For vulnerabilities, follow [SECURITY.md](.github/SECURITY.md).
+
+Most userspace subsystems were largely AI-authored with partial maintainer review; the maintainer's primary focus is eBPF. WireGuard, `honk-netstack` and the explicit XDP Endpoint path still require maintainer review. Automated checks do not replace the [human review and AI disclosure requirements](CONTRIBUTING.md#5-responsibility-for-ai-assisted-work).
 
 ## Acknowledgments
 
@@ -103,7 +105,6 @@ The development-only [dae parser oracle](tools/dae-parse/README.md) links dae (A
 
 ## TODO
 
-- [ ] Evaluate AF_XDP and XDP paths for further performance gains
-- [ ] Add a honk-specific REST API beyond Clash compatibility
+- [ ] Measure AF_XDP/XDP performance on real hardware; the implemented backend does not establish hardware, ARM or performance acceptance
 - [ ] Add inbound support
 - [ ] Explore macOS and Windows support; the datapath is Linux eBPF, so these platforms need another way to capture traffic

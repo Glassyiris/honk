@@ -1,22 +1,30 @@
-//! SIP008 and sing-box node imports normalized through the common Clash builder.
+//! SIP008 and sing-box preserve their input dialects through typed node admission.
 
 #[cfg(test)]
 use honk_config::node::Node;
+use honk_config::node::{NodeDraft, OutboundConfig, ShadowsocksConfig};
 use serde_yaml::{Mapping, Value};
 
-use super::IndexedOutcome;
 #[cfg(test)]
 use super::IndexedOutcomeKind;
+use super::{IndexedOutcome, SubscriptionFormat, finish_import, physical_draft};
 
 mod sing_box;
 
-enum NormalizedEntry {
-    Node(Mapping),
+enum EntryIssue {
+    Malformed(&'static str),
+    Admission(&'static str),
     Profile(&'static str),
     Unsupported(&'static str),
 }
 
-type NodeResult = Result<NormalizedEntry, &'static str>;
+impl From<&'static str> for EntryIssue {
+    fn from(reason: &'static str) -> Self {
+        Self::Malformed(reason)
+    }
+}
+
+type NodeResult = Result<NodeDraft, EntryIssue>;
 
 #[cfg(test)]
 pub(super) fn parse_json_subscription(
@@ -39,7 +47,7 @@ pub(super) fn emit_json_subscription(
     value: Value,
     subscription_id: Option<uuid::Uuid>,
     mut emit: impl FnMut(IndexedOutcome),
-) -> anyhow::Result<()> {
+) -> anyhow::Result<SubscriptionFormat> {
     match value {
         Value::Sequence(servers) => parse_entries(
             servers,
@@ -47,37 +55,54 @@ pub(super) fn emit_json_subscription(
             normalize_sip008,
             "servers",
             &mut emit,
-        ),
+        )
+        .map(|()| SubscriptionFormat::Sip008),
         Value::Mapping(mut root) => {
             let outbounds = root.remove("outbounds");
+            let endpoints = root.remove("endpoints");
             let servers = root.remove("servers");
-            match (outbounds, servers) {
-                (Some(_), Some(_)) => anyhow::bail!("ambiguous JSON subscription wrapper"),
-                (Some(Value::Sequence(outbounds)), None) => parse_entries(
-                    outbounds,
-                    subscription_id,
-                    sing_box::normalize,
-                    "outbounds",
-                    &mut emit,
-                ),
-                (Some(_), None) => anyhow::bail!("sing-box 'outbounds' must be an array"),
-                (None, Some(Value::Sequence(servers))) => {
-                    if let Some(version) = root.remove("version")
-                        && !matches!(version.as_u64(), Some(1 | 2))
-                    {
-                        anyhow::bail!("unsupported SIP008 version");
-                    }
-                    parse_entries(
-                        servers,
-                        subscription_id,
-                        normalize_sip008,
-                        "servers",
-                        &mut emit,
-                    )
-                }
-                (None, Some(_)) => anyhow::bail!("SIP008 'servers' must be an array"),
-                (None, None) => anyhow::bail!("unsupported JSON subscription wrapper"),
+            if servers.is_some() && (outbounds.is_some() || endpoints.is_some()) {
+                anyhow::bail!("ambiguous JSON subscription wrapper");
             }
+            if let Some(servers) = servers {
+                let Value::Sequence(servers) = servers else {
+                    anyhow::bail!("SIP008 'servers' must be an array");
+                };
+                if let Some(version) = root.remove("version")
+                    && !matches!(version.as_u64(), Some(1 | 2))
+                {
+                    anyhow::bail!("unsupported SIP008 version");
+                }
+                return parse_entries(
+                    servers,
+                    subscription_id,
+                    normalize_sip008,
+                    "servers",
+                    &mut emit,
+                )
+                .map(|()| SubscriptionFormat::Sip008);
+            }
+            if outbounds.is_none() && endpoints.is_none() {
+                anyhow::bail!("unsupported JSON subscription wrapper");
+            }
+            let lists = [("outbounds", outbounds), ("endpoints", endpoints)];
+            for (path, list) in &lists {
+                if list.as_ref().is_some_and(|list| !list.is_sequence()) {
+                    anyhow::bail!("sing-box '{path}' must be an array");
+                }
+            }
+            for (path, list) in lists {
+                if let Some(Value::Sequence(entries)) = list {
+                    parse_entries(
+                        entries,
+                        subscription_id,
+                        sing_box::normalize,
+                        path,
+                        &mut emit,
+                    )?;
+                }
+            }
+            Ok(SubscriptionFormat::SingBox)
         }
         _ => anyhow::bail!("JSON subscription root must be an object or array"),
     }
@@ -93,20 +118,17 @@ fn parse_entries(
     for (index, entry) in entries.into_iter().enumerate() {
         let ordinal = index + 1;
         let outcome = match normalize(entry) {
-            Ok(NormalizedEntry::Node(proxy)) => {
-                match super::clash::parse_clash_proxy(&proxy, subscription_id, None) {
-                    Ok(node) => IndexedOutcome::node(ordinal, path, node),
-                    Err(reason) if reason.contains("unsupported") => {
-                        IndexedOutcome::unsupported(ordinal, path, reason)
-                    }
-                    Err(reason) => IndexedOutcome::malformed(ordinal, path, reason),
-                }
+            Ok(draft) => {
+                IndexedOutcome::parsed(ordinal, path, finish_import(draft, subscription_id))
             }
-            Ok(NormalizedEntry::Profile(reason)) => IndexedOutcome::profile(ordinal, path, reason),
-            Ok(NormalizedEntry::Unsupported(reason)) => {
+            Err(EntryIssue::Profile(reason)) => IndexedOutcome::profile(ordinal, path, reason),
+            Err(EntryIssue::Unsupported(reason)) => {
                 IndexedOutcome::unsupported(ordinal, path, reason)
             }
-            Err(reason) => IndexedOutcome::malformed(ordinal, path, reason),
+            Err(EntryIssue::Malformed(reason)) => IndexedOutcome::malformed(ordinal, path, reason),
+            Err(EntryIssue::Admission(reason)) => {
+                IndexedOutcome::parsed(ordinal, path, Err((None, reason)))
+            }
         };
         emit(outcome);
     }
@@ -115,34 +137,40 @@ fn parse_entries(
 
 fn normalize_sip008(value: Value) -> NodeResult {
     let Value::Mapping(mut source) = value else {
-        return Err("SIP008 server must be an object");
+        return Err("SIP008 server must be an object".into());
     };
-    let mut proxy = Mapping::new();
-    put(&mut proxy, "type", Value::String("ss".into()));
-    move_strings(
-        &mut source,
-        &mut proxy,
-        &[
-            ("server", "server"),
-            ("method", "cipher"),
-            ("remarks", "name"),
-            ("plugin", "plugin"),
-            ("plugin_opts", "plugin-opts"),
-        ],
-    )?;
-    move_credential_strings(&mut source, &mut proxy, &[("password", "password")])?;
-    match source.remove("server_port") {
-        None | Some(Value::Null) => {}
-        Some(port) if matches!(port.as_u64(), Some(1..=65535)) => {
-            put(&mut proxy, "port", port);
-        }
-        Some(_) => return Err("SIP008 server port must be an integer"),
+    let server = take_text(&mut source, "server")?;
+    let encryption = take_text(&mut source, "method")?;
+    let name = take_text(&mut source, "remarks")?;
+    let plugin = take_text(&mut source, "plugin")?;
+    let opts = take_text(&mut source, "plugin_opts")?;
+    let password = take_optional_credential(&mut source, "password")?;
+    let port = match source.remove("server_port") {
+        None | Some(Value::Null) => None,
+        Some(port) => Some(
+            port.as_u64()
+                .and_then(|p| u16::try_from(p).ok())
+                .filter(|p| *p != 0)
+                .ok_or("SIP008 server port must be an integer")?,
+        ),
+    };
+    if plugin.is_some() || opts.is_some() {
+        return Err(EntryIssue::Admission("proxy plugins are unsupported"));
     }
-    Ok(NormalizedEntry::Node(proxy))
+    Ok(physical_draft(
+        name.unwrap_or_default(),
+        server.ok_or(EntryIssue::Admission("proxy server is missing"))?,
+        port.ok_or(EntryIssue::Admission("proxy port is invalid"))?,
+        OutboundConfig::Shadowsocks(ShadowsocksConfig {
+            password,
+            encryption,
+            ..Default::default()
+        }),
+    ))
 }
 
-fn put(mapping: &mut Mapping, key: &str, value: Value) {
-    mapping.insert(Value::String(key.into()), value);
+fn take_text(source: &mut Mapping, key: &str) -> Result<Option<String>, &'static str> {
+    take_optional_string(source, key).map(|v| v.filter(|s| !s.trim().is_empty()))
 }
 
 fn take_optional_string(mapping: &mut Mapping, key: &str) -> Result<Option<String>, &'static str> {
@@ -165,34 +193,6 @@ fn take_optional_credential(
         Some(Value::Null) | None => Ok(None),
         Some(_) => Err("JSON credential setting has an invalid type"),
     }
-}
-
-fn move_strings(
-    source: &mut Mapping,
-    target: &mut Mapping,
-    fields: &[(&str, &str)],
-) -> Result<(), &'static str> {
-    for &(source_key, target_key) in fields {
-        if let Some(value) =
-            take_optional_string(source, source_key)?.filter(|value| !value.trim().is_empty())
-        {
-            put(target, target_key, Value::String(value));
-        }
-    }
-    Ok(())
-}
-
-fn move_credential_strings(
-    source: &mut Mapping,
-    target: &mut Mapping,
-    fields: &[(&str, &str)],
-) -> Result<(), &'static str> {
-    for &(source_key, target_key) in fields {
-        if let Some(value) = take_optional_credential(source, source_key)? {
-            put(target, target_key, Value::String(value));
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -308,7 +308,7 @@ mod tests {
         assert_eq!(hy2.hop_interval, Some(15));
         assert_eq!(hy2.init_stream_recv_window, Some(1_048_576));
         assert_eq!(hy2.init_conn_recv_window, Some(2_097_152));
-        assert_eq!(hy2.disable_mtu_discovery, Some(true));
+        assert!(hy2.quic.disable_mtu_discovery);
 
         let tuic = nodes[6].tuic().unwrap();
         assert_eq!(tuic.congestion.as_deref(), Some("bbr"));
@@ -321,6 +321,56 @@ mod tests {
         assert_eq!(anytls.min_idle_session, Some(4));
         assert_eq!(anytls.idle_session_check_interval, Some(30));
         assert_eq!(anytls.idle_session_timeout, Some(60));
+    }
+
+    #[test]
+    fn sing_box_websocket_headers_are_imported() {
+        let nodes = parse_json_subscription(
+            json(
+                r#"{"outbounds":[{"type":"vmess","tag":"vmess","server":"ws.example","server_port":443,"uuid":"00000000-0000-4000-8000-000000000002","security":"auto","alter_id":0,"network":"tcp","transport":{"type":"ws","path":"/socket","headers":{"Host":"ws-host.example","User-Agent":"Mozilla/5.0 (X11; Linux x86_64)","user-agent":"Mozilla/5.0 (X11; Linux x86_64)","Origin":"","X-Blank":" ","Ignored":null}}}]}"#,
+            ),
+            None,
+        )
+        .unwrap();
+        let transport = nodes[0].transport().unwrap();
+        assert_eq!(transport.ws_host.as_deref(), Some("ws-host.example"));
+        assert_eq!(
+            transport.ws_headers["user-agent"],
+            "Mozilla/5.0 (X11; Linux x86_64)"
+        );
+        assert_eq!(transport.ws_headers["origin"], "");
+        assert_eq!(transport.ws_headers["x-blank"], " ");
+        assert_eq!(transport.ws_headers.len(), 3);
+    }
+
+    #[test]
+    fn sing_box_websocket_header_rejections_preserve_valid_siblings() {
+        for headers in [
+            serde_json::json!({"User-Agent": "one", "user-agent": ""}),
+            serde_json::json!({"User-Agent": "one", "Connection": ""}),
+            serde_json::json!({"User-Agent": "one", "X-Test": "\r\n"}),
+            serde_json::json!({"User-Agent": "one", "X-Test": "\t"}),
+            serde_json::json!({"User-Agent": "one", "X-Test": false}),
+            serde_json::json!({"User-Agent": "one", "X-Test": 0}),
+            serde_json::json!({"User-Agent": "one", "X-Test": []}),
+            serde_json::json!({"User-Agent": "one", "X-Test": {}}),
+        ] {
+            let input = serde_json::json!({"outbounds": [
+                {"type": "vless", "tag": "rejected", "server": "ws.example",
+                 "server_port": 443, "uuid": "00000000-0000-4000-8000-000000000001",
+                 "transport": {"type": "ws", "headers": headers}},
+                {"type": "socks", "tag": "survivor", "server": "127.0.0.1",
+                 "server_port": 1080}
+            ]});
+            let nodes = parse_json_subscription(json(&input.to_string()), None).unwrap();
+            assert_eq!(
+                nodes
+                    .iter()
+                    .map(|node| node.name.as_str())
+                    .collect::<Vec<_>>(),
+                ["survivor"]
+            );
+        }
     }
 
     #[test]
@@ -402,10 +452,44 @@ mod tests {
     }
 
     #[test]
+    fn sing_box_vmess_uot_versions_and_restrictions() {
+        let parse = |fields: &str| {
+            let body = format!(
+                r#"{{"outbounds":[{{"type":"vmess","tag":"n","server":"example.com","server_port":443,"uuid":"11111111-1111-4111-8111-111111111111",{fields}}}]}}"#
+            );
+            parse_json_subscription(json(&body), None)
+        };
+        for (fields, uot, udp) in [
+            (r#""network":"udp""#, false, false),
+            (r#""udp_over_tcp":false"#, false, false),
+            (r#""udp_over_tcp":true"#, true, true),
+            (r#""udp_over_tcp":{"enabled":true,"version":2}"#, true, true),
+            (r#""udp_over_tcp":true,"network":"tcp""#, true, false),
+        ] {
+            let nodes = parse(fields).unwrap();
+            let c = nodes[0].vmess().unwrap();
+            assert_eq!((c.udp_over_tcp, c.udp_enabled()), (uot, udp), "{fields}");
+        }
+        for bad in [
+            r#""udp_over_tcp":{"enabled":true,"version":1}"#,
+            r#""udp_over_tcp":{"enabled":true,"version":0}"#,
+            r#""udp_over_tcp":{"enabled":true,"other":false}"#,
+            r#""udp_over_tcp":"true""#,
+            r#""udp_over_tcp":true,"packet_encoding":"xudp""#,
+            r#""udp_over_tcp":true,"multiplex":{"enabled":true}"#,
+            r#""udp_over_tcp":true,"global_padding":true"#,
+            r#""udp_over_tcp":true,"authenticated_length":true"#,
+            r#""udp_over_tcp":true,"alter_id":1"#,
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn sing_box_rejects_removed_vless_mode_before_projection() {
         assert!(matches!(
             sing_box::normalize(json(r#"{"type":"vless","vless_mode":null}"#)),
-            Err("VLESS vless_mode was removed")
+            Err(EntryIssue::Malformed("VLESS vless_mode was removed"))
         ));
         let nodes = parse_json_subscription(
             json(

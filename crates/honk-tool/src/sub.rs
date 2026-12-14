@@ -98,7 +98,7 @@ pub struct SubArgs {
         long,
         value_name = "HOST[:PORT]",
         value_delimiter = ',',
-        default_values_t = honk_config::config::GlobalConfig::default().udp_check_dns
+        default_values_t = honk_config::config::GlobalConfig::default().effective_udp_check_dns().to_vec()
     )]
     pub udp_check: Vec<String>,
     /// Latency-test URL (defaults to https://www.gstatic.com/generate_204).
@@ -532,7 +532,7 @@ async fn probe_urltest(
         Ok(guard) => guard,
         Err(_) => return Some(Err(ProbeFailureKind::Admission)),
     };
-    let measured = urltest_node(&guard.runtime(), entry.tcp.as_ref(), url, timeout).await;
+    let measured = urltest_node(&guard.runtime(), entry, url, timeout).await;
     if let Err(error) = guard.close().await {
         eprintln!("probe runtime cleanup failed: {error}");
     }
@@ -558,9 +558,11 @@ impl ProbeOutcome {
     fn timed_out(registry: &ProxyRegistry, node: &Node, targets: &ProbeTargets) -> Self {
         let packet_available = registry
             .find(node.protocol())
-            .filter(|entry| (entry.descriptor.supports_udp)(node))
-            .and_then(|entry| entry.packet.as_ref())
-            .is_some();
+            .filter(|entry| entry.has_packet())
+            .is_some()
+            && honk_outbound::descriptor::carries_udp(honk_outbound::descriptor::UdpPath::Own(
+                node,
+            ));
         let packet_result = |port| {
             (packet_available && honk_outbound::descriptor::udp_target_allowed(node, port))
                 .then_some(Err(ProbeFailureKind::Timeout))
@@ -637,14 +639,9 @@ async fn probe_family(
         Ok(guard) => guard,
         Err(_) => return Some(Err(ProbeFailureKind::Admission)),
     };
-    let measured = honk_outbound::urltest::urltest_node_addr(
-        &guard.runtime(),
-        entry.tcp.as_ref(),
-        &url,
-        addr,
-        timeout,
-    )
-    .await;
+    let measured =
+        honk_outbound::urltest::urltest_node_addr(&guard.runtime(), entry, &url, addr, timeout)
+            .await;
     if let Err(error) = guard.close().await {
         eprintln!("probe runtime cleanup failed: {error}");
     }

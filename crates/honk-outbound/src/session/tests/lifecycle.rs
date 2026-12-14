@@ -6,9 +6,7 @@ use super::*;
 async fn caller_cancel_does_not_stop_shared_dial() {
     let pool = Arc::new(pool(SessionPoolConfig::default()));
     let (tx, rx) = tokio::sync::oneshot::channel::<Arc<TestSession>>();
-    #[cfg(feature = "flow-observation")]
     let events = Arc::new(Mutex::new(Vec::new()));
-    #[cfg(feature = "flow-observation")]
     let observer = {
         use crate::runtime::flow_observation::{FlowContext, FlowObserver};
         let events = Arc::clone(&events);
@@ -29,14 +27,12 @@ async fn caller_cancel_does_not_stop_shared_dial() {
             let s: anyhow::Result<Arc<TestSession>> = Ok(rx.await.expect("trigger"));
             s
         });
-        #[cfg(feature = "flow-observation")]
         let dial = observer.scope(dial);
         dial.await
     });
     tokio::time::sleep(Duration::from_millis(50)).await;
     leader.abort();
     let _ = leader.await;
-    #[cfg(feature = "flow-observation")]
     assert!(matches!(
         events.lock().as_slice(),
         [crate::runtime::flow_observation::FlowEvent::Gap(
@@ -70,7 +66,6 @@ async fn caller_cancel_does_not_stop_shared_dial() {
     assert_eq!(pool.pool.lock().dial_failures, 0);
 }
 
-#[cfg(feature = "flow-observation")]
 #[tokio::test]
 async fn shared_physical_setup_survives_creator_cancellation_without_reparenting() {
     use crate::runtime::flow_observation::{FlowContext, FlowEvent, FlowObserver};
@@ -319,7 +314,6 @@ async fn shutdown_before_ensure_does_not_register_janitor_or_prewarm() {
     assert_eq!(prewarm_calls.load(Ordering::Relaxed), 0);
 }
 
-#[cfg(feature = "owned-tasks")]
 #[tokio::test]
 async fn refused_janitor_spawn_does_not_register_a_running_worker() {
     let owner = Arc::new(crate::runtime::TaskOwner::default());
@@ -593,6 +587,37 @@ async fn janitor_preserves_and_replenishes_warm_carriers_while_old_streams_drain
     pool.shutdown();
 }
 
+#[tokio::test(start_paused = true)]
+async fn janitor_dials_past_an_idle_session_to_reach_the_floor() {
+    let pool = Arc::new(pool(SessionPoolConfig {
+        janitor_interval: Duration::from_secs(1),
+        ..Default::default()
+    }));
+    pool.insert(&TestSession::new());
+    let dials = Arc::new(AtomicUsize::new(0));
+    pool.ensure_janitor(2, Duration::from_secs(60), {
+        let dials = Arc::clone(&dials);
+        move || {
+            let dials = Arc::clone(&dials);
+            async move {
+                dials.fetch_add(1, Ordering::Relaxed);
+                Ok(TestSession::new())
+            }
+        }
+    });
+
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(dials.load(Ordering::Relaxed), 1);
+    assert_eq!(pool.live_session_count(), 2);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(
+        dials.load(Ordering::Relaxed),
+        1,
+        "a met floor dials nothing"
+    );
+    pool.shutdown();
+}
+
 /// v2 max-age: past the jittered deadline the session drains (no new
 /// channels) and the janitor closes it once empty.
 #[tokio::test(start_paused = true)]
@@ -752,7 +777,6 @@ async fn dead_on_arrival_session_engages_the_breaker() {
     }
 }
 
-#[cfg(feature = "owned-tasks")]
 #[tokio::test(start_paused = true)]
 async fn refused_dial_spawn_leaves_no_phantom_dial() {
     let owner = Arc::new(crate::runtime::TaskOwner::default());
@@ -821,14 +845,13 @@ async fn shutdown_closes_everything() {
 
 #[tokio::test(start_paused = true)]
 async fn retirement_rejects_new_work_but_drains_live_sessions() {
-    let pool = pool(SessionPoolConfig::default());
-    let session = pool
-        .offer(|| async { Ok(TestSession::new()) })
-        .await
-        .unwrap();
-    session.streams.store(1, Ordering::Relaxed);
+    let pool = SessionPool::new(SessionPoolConfig::default());
+    let session = ReservedTestSession::new(1);
+    pool.insert(&session);
+    let permit = pool.try_reserve(&session).unwrap();
 
     pool.retire();
+    tokio::task::yield_now().await;
 
     assert_eq!(session.state(), SessionState::Draining);
     assert!(
@@ -836,20 +859,19 @@ async fn retirement_rejects_new_work_but_drains_live_sessions() {
         "retirement must preserve live streams"
     );
     assert!(
-        pool.offer(|| async { Ok(TestSession::new()) })
+        pool.offer(|| async { Ok(ReservedTestSession::new(1)) })
             .await
             .is_err(),
         "retired pools must reject new sessions"
     );
 
-    session.streams.store(0, Ordering::Relaxed);
-    tokio::time::advance(Duration::from_millis(20)).await;
+    drop(permit);
     tokio::task::yield_now().await;
     assert!(session.is_closed(), "drained sessions must close promptly");
+    assert_eq!(pool.state(), PoolState::Closed);
     assert_eq!(pool.metrics().sessions, 0);
 }
 
-#[cfg(feature = "owned-tasks")]
 #[tokio::test]
 async fn refused_retirement_spawn_closes_sessions_without_a_worker() {
     let owner = Arc::new(crate::runtime::TaskOwner::default());
@@ -875,12 +897,20 @@ async fn shutdown_after_retirement_force_closes_live_sessions() {
         .unwrap();
     session.streams.store(1, Ordering::Relaxed);
     pool.retire();
+    tokio::task::yield_now().await;
     assert!(!session.is_closed());
 
     pool.shutdown();
 
     assert!(session.is_closed());
     assert_eq!(pool.metrics().sessions, 0);
+    let storage = Arc::downgrade(&pool.pool);
+    drop(pool);
+    tokio::task::yield_now().await;
+    assert!(
+        storage.upgrade().is_none(),
+        "drain worker outlived shutdown"
+    );
 }
 
 #[tokio::test(start_paused = true)]

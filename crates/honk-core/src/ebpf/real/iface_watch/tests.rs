@@ -7,6 +7,40 @@ use crate::netlink::LinkSnapshot;
 use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+#[tokio::test]
+async fn verifier_keeps_backend_reads_and_writes_available() {
+    let fixture = fixture(&["eth0"], &[]);
+    let backend = crate::ebpf::mock::MockEbpfBackend::new();
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let (finish_tx, finish_rx) = std::sync::mpsc::channel();
+    *backend.tc_program_preparation.0.lock() = Some(Box::new(move || {
+        let _ = started_tx.send(());
+        finish_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        Vec::new()
+    }));
+    *fixture.ebpf.write().await = Box::new(backend);
+    let (mut watch, _commands) = fixture.watch();
+    let reconcile = tokio::spawn(async move { watch.reconcile(false).await });
+    tokio::time::timeout(Duration::from_secs(2), started_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    let readable = tokio::time::timeout(Duration::from_millis(100), fixture.ebpf.read())
+        .await
+        .is_ok();
+    let writable = tokio::time::timeout(Duration::from_millis(100), fixture.ebpf.write())
+        .await
+        .is_ok();
+    finish_tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), reconcile)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(readable, "verification blocked backend readers");
+    assert!(writable, "verification blocked backend writers");
+}
+
 /// Fixed topology: no `lo`, no kernel.
 fn topology() -> Topology {
     Topology {
@@ -133,8 +167,8 @@ impl Stub {
 }
 
 struct Fixture {
-    ebpf: Arc<RwLock<Box<dyn EbpfBackend>>>,
-    config: Arc<RwLock<Arc<honk_config::Config>>>,
+    ebpf: Arc<RwLock<Box<dyn crate::ebpf::PolicyBackend>>>,
+    config: crate::control::PublishedGenerationHandle,
     commits: Arc<AtomicU64>,
     degradations: Arc<Degradations>,
     stub: Stub,
@@ -148,7 +182,7 @@ fn fixture(lan: &[&str], wan: &[&str]) -> Fixture {
     config.global.wan_interface = wan.iter().map(|name| name.to_string()).collect();
     Fixture {
         ebpf: Arc::new(RwLock::new(Box::new(backend))),
-        config: Arc::new(RwLock::new(Arc::new(config))),
+        config: crate::control::PublishedGenerationHandle::for_config(config),
         commits,
         degradations: Arc::default(),
         stub: Stub::default(),
@@ -174,6 +208,8 @@ impl Fixture {
         self.ebpf
             .read()
             .await
+            .tc()
+            .unwrap()
             .interface_binding_snapshot()
             .unwrap()
             .owned
@@ -192,10 +228,11 @@ impl Fixture {
     }
 
     async fn set_interfaces(&self, lan: &[&str], wan: &[&str]) {
-        let mut config = self.config.write().await;
-        let global = &mut Arc::make_mut(&mut config).global;
-        global.lan_interface = lan.iter().map(|name| name.to_string()).collect();
-        global.wan_interface = wan.iter().map(|name| name.to_string()).collect();
+        self.config.update_for_test(|g| {
+            let global = &mut Arc::make_mut(&mut g.config).global;
+            global.lan_interface = lan.iter().map(|name| name.to_string()).collect();
+            global.wan_interface = wan.iter().map(|name| name.to_string()).collect();
+        });
     }
 }
 
@@ -218,6 +255,10 @@ fn link_messages_are_recognised_inside_a_datagram() {
     assert!(has_link_message(&message(RTM_NEWLINK, 16)));
     // A malformed length ends the scan instead of looping.
     assert!(!has_link_message(&message(24, 0)));
+    assert!(has_link_message(&message(RTM_NEWLINK, 0)));
+    let mut oversized = message(RTM_DELLINK, 16);
+    oversized[..4].copy_from_slice(&64u32.to_ne_bytes());
+    assert!(has_link_message(&oversized));
     assert!(!has_link_message(&[]));
 }
 

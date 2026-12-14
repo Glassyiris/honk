@@ -1,8 +1,8 @@
-use super::{assert_route, decision, input, object};
+use super::{DialMode, Router, assert_route, decision, input, object, outbound_ids};
 use crate::control::routing_matcher::{
     KernelAction, KernelCondition, KernelPredicate, KernelRule, RoutingFactMaps, RoutingPushPlan,
 };
-use crate::ebpf::EbpfBackend;
+use crate::ebpf::PolicyBackend;
 use crate::ebpf::maps::LpmKey;
 use crate::ebpf::real::RealEbpfBackend;
 use crate::routing::golden;
@@ -27,7 +27,7 @@ fn kernel_rule(
         action: KernelAction {
             outbound,
             must,
-            mark,
+            mark: (mark != 0).then_some(mark),
             direct_mark_index: None,
         },
     }
@@ -71,70 +71,60 @@ fn mac_key(mac: [u8; 6]) -> LpmKey {
 }
 
 fn readiness_plan(facts: RoutingFactMaps) -> RoutingPushPlan {
-    RoutingPushPlan {
-        rules: vec![
-            // Each failure edge is deliberately reachable: the scalar gate can
-            // fail before any fact, while each fact and the family gate can fail
-            // after a different prefix of the fact categories was computed.
-            kernel_rule(
-                0,
-                vec![
-                    condition(false, KernelPredicate::Protocol(1)),
-                    condition(false, KernelPredicate::DestinationIp(0)),
-                    condition(false, KernelPredicate::SourceIp(0)),
-                    condition(false, KernelPredicate::Mac(0)),
-                    condition(false, KernelPredicate::IpVersion(1)),
-                ],
-                0,
-                0xa00,
-                false,
-            ),
-            kernel_rule(
-                1,
-                vec![
-                    condition(false, KernelPredicate::DestinationIp(1)),
-                    condition(false, KernelPredicate::SourceIp(1)),
-                    condition(false, KernelPredicate::Mac(1)),
-                ],
-                2,
-                0xa01,
-                true,
-            ),
-            kernel_rule(
-                2,
-                vec![condition(true, KernelPredicate::DestinationIp(1))],
-                1,
-                0xa02,
-                false,
-            ),
-            kernel_rule(
-                3,
-                vec![condition(true, KernelPredicate::SourceIp(1))],
-                1,
-                0xa03,
-                false,
-            ),
-            kernel_rule(
-                4,
-                vec![condition(true, KernelPredicate::Mac(1))],
-                1,
-                0xa04,
-                false,
-            ),
-        ],
-        facts,
-        fallback: KernelAction {
-            outbound: 0,
-            must: false,
-            mark: 0,
-            direct_mark_index: None,
-        },
-        features: 0,
-        fingerprint: [0; 32],
-        has_domain_rules: false,
-        domain_predicate_count: 0,
-        trace_enabled: false,
-    }
+    let router = Router::new(&[], "direct").unwrap();
+    let mut plan = RoutingPushPlan::compile(&router, &outbound_ids(), DialMode::Ip).unwrap();
+    plan.rules = vec![
+        // Each failure edge is deliberately reachable: the scalar gate can
+        // fail before any fact, while each fact and the family gate can fail
+        // after a different prefix of the fact categories was computed.
+        kernel_rule(
+            0,
+            vec![
+                condition(false, KernelPredicate::Protocol(1)),
+                condition(false, KernelPredicate::DestinationIp(0)),
+                condition(false, KernelPredicate::SourceIp(0)),
+                condition(false, KernelPredicate::Mac(0)),
+                condition(false, KernelPredicate::IpVersion(1)),
+            ],
+            0,
+            0xa00,
+            false,
+        ),
+        kernel_rule(
+            1,
+            vec![
+                condition(false, KernelPredicate::DestinationIp(1)),
+                condition(false, KernelPredicate::SourceIp(1)),
+                condition(false, KernelPredicate::Mac(1)),
+            ],
+            2,
+            0xa01,
+            true,
+        ),
+        kernel_rule(
+            2,
+            vec![condition(true, KernelPredicate::DestinationIp(1))],
+            1,
+            0xa02,
+            false,
+        ),
+        kernel_rule(
+            3,
+            vec![condition(true, KernelPredicate::SourceIp(1))],
+            1,
+            0xa03,
+            false,
+        ),
+        kernel_rule(
+            4,
+            vec![condition(true, KernelPredicate::Mac(1))],
+            1,
+            0xa04,
+            false,
+        ),
+    ];
+    plan.facts = facts;
+    plan
 }
 
 #[test]
@@ -170,7 +160,7 @@ fn fact_readiness_failure_joins_preserve_full_decisions() {
     let mut full = golden::connection();
     full.dst_ip = "192.0.2.10".parse().unwrap();
     full.src_ip = "198.51.100.10".parse().unwrap();
-    full.mac = Some("02:00:00:00:00:0a".into());
+    full.mac = Some([2, 0, 0, 0, 0, 10]);
 
     let mut scalar_miss = full.clone();
     scalar_miss.protocol = "udp";
@@ -179,15 +169,15 @@ fn fact_readiness_failure_joins_preserve_full_decisions() {
     let mut source_miss = full.clone();
     source_miss.src_ip = "198.51.100.11".parse().unwrap();
     let mut mac_miss = full.clone();
-    mac_miss.mac = Some("02:00:00:00:00:0b".into());
+    mac_miss.mac = Some([2, 0, 0, 0, 0, 11]);
     let mut ipv6 = golden::connection();
     ipv6.dst_ip = "2001:db8::10".parse().unwrap();
     ipv6.src_ip = "2001:db8::20".parse().unwrap();
-    ipv6.mac = full.mac.clone();
+    ipv6.mac = full.mac;
     let mut absent_mac = full.clone();
     absent_mac.mac = None;
     let mut zero_mac = full.clone();
-    zero_mac.mac = Some("00:00:00:00:00:00".into());
+    zero_mac.mac = Some([0, 0, 0, 0, 0, 0]);
 
     let positive = decision(2, 0xa01, true, 1, 1);
     assert_route(
@@ -297,7 +287,7 @@ fn fact_readiness_independent_bitmap_states() {
                         }
                         .parse()
                         .unwrap();
-                        connection.mac = Some(format!("02:00:00:00:00:{mac:02x}"));
+                        connection.mac = Some([2, 0, 0, 0, 0, mac as u8]);
                         let common = destination_bits & source_bits & mac_bits;
                         let expected = if tcp && !ipv6 && common & 1 != 0 {
                             decision(0, 0xa00, false, 1, 0)

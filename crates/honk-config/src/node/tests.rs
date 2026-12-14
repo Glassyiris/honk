@@ -1,6 +1,40 @@
 use super::*;
 
 #[test]
+fn tls_server_name_only_unbrackets_ipv6_across_all_sources() {
+    let mut node = Node::from_share_link("trojan://secret@origin.example:443?type=ws").unwrap();
+    for (raw, expected) in [
+        ("[2001:0DB8::1]", "2001:0DB8::1"),
+        ("[::ffff:192.0.2.1]", "::ffff:192.0.2.1"),
+        ("2001:db8::1234", "2001:db8::1234"),
+        ("[example.com]", "[example.com]"),
+        ("[127.0.0.1]", "[127.0.0.1]"),
+        ("[]", "[]"),
+        ("[[::1]]", "[[::1]]"),
+        ("[::1", "[::1"),
+        ("[::1]extra", "[::1]extra"),
+        ("[::1]:65536", "[::1]:65536"),
+        ("::1]", "::1]"),
+        ("[fe80::1%eth0]", "[fe80::1%eth0]"),
+    ] {
+        node.host = "origin.example".into();
+        node.transport_mut().unwrap().ws_host = Some("edge.example".into());
+        node.tls_mut().unwrap().sni = Some(raw.into());
+        assert_eq!(node.tls_server_name(), expected, "SNI: {raw}");
+        node.tls_mut().unwrap().sni = None;
+        node.transport_mut().unwrap().ws_host = Some(raw.into());
+        assert_eq!(node.tls_server_name(), expected, "WS: {raw}");
+        node.transport_mut().unwrap().ws_host = None;
+        node.host = raw.into();
+        assert_eq!(node.tls_server_name(), expected, "host: {raw}");
+    }
+    node.transport_mut().unwrap().ws_host = Some("[example.com]:8443".into());
+    assert_eq!(node.tls_server_name(), "[example.com]");
+    node.tls_mut().unwrap().sni = Some("[::1]:443".into());
+    assert_eq!(node.tls_server_name(), "[::1]:443");
+}
+
+#[test]
 fn test_group_policy_serde_lowercase() {
     assert_eq!(
         serde_json::from_str::<GroupPolicy>("\"selector\"").unwrap(),
@@ -50,6 +84,11 @@ fn test_group_policy_serde_rejects_legacy_honk() {
 fn test_protocol_identity_goldens() {
     let cases = [
         (
+            "vless-ws",
+            "vless://00000000-0000-4000-8000-000000000001@ws.example:443?type=ws&path=%2Fws#ws",
+            "ff344bcb-482a-5b1d-b435-f75734608c61",
+        ),
+        (
             "ss",
             "ss://YWVzLTI1Ni1nY206cGFzcw@1.2.3.4:8388#ss",
             "e4a92538-53a2-5f83-85cd-b5d11f90361b",
@@ -66,7 +105,7 @@ fn test_protocol_identity_goldens() {
         ),
         (
             "vmess",
-            "vmess://eyJwcyI6InZtZXNzIiwiYWRkIjoiZXhhbXBsZS5jb20iLCJwb3J0IjoiNDQzIiwiaWQiOiIwMDAwMDAwMC0wMDAwLTAwMDAtMDAwMC0wMDAwMDAwMDAwMDEiLCJzY3kiOiJhdXRvIiwibmV0IjoidGNwIiwidGxzIjoidGxzIn0",
+            VMESS_GOLDEN,
             "263e811a-31e9-572f-bb87-66f1fc63ce98",
         ),
         (
@@ -328,6 +367,95 @@ fn test_derive_id_is_content_derived() {
     assert_eq!(node.derive_id(), other_insecure.derive_id());
 }
 
+fn ws_candidate(headers: &[(&str, &str)]) -> Node {
+    let mut node = Node::from_share_link(
+        "vless://00000000-0000-4000-8000-000000000001@ws.example:443?type=ws&path=%2Fws#ws",
+    )
+    .unwrap();
+    let transport = node.transport_mut().unwrap();
+    for (name, value) in headers {
+        transport.ws_headers.insert((*name).into(), (*value).into());
+    }
+    node
+}
+
+fn ws_normalized(headers: &[(&str, &str)]) -> Node {
+    let mut node = ws_candidate(headers);
+    node.normalize_stream_transport().unwrap();
+    node.validate_protocol().unwrap();
+    node
+}
+
+#[test]
+fn test_ws_headers_participate_in_identity() {
+    let plain = ws_normalized(&[]);
+    let with_ua = ws_normalized(&[("User-Agent", "Mozilla/5.0")]);
+    assert_eq!(
+        with_ua.transport().unwrap().ws_headers["user-agent"],
+        "Mozilla/5.0"
+    );
+    assert_ne!(plain.derive_id(), with_ua.derive_id());
+
+    // Names are case-insensitive: equal-value aliases collapse and do not
+    // change identity; differing values conflict.
+    assert_eq!(
+        ws_normalized(&[("user-agent", "Mozilla/5.0"), ("User-Agent", "Mozilla/5.0")]).derive_id(),
+        with_ua.derive_id()
+    );
+    assert_ne!(
+        ws_normalized(&[("user-agent", "curl/8")]).derive_id(),
+        with_ua.derive_id()
+    );
+    let mut conflicting = ws_candidate(&[("User-Agent", "one"), ("user-agent", "two")]);
+    assert!(conflicting.normalize_stream_transport().is_err());
+}
+
+#[test]
+fn test_ws_header_admission_bounds_and_reserved_names() {
+    for (name, value) in [
+        ("host", "cdn.example"),
+        ("Connection", "keep-alive"),
+        ("upgrade", "websocket"),
+        ("sec-websocket-version", "13"),
+        ("sec-websocket-extensions", ""),
+        ("sec-websocket-accept", ""),
+        ("content-length", "0"),
+        ("transfer-encoding", "chunked"),
+        ("sec-websocket-key", "x"),
+        ("sec-websocket-protocol", "v2ray"),
+        ("bad name", "x"),
+        ("x-test", "\r\n"),
+        ("x-test", "\t"),
+        ("x-test", "\0"),
+        ("x-test", "\u{7f}"),
+    ] {
+        let mut candidate = ws_candidate(&[(name, value)]);
+        assert!(
+            candidate.normalize_stream_transport().is_err(),
+            "{name} must be rejected"
+        );
+    }
+    for name in ["origin", "cookie", "x-cdn-token"] {
+        let mut candidate = ws_candidate(&[(name, "value")]);
+        assert!(candidate.normalize_stream_transport().is_ok(), "{name}");
+    }
+
+    let mut noncanonical = ws_candidate(&[("User-Agent", "value")]);
+    assert!(noncanonical.validate_protocol().is_err());
+    noncanonical.normalize_stream_transport().unwrap();
+    assert!(noncanonical.validate_protocol().is_ok());
+    noncanonical.transport_mut().unwrap().ws_headers = (0..65)
+        .map(|index| (format!("x-{index}"), "v".into()))
+        .collect();
+    assert!(noncanonical.validate_protocol().is_err());
+
+    let mut grpc = ws_candidate(&[("user-agent", "Mozilla/5.0")]);
+    let transport = grpc.transport_mut().unwrap();
+    transport.transport = "grpc".into();
+    transport.grpc_service = Some("service".into());
+    assert!(grpc.normalize_stream_transport().is_err());
+}
+
 #[test]
 fn test_tls_alpn_identity_is_ordered_and_framed() {
     let legacy = Node::from_share_link("anytls://secret@example.com:443#anytls").unwrap();
@@ -445,4 +573,128 @@ fn test_validate_redacts_vless_path_context_name() {
     let error = node.validate().unwrap_err();
     let rendered = format!("{error} {error:?}");
     assert!(!rendered.contains(CANARY), "{rendered}");
+}
+
+#[test]
+fn tunneled_udp_follows_the_exit_protocol_and_vless_path() {
+    let link = |link: &str| Node::from_share_link(link).unwrap();
+    let vless = |change: &dyn Fn(&mut VlessConfig)| {
+        let mut node = link("vless://00000000-0000-0000-0000-000000000001@example.com:443");
+        change(node.vless_mut().unwrap());
+        node
+    };
+    let mut trojan_tcp = link("trojan://secret@example.com:443");
+    trojan_tcp.trojan_mut().unwrap().network = Some("tcp".into());
+    let cases = [
+        (link("trojan://secret@example.com:443"), true),
+        (
+            link("trojan://secret@example.com:443?type=ws&path=%2Fws"),
+            true,
+        ),
+        (
+            link("trojan://secret@127.0.0.1:443?ech=1&type=ws&host=a.example"),
+            false,
+        ),
+        (trojan_tcp, false),
+        (
+            link("trojan://secret@example.com:443?type=xhttp&path=%2Fx"),
+            false,
+        ),
+        (vless(&|_| {}), true),
+        (vless(&|v| v.udp_encoding = VlessUdpEncoding::Native), true),
+        (vless(&|v| v.udp_encoding = VlessUdpEncoding::Xudp), false),
+        (vless(&|v| v.udp_encoding = VlessUdpEncoding::UotV2), false),
+        (vless(&|v| v.network = Some("tcp".into())), false),
+        (
+            vless(&|v| v.multiplex = VlessMultiplex::H2 { padding: false }),
+            false,
+        ),
+        (
+            vless(&|v| v.multiplex = VlessMultiplex::xray(8, 0, Udp443Policy::Allow)),
+            false,
+        ),
+        (
+            vless(&|v| v.multiplex = VlessMultiplex::xray(-1, 0, Udp443Policy::Reject)),
+            false,
+        ),
+        (vless(&|v| v.flow = Some("xtls-rprx-vision".into())), false),
+        (link("socks5://example.com:1080"), false),
+        (link("ss://YWVzLTEyOC1nY206cGFzcw@example.com:8388"), false),
+        (link("hysteria2://auth@example.com:443"), false),
+    ];
+    for (node, expected) in cases {
+        assert_eq!(
+            node.supports_tunneled_udp(),
+            expected,
+            "{:?}",
+            node.outbound
+        );
+    }
+}
+
+#[test]
+fn ech_admission_tracks_the_handshake_not_the_tls_flag() {
+    for protocol in [
+        NodeProtocol::Hysteria2,
+        NodeProtocol::Tuic,
+        NodeProtocol::Juicity,
+        NodeProtocol::AnyTLS,
+        NodeProtocol::VLess,
+        NodeProtocol::VMess,
+    ] {
+        let mut n = Node {
+            outbound: OutboundConfig::from_protocol(protocol),
+            ..Default::default()
+        };
+        let implicit = !protocol.capabilities().stream;
+        assert_eq!(n.uses_tls(), implicit);
+        n.tls_mut().unwrap().ech_enabled = true;
+        assert_eq!(n.validate_protocol().is_ok(), implicit);
+        n.tls_mut().unwrap().enabled = true;
+        n.validate_protocol().unwrap();
+        n.tls_mut().unwrap().ech_config = Some("AA==".into());
+        assert!(n.validate_protocol().is_err());
+    }
+    let mut n = Node::from_share_link("trojan://p@host.test:443?security=reality&pbk=key").unwrap();
+    assert!(!n.uses_tls());
+    n.tls_mut().unwrap().ech_config = Some("AA==".into());
+    assert!(n.validate_protocol().is_err());
+}
+
+const VMESS_GOLDEN: &str = "vmess://eyJwcyI6InZtZXNzIiwiYWRkIjoiZXhhbXBsZS5jb20iLCJwb3J0IjoiNDQzIiwiaWQiOiIwMDAwMDAwMC0wMDAwLTAwMDAtMDAwMC0wMDAwMDAwMDAwMDEiLCJzY3kiOiJhdXRvIiwibmV0IjoidGNwIiwidGxzIjoidGxzIn0";
+#[test]
+fn vmess_uot_identity_wire_and_chain_edges() {
+    let mut n = Node::from_share_link(VMESS_GOLDEN).unwrap();
+    let legacy = n.id;
+    assert!(
+        serde_json::to_value(&n)
+            .unwrap()
+            .get("udp_over_tcp")
+            .is_none()
+    );
+    let mut hy = Node::from_share_link("hy2://pw@host:443").unwrap();
+    let mut ids = std::collections::HashSet::new();
+    for (flag, net, udp) in [
+        (false, "tcp", false),
+        (true, "tcp", false),
+        (true, "udp", true),
+        (true, " UDP , TCP ", true),
+    ] {
+        let v = n.vmess_mut().unwrap();
+        v.udp_over_tcp = flag;
+        v.network = Some(net.into());
+        n.id = n.derive_id();
+        assert_eq!(n.id == legacy, !flag);
+        ids.insert(n.id);
+        let encoded = serde_json::to_value(&n).unwrap();
+        assert_eq!(serde_json::from_value::<Node>(encoded).unwrap(), n);
+        assert_eq!(n.supports_tunneled_udp(), udp);
+        for hopping in [false, true] {
+            hy.hysteria2_mut().unwrap().port_hopping = hopping.then(|| "4000-5000".into());
+            for entry in [true, false] {
+                assert_eq!(hy.accepts_chain_from(&n, entry), udp && !hopping);
+            }
+        }
+    }
+    assert_eq!(ids.len(), 3);
 }

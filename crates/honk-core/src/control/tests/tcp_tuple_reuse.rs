@@ -4,7 +4,6 @@ use super::{
 };
 use crate::control::{ControlCommand, ControlPlane};
 use crate::daens;
-use crate::dns::DnsResolver;
 use crate::ebpf::{EbpfBackend, real::RealEbpfBackend};
 use crate::routing::Router;
 use anyhow::{Context, ensure};
@@ -14,7 +13,6 @@ use std::net::{IpAddr, SocketAddr};
 use std::os::fd::OwnedFd;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpSocket};
 
@@ -64,6 +62,7 @@ fn run_child(family: &str) -> anyhow::Result<()> {
                 config.global.tproxy_port,
                 &dae0_setup,
                 local_ip,
+                &crate::ebpf::interface::TcProgram::ALL,
             )
             .await?;
             backend.bind_test_interfaces(&["honk-lan0"], &["honk-wan0"]);
@@ -78,12 +77,11 @@ fn run_child(family: &str) -> anyhow::Result<()> {
                 honk_config::types::NodeProtocol::Socks5,
                 Arc::new(KernelTcpDial),
             ));
-            let mut control = ControlPlane::new(
+            let mut control = ControlPlane::new_with_dns(
                 config,
                 Box::new(backend),
                 router,
                 Arc::new(registry),
-                DnsResolver::new(&honk_config::dns::DnsConfig::default())?,
                 udp_test_forwarder(),
             )?;
             control.set_mode_state(Arc::new(parking_lot::RwLock::new(
@@ -164,7 +162,7 @@ fn run_child(family: &str) -> anyhow::Result<()> {
                 server.abort();
             }
             let served = tokio::time::timeout(NETNS_TEST_TIMEOUT, server).await;
-            shutdown.store(true, Ordering::Release);
+            shutdown.request();
             let command = if task.is_finished() {
                 Ok(())
             } else {

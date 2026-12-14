@@ -4,7 +4,10 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use super::{DirectMark, MultiTargetTransport, PacketTransport, PreparedUdpTransport, ProxyStream};
+use super::{
+    AsyncReadWrite, DirectMark, MultiTargetTransport, PacketTransport, PreparedUdpTransport,
+    ProxyStream, TunnelUnsupported,
+};
 
 /// Result of requesting reusable protocol state. `Ready` means the state is
 /// usable after the call; `NotApplicable` means the protocol owns no
@@ -13,6 +16,26 @@ use super::{DirectMark, MultiTargetTransport, PacketTransport, PreparedUdpTransp
 pub enum WarmOutcome {
     Ready,
     NotApplicable,
+}
+
+/// Settings for a hop dialed over a stream tunneled through earlier hops.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TunnelDialOptions {
+    /// Base of the REALITY handshake budget (three times this value). Other
+    /// handshakes are bounded by the caller's deadline for the whole chain.
+    pub connect_timeout: Duration,
+    /// Offer hybrid post-quantum key shares in a REALITY ClientHello. A
+    /// caller redials with `false` after a REALITY mask certificate.
+    pub reality_key_shares: bool,
+}
+
+impl TunnelDialOptions {
+    pub fn new(connect_timeout: Duration) -> Self {
+        Self {
+            connect_timeout,
+            reality_key_shares: true,
+        }
+    }
 }
 
 /// TCP flow dialing. Every protocol implements this.
@@ -25,6 +48,11 @@ pub trait TcpOutbound: Send + Sync {
         target_domain: Option<&str>,
         connect_timeout: Duration,
     ) -> anyhow::Result<ProxyStream>;
+
+    /// Whether a successful TCP open always includes a proxy reply confirming the target.
+    fn confirms_target_on_open(&self) -> bool {
+        false
+    }
 
     /// The provided `tcp` stream is already connected to the proxy
     /// server. Handlers that support connection pooling override this to
@@ -73,6 +101,27 @@ pub trait TcpOutbound: Send + Sync {
         mark: DirectMark,
     ) -> anyhow::Result<ProxyStream> {
         anyhow::bail!("outbound cannot carry direct mark {:#x}", mark.get())
+    }
+
+    /// Run this node's handshake over `carrier`, a stream already connected
+    /// to its server through earlier hops. The carrier's physical connection
+    /// owns dial admission and transport observation (`TransportAttached`,
+    /// `TransportReady`). This hop still emits its target milestones as a
+    /// direct dial does: `TargetRequestSent` after writing and flushing the
+    /// protocol request to its stream, not after physical delivery. Only a
+    /// protocol response can establish `TargetConfirmed`. The chain suppresses
+    /// both milestones on every hop but the last.
+    /// Protocols that cannot run over a tunneled stream keep the default, a
+    /// [`TunnelUnsupported`] error.
+    async fn dial_over(
+        &self,
+        runtime: Arc<crate::runtime::NodeRuntime>,
+        _carrier: Box<dyn AsyncReadWrite>,
+        _target: SocketAddr,
+        _target_domain: Option<&str>,
+        _options: TunnelDialOptions,
+    ) -> anyhow::Result<ProxyStream> {
+        Err(TunnelUnsupported(runtime.node.protocol().as_str()).into())
     }
 }
 
@@ -133,6 +182,34 @@ pub trait PacketOutbound: Send + Sync {
             .await
             .map(PreparedUdpTransport::ready)
     }
+
+    /// UDP counterpart of [`TcpOutbound::dial_over`]. The returned transport
+    /// owns the supplied carrier. Exits without tunneled UDP return
+    /// [`TunnelUnsupported`].
+    async fn dial_udp_over(
+        &self,
+        runtime: Arc<crate::runtime::NodeRuntime>,
+        _carrier: Box<dyn AsyncReadWrite>,
+        _target: SocketAddr,
+        _target_domain: Option<&str>,
+        _options: TunnelDialOptions,
+    ) -> anyhow::Result<Arc<dyn PacketTransport>> {
+        Err(TunnelUnsupported(runtime.node.protocol().as_str()).into())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SharedSourceKey {
+    Shared,
+    Vless(honk_config::node::VlessUdpPath),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct SharedSourceContext {
+    pub domain_id: u64,
+    pub client: SocketAddr,
+    pub reply_destination: Option<SocketAddr>,
+    pub packet_source: Option<[u8; 16]>,
 }
 
 /// One association carrying every destination of a client source (the core
@@ -148,7 +225,20 @@ pub trait SharedSourceOutbound: Send + Sync {
         target_domain: Option<&str>,
         connect_timeout: Duration,
         speculative: bool,
+        context: SharedSourceContext,
     ) -> anyhow::Result<PreparedUdpTransport<dyn MultiTargetTransport>>;
+
+    /// Shared-source counterpart of [`PacketOutbound::dial_udp_over`].
+    async fn prepare_shared_source_over(
+        &self,
+        runtime: Arc<crate::runtime::NodeRuntime>,
+        _carrier: Box<dyn AsyncReadWrite>,
+        _target: SocketAddr,
+        _target_domain: Option<&str>,
+        _options: TunnelDialOptions,
+    ) -> anyhow::Result<Arc<dyn MultiTargetTransport>> {
+        Err(TunnelUnsupported(runtime.node.protocol().as_str()).into())
+    }
 }
 
 /// Which property a warm request must establish. Selector ownership needs

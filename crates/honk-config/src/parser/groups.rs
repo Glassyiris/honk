@@ -43,10 +43,15 @@ pub(super) fn parse_group_section(
             };
             for child in segment.body().into_iter().flatten() {
                 if let Some(header) = read::block_header(&child)
-                    && let Some(field) =
-                        ["icon", "tolerance", "idle_timeout", "interrupt_connections"]
-                            .into_iter()
-                            .find(|field| header.raw().trim_end_matches(':').trim() == *field)
+                    && let Some(field) = [
+                        "icon",
+                        "tolerance",
+                        "idle_timeout",
+                        "interrupt_connections",
+                        "tcp_udp_affinity",
+                    ]
+                    .into_iter()
+                    .find(|field| header.raw().trim_end_matches(':').trim() == *field)
                 {
                     return Err(group_scalar_error(
                         header,
@@ -74,12 +79,14 @@ pub(super) fn parse_group_section(
                     "filter",
                     "policy",
                     "final",
+                    "exit",
                     "default",
                     "check_url",
                     "icon",
                     "tolerance",
                     "idle_timeout",
                     "interrupt_connections",
+                    "tcp_udp_affinity",
                 ]
                 .contains(&key.raw())
                 {
@@ -108,6 +115,9 @@ pub(super) fn parse_group_section(
             }
             if let Some(value) = fields.get("final").copied() {
                 group.final_outbound = Some(value.raw().to_owned());
+            }
+            if let Some(value) = fields.get("exit").copied() {
+                group.exit = Some(value.raw().to_owned());
             }
             if let Some(value) = fields.get("default").copied() {
                 group.default = Some(value.raw().to_owned());
@@ -144,19 +154,28 @@ pub(super) fn parse_group_section(
                     )
                 })?);
             }
-            if let Some(value) = fields.get("interrupt_connections").copied() {
-                group.own.interrupt_connections = true;
-                group.interrupt_connections =
-                    super::scalars::strict_bool(value.raw()).ok_or_else(|| {
-                        group_scalar_error(
-                            value,
-                            index,
-                            "interrupt_connections",
-                            "interrupt_connections must be a boolean",
-                        )
-                    })?;
+            for (key, message, option, own) in [
+                (
+                    "interrupt_connections",
+                    "interrupt_connections must be a boolean",
+                    &mut group.interrupt_connections,
+                    &mut group.own.interrupt_connections,
+                ),
+                (
+                    "tcp_udp_affinity",
+                    "tcp_udp_affinity must be a boolean",
+                    &mut group.tcp_udp_affinity,
+                    &mut group.own.tcp_udp_affinity,
+                ),
+            ] {
+                if let Some(&value) = fields.get(key) {
+                    *option = super::scalars::strict_bool(value.raw())
+                        .ok_or_else(|| group_scalar_error(value, index, key, message))?;
+                    *own = true;
+                }
             }
 
+            group.own.implicit_all_nodes = group.filters.is_empty() && group.groups.is_empty();
             groups.push(group);
         }
     }
@@ -179,7 +198,7 @@ fn group_scalar_error(
             .field(field),
         message,
     );
-    error.diagnostic.line = Some(value.source.location(value.span.start).0);
+    value.source.locate(&mut error.diagnostic, value.span);
     error
 }
 
@@ -234,7 +253,7 @@ fn append_filter(group: &mut Group, filter: Text<'_, '_>, diagnostics: &mut Pars
     group.filters.push(filter.raw().to_owned());
 }
 
-fn standalone_group_reference<'d, 'a>(text: Text<'d, 'a>) -> Option<Vec<Text<'d, 'a>>> {
+pub(super) fn standalone_group_reference<'d, 'a>(text: Text<'d, 'a>) -> Option<Vec<Text<'d, 'a>>> {
     let text = text.trim();
     if text.has_error() || !text.raw().starts_with("group(") {
         return None;
@@ -294,6 +313,7 @@ pub(super) fn resolve_group_filters_inner(
     groups: &mut [Group],
     nodes: &[Node],
     subscriptions: &[Subscription],
+    append_unfiltered: bool,
     mut diagnostics: Option<&mut ParserDiagnostics<'_>>,
 ) {
     let mut subscription_tags: HashMap<uuid::Uuid, Vec<&str>> = HashMap::new();
@@ -303,6 +323,7 @@ pub(super) fn resolve_group_filters_inner(
             .or_default()
             .push(subscription.name.as_str());
     }
+    let has_pending_chains = nodes.iter().any(unbound_chain);
 
     for (group_index, group) in groups.iter_mut().enumerate() {
         if let Some(sink) = diagnostics.as_deref_mut() {
@@ -331,12 +352,16 @@ pub(super) fn resolve_group_filters_inner(
             }
         }
 
+        if has_pending_chains {
+            continue;
+        }
+
         // The injected `direct` and `block` are outbounds, not part of the
         // node pool a group draws from: an unfiltered group and every
         // pattern skip them, and only a filter line that spells the name
         // literally (`name(direct)`) admits one.
         if !has_node_filter {
-            if group.groups.is_empty() {
+            if (append_unfiltered || group.own.implicit_all_nodes) && group.groups.is_empty() {
                 for node in nodes.iter().filter(|node| !is_builtin(node)) {
                     if !group.nodes.contains(&node.id) {
                         group.nodes.push(node.id);
@@ -359,6 +384,10 @@ pub(super) fn resolve_group_filters_inner(
             }
         }
     }
+}
+
+fn unbound_chain(node: &Node) -> bool {
+    node.chain_hops().is_some() && node.resolved_chain_hops().is_none()
 }
 
 fn is_builtin(node: &Node) -> bool {

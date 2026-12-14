@@ -1,3 +1,4 @@
+use crate::observe::flows::kernel::KernelRouteGap;
 use async_trait::async_trait;
 use aya::maps::lpm_trie::Key as AyaLpmKey;
 use aya::maps::{
@@ -13,12 +14,13 @@ use tracing::{debug, info, warn};
 
 #[cfg(test)]
 use super::TcpSocketOwnership;
+use super::common::PnameCaptureMode;
 use super::retirement::AuxDeleteTally;
 use super::{
-    EbpfBackend, FlowExpiryHint, RETIRE_BATCH_CAPACITY, RETIRE_FENCE_MAP, RetireCounts,
-    RetireError, RetireKind, RetireOutcome, RetireRequest, UDP_DECISION_SEQUENCE_MAP,
-    UdpDecisionCommitResult, UdpDecisionSequenceStatus, UdpDecisionTransition,
-    probe::BatchCapability, validate_udp_decision_transition,
+    DomainProjectionSink, EbpfBackend, FlowExpiryHint, PolicyBackend, RETIRE_BATCH_CAPACITY,
+    RETIRE_FENCE_MAP, RetireCounts, RetireError, RetireKind, RetireOutcome, RetireRequest,
+    UDP_DECISION_SEQUENCE_MAP, UdpDecisionCommitResult, UdpDecisionSequenceStatus,
+    UdpDecisionTransition, probe::BatchCapability, validate_udp_decision_transition,
 };
 
 /// Parse the running kernel version from /proc/version.
@@ -46,13 +48,16 @@ fn kernel_version() -> Option<(u32, u32, u32)> {
 /// Aya owns ordinary map operations; raw extensions provide batch reads/writes
 /// and locked persistent-allocator access. Every reclamation uses fence/grace.
 pub struct RealEbpfBackend {
-    bpf: Option<Ebpf>,
+    maps: Option<programs::KernelMaps>,
+    programs: Option<std::sync::Arc<programs::ProgramLoader>>,
+    #[cfg(test)]
+    routing_test_targets: Option<[routing::Target; 2]>,
     pin_root: PathBuf,
     /// Map names this instance claimed at attach, so cleanup unlinks what it owns instead of
     /// everything under a pin root that is shared with every other BPF consumer.
     pinned_maps: Vec<String>,
     /// Every TCX link on a configured interface, keyed by `(ifindex, direction)`,
-    /// plus the preloaded TC program FDs. Created and replaced only through
+    /// plus the loaded TC program FDs. Created and replaced only through
     /// `bindings::apply`; dropped by `detach_hooks`.
     bindings: bindings::InterfaceBindings,
     /// cgroup sock_create identity-capture link, held for the backend lifetime.
@@ -60,7 +65,7 @@ pub struct RealEbpfBackend {
     cgroup_sock_links: Vec<aya::programs::cgroup_sock::CgroupSockLink>,
     /// cgroup connect4/6 + sendmsg4/6 links; same lifetime rule as above.
     cgroup_sock_addr_links: Vec<aya::programs::cgroup_sock_addr::CgroupSockAddrLink>,
-    pname_mode: process_name::PnameCaptureMode,
+    pname_mode: PnameCaptureMode,
     dae0_ingress_link: Option<aya::programs::tc::SchedClassifierLink>,
     dae0peer_ingress_link: Option<aya::programs::tc::SchedClassifierLink>,
     sk_lookup_link: Option<aya::programs::sk_lookup::SkLookupLink>,
@@ -86,14 +91,7 @@ pub struct RealEbpfBackend {
     routing_generation_counter: u64,
     routing_generation_sequence: AyaArray<AyaMapData, u64>,
     next_trace_policy: u32,
-    #[cfg(feature = "native-api")]
     trace_dictionaries: crate::observe::flows::kernel::KernelTraceDictionaries,
-    #[cfg(feature = "native-api")]
-    receive_trace: Option<std::sync::Arc<receive_trace::ReceiveTrace>>,
-    #[cfg(feature = "native-api")]
-    receive_trace_available: bool,
-    #[cfg(feature = "native-api")]
-    receive_trace_attempted: bool,
     udp_staging_quiesce_incomplete: bool,
     aux_deletes: AuxDeleteTally,
 }
@@ -134,8 +132,8 @@ impl RealEbpfBackend {
         );
         {
             let map = self
-                .bpf_mut()?
-                .map_mut("LISTEN_SOCKET_MAP")
+                .maps_mut()?
+                .get_mut("LISTEN_SOCKET_MAP")
                 .ok_or_else(|| anyhow::anyhow!("map 'LISTEN_SOCKET_MAP' not found"))?;
             let mut sockets = AyaSockMap::try_from(map)
                 .map_err(|error| anyhow::anyhow!("map 'LISTEN_SOCKET_MAP': {error}"))?;
@@ -153,23 +151,45 @@ impl RealEbpfBackend {
     }
 
     #[inline(always)]
-    fn bpf(&self) -> anyhow::Result<&Ebpf> {
-        self.bpf
+    fn maps(&self) -> anyhow::Result<&programs::KernelMaps> {
+        self.maps
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("eBPF object not loaded"))
     }
 
-    #[inline(always)]
-    fn bpf_mut(&mut self) -> anyhow::Result<&mut Ebpf> {
-        self.bpf
+    fn maps_mut(&mut self) -> anyhow::Result<&mut programs::KernelMaps> {
+        self.maps
             .as_mut()
             .ok_or_else(|| anyhow::anyhow!("eBPF object not loaded"))
+    }
+
+    fn startup_object_mut(&mut self) -> anyhow::Result<&mut Ebpf> {
+        let programs = self
+            .programs
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("eBPF object not loaded"))?;
+        let programs = std::sync::Arc::get_mut(programs)
+            .ok_or_else(|| anyhow::anyhow!("program loader is already shared"))?;
+        Ok(programs.startup_object_mut())
+    }
+
+    #[cfg(test)]
+    fn bpf(&self) -> anyhow::Result<parking_lot::MutexGuard<'_, Ebpf>> {
+        Ok(self
+            .programs
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("eBPF object not loaded"))?
+            .object())
+    }
+
+    #[cfg(test)]
+    fn bpf_mut(&mut self) -> anyhow::Result<&mut Ebpf> {
+        self.startup_object_mut()
     }
 }
 
 mod attach;
 mod bindings;
-mod btf;
 mod events;
 mod iface_watch;
 mod interface_startup;
@@ -177,7 +197,7 @@ mod interface_state;
 mod layout;
 mod observation;
 mod process_name;
-#[cfg(feature = "native-api")]
+pub(crate) mod programs;
 pub(crate) mod receive_trace;
 mod retirement;
 mod routing;
@@ -188,7 +208,7 @@ mod tests;
 
 pub use events::*;
 pub use iface_watch::IfaceWatcher;
-pub(crate) use interface_startup::start_interfaces;
+pub(crate) use interface_startup::{InterfaceHandoff, start_interfaces};
 use syscall::{
     bpf_lookup_batch_scan_cb, reset_udp_decision_sequence_locked,
     validate_loaded_udp_decision_sequence,
@@ -203,14 +223,11 @@ fn conn_key(outbound: u8, domain: u32, ipver: u32) -> u32 {
 }
 
 fn set_array_value<V: Pod>(
-    bpf: &mut Ebpf,
+    map: &mut aya::maps::Map,
     name: &str,
     index: u32,
     value: &V,
 ) -> anyhow::Result<()> {
-    let map = bpf
-        .map_mut(name)
-        .ok_or_else(|| anyhow::anyhow!("map '{name}' not found"))?;
     let mut array = AyaArray::<_, V>::try_from(map)
         .map_err(|error| anyhow::anyhow!("map '{name}': {error}"))?;
     array
@@ -227,8 +244,8 @@ impl RealEbpfBackend {
         name: &str,
     ) -> anyhow::Result<AyaHashMap<&'a AyaMapData, K, V>> {
         let map = self
-            .bpf()?
-            .map(name)
+            .maps()?
+            .get(name)
             .ok_or_else(|| anyhow::anyhow!("map '{name}' not found"))?;
         AyaHashMap::try_from(map).map_err(|error| anyhow::anyhow!("map '{name}': {error}"))
     }
@@ -238,8 +255,8 @@ impl RealEbpfBackend {
         name: &str,
     ) -> anyhow::Result<AyaHashMap<&'a mut AyaMapData, K, V>> {
         let map = self
-            .bpf_mut()?
-            .map_mut(name)
+            .maps_mut()?
+            .get_mut(name)
             .ok_or_else(|| anyhow::anyhow!("map '{name}' not found"))?;
         AyaHashMap::try_from(map).map_err(|error| anyhow::anyhow!("map '{name}': {error}"))
     }
@@ -280,7 +297,10 @@ impl RealEbpfBackend {
         &self,
         name: &str,
         key: &K,
-    ) -> anyhow::Result<Option<V>> {
+    ) -> anyhow::Result<Option<V>>
+    where
+        FlowMapValue<V>: Pod,
+    {
         match self
             .hash_map::<K, FlowMapValue<V>>(name)?
             .get(key, aya_obj::generated::BPF_F_LOCK as u64)
@@ -296,11 +316,14 @@ impl RealEbpfBackend {
         name: &str,
         key: &K,
         value: &V,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<()>
+    where
+        FlowMapValue<V>: Pod,
+    {
         self.hash_map_mut::<K, FlowMapValue<V>>(name)?
             .insert(
                 key,
-                FlowMapValue::new(*value),
+                &FlowMapValue::new(*value),
                 aya_obj::generated::BPF_F_LOCK as u64,
             )
             .map_err(|error| anyhow::anyhow!("map '{name}' locked insert: {error}"))
@@ -311,7 +334,10 @@ impl RealEbpfBackend {
         name: &str,
         chunk_size: usize,
         visit: &mut ChunkVisitor<'_, K, V>,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<()>
+    where
+        FlowMapValue<V>: Pod,
+    {
         self.flow_scan_from(
             name,
             chunk_size,
@@ -326,10 +352,13 @@ impl RealEbpfBackend {
         chunk_size: usize,
         cursor: &mut crate::ebpf::FlowScanCursor,
         visit: &mut ChunkVisitor<'_, K, V>,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<()>
+    where
+        FlowMapValue<V>: Pod,
+    {
         let mut projected = Vec::with_capacity(syscall::BPF_BATCH_CHUNK);
         if syscall::bpf_lookup_batch_scan_cb_flags::<K, FlowMapValue<V>>(
-            self.bpf()?,
+            self.maps()?,
             &self.cap_flow_lookup_batch,
             name,
             aya_obj::generated::BPF_F_LOCK as u64,
@@ -348,7 +377,7 @@ impl RealEbpfBackend {
             core::mem::size_of::<K>() == 40,
             "tuple scan key must be 40 bytes"
         );
-        let fd = syscall::map_fd(self.bpf()?, name)?;
+        let fd = syscall::map_fd(self.maps()?, name)?;
         let mut next = match cursor.next_key.take() {
             Some(key) => Some(key),
             None => syscall::next_flow_key(fd, None)?,
@@ -383,7 +412,7 @@ impl RealEbpfBackend {
         slots: [u32; N],
     ) -> anyhow::Result<[u64; N]> {
         let mut totals = [0u64; N];
-        let Some(map) = self.bpf()?.map(name) else {
+        let Some(map) = self.maps()?.get(name) else {
             return Ok(totals);
         };
         let array = AyaPerCpuArray::<_, u64>::try_from(map)
@@ -442,13 +471,20 @@ impl RealEbpfBackend {
     }
 
     fn array_set<V: Pod>(&mut self, name: &str, index: u32, value: &V) -> anyhow::Result<()> {
-        set_array_value(self.bpf_mut()?, name, index, value)
+        set_array_value(
+            self.maps_mut()?
+                .get_mut(name)
+                .ok_or_else(|| anyhow::anyhow!("map '{name}' not found"))?,
+            name,
+            index,
+            value,
+        )
     }
 
     fn array_get<V: Pod>(&self, name: &str, index: u32) -> anyhow::Result<Option<V>> {
         let map = self
-            .bpf()?
-            .map(name)
+            .maps()?
+            .get(name)
             .ok_or_else(|| anyhow::anyhow!("map '{name}' not found"))?;
         let array = AyaArray::<_, V>::try_from(map)
             .map_err(|error| anyhow::anyhow!("map '{name}': {error}"))?;
@@ -465,7 +501,7 @@ impl RealEbpfBackend {
         chunk_size: usize,
         visit: &mut ChunkVisitor<'_, K, V>,
     ) -> anyhow::Result<()> {
-        let bpf = self.bpf()?;
+        let bpf = self.maps()?;
         if bpf_lookup_batch_scan_cb(bpf, &self.cap_lookup_batch, name, visit)? {
             return Ok(());
         }
@@ -501,87 +537,13 @@ impl RealEbpfBackend {
     }
 }
 
-#[async_trait]
-impl EbpfBackend for RealEbpfBackend {
-    fn observe_datapath(&self) -> super::DatapathObservation {
-        self.observe_backend()
-    }
-
-    fn interface_binding_snapshot(&self) -> anyhow::Result<super::interface::BindingSnapshot> {
-        self.bindings.snapshot()
-    }
-
-    fn commit_interface_bindings(
-        &mut self,
-        commit: super::interface::BindingCommit,
-    ) -> Vec<std::os::fd::OwnedFd> {
-        self.bindings.commit(commit)
-    }
-
-    fn set_datapath_ready(&mut self, ready: bool) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            !ready || !self.retirement_failed,
-            "retirement ownership is unresolved"
-        );
-        if ready && !self.listeners_published {
-            anyhow::bail!("listener socket generation is not fully published");
-        }
-        self.array_set("DATAPATH_STATE_MAP", 0, &u32::from(ready))
-    }
-
-    fn set_datapath_flags(&mut self, flags: u32) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            flags & DATAPATH_FLAG_NFQ_READY == 0
-                || (!self.udp_staging_quiesce_incomplete && !self.retirement_failed),
-            "UDP staging quiescence must complete before NFQUEUE can reopen"
-        );
-        self.array_set("DATAPATH_FLAGS_MAP", 0, &flags)
-    }
-
-    fn quiesce_udp_staging(&mut self) -> anyhow::Result<()> {
-        self.quiesce_staged_udp()
-    }
-
-    fn publish_routing_plan(
-        &mut self,
-        plan: &crate::control::routing_matcher::RoutingPushPlan,
-        learned_domains: &[(LpmKey, DomainRouting)],
-    ) -> anyhow::Result<()> {
-        self.publish_compiled_routing(plan, learned_domains)
-    }
-
-    fn routing_policy_generation(&self) -> u64 {
-        self.routing_generation_counter
-    }
-
-    fn active_routing_slot(&self) -> anyhow::Result<u32> {
-        Ok(self.routing_slot)
-    }
-
-    fn add_domain_ip_bitmap(
-        &mut self,
-        ip_key: &LpmKey,
-        bitmap: &DomainRouting,
-    ) -> anyhow::Result<()> {
-        let map = self.active_domain_mut().map_err(anyhow::Error::from)?;
-        let mut value = match map.get(&ip_key.data, 0) {
-            Ok(value) => value,
-            Err(error) if Self::map_error_is_missing(&error) => DomainRouting::default(),
-            Err(error) => return Err(anyhow::anyhow!("active domain map lookup: {error}")),
-        };
-        for (current, update) in value.bitmap.iter_mut().zip(bitmap.bitmap) {
-            *current |= update;
-        }
-        map.insert(ip_key.data, value, 0)
-            .map_err(|error| anyhow::anyhow!("active domain map insert: {error}"))
-    }
-
+impl DomainProjectionSink for RealEbpfBackend {
     fn set_domain_ip_bitmap(
         &mut self,
         ip_key: &LpmKey,
         bitmap: &DomainRouting,
     ) -> Result<(), super::DomainRouteWriteError> {
-        match self.active_domain_mut()?.insert(ip_key.data, *bitmap, 0) {
+        match self.active_domain_mut()?.insert(&ip_key.data, bitmap, 0) {
             Ok(()) => Ok(()),
             Err(MapError::SyscallError(error))
                 if matches!(
@@ -608,6 +570,191 @@ impl EbpfBackend for RealEbpfBackend {
                 "active domain map delete: {error}"
             ))),
         }
+    }
+}
+
+#[async_trait]
+impl PolicyBackend for RealEbpfBackend {
+    fn tc(&self) -> anyhow::Result<&(dyn EbpfBackend + 'static)> {
+        Ok(self)
+    }
+
+    fn tc_mut(&mut self) -> anyhow::Result<&mut (dyn EbpfBackend + 'static)> {
+        Ok(self)
+    }
+
+    fn observe_datapath(&self) -> super::DatapathObservation {
+        self.observe_backend()
+    }
+
+    fn set_datapath_ready(&mut self, ready: bool) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !ready || !self.retirement_failed,
+            "retirement ownership is unresolved"
+        );
+        if ready && !self.listeners_published {
+            anyhow::bail!("listener socket generation is not fully published");
+        }
+        self.array_set("DATAPATH_STATE_MAP", 0, &u32::from(ready))
+    }
+
+    fn set_datapath_flags(&mut self, flags: u32) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            flags & DATAPATH_FLAG_NFQ_READY == 0
+                || (!self.udp_staging_quiesce_incomplete && !self.retirement_failed),
+            "UDP staging quiescence must complete before NFQUEUE can reopen"
+        );
+        self.array_set("DATAPATH_FLAGS_MAP", 0, &flags)
+    }
+
+    fn quiesce_udp_staging_if_supported(&mut self) -> anyhow::Result<bool> {
+        self.quiesce_udp_staging().map(|()| true)
+    }
+
+    fn supports_kernel_trace(&self) -> bool {
+        true
+    }
+
+    fn publish_routing_plan(
+        &mut self,
+        plan: &crate::control::routing_matcher::RoutingPushPlan,
+        learned_domains: &[(LpmKey, DomainRouting)],
+    ) -> anyhow::Result<()> {
+        self.publish_compiled_routing(plan, learned_domains)
+    }
+
+    fn routing_policy_generation(&self) -> u64 {
+        self.routing_generation_counter
+    }
+
+    fn bind_kernel_trace_dictionary(
+        &mut self,
+        dictionary: crate::observe::flows::kernel::KernelTraceDictionary,
+    ) {
+        if let Some(owner) = &self.routing_generation {
+            self.trace_dictionaries
+                .bind(owner.trace_policy, owner.fingerprint, dictionary);
+        }
+    }
+
+    fn active_routing_slot(&self) -> anyhow::Result<u32> {
+        Ok(self.routing_slot)
+    }
+
+    fn add_domain_ip_bitmap(
+        &mut self,
+        ip_key: &LpmKey,
+        bitmap: &DomainRouting,
+    ) -> anyhow::Result<()> {
+        let map = self.active_domain_mut().map_err(anyhow::Error::from)?;
+        let mut value = match map.get(&ip_key.data, 0) {
+            Ok(value) => value,
+            Err(error) if Self::map_error_is_missing(&error) => DomainRouting::default(),
+            Err(error) => return Err(anyhow::anyhow!("active domain map lookup: {error}")),
+        };
+        for (current, update) in value.bitmap.iter_mut().zip(bitmap.bitmap) {
+            *current |= update;
+        }
+        map.insert(&ip_key.data, &value, 0)
+            .map_err(|error| anyhow::anyhow!("active domain map insert: {error}"))
+    }
+
+    /// Without the cgroup hooks `pname()` never matches and `!pname()`
+    /// always does; without argv capture they see the thread name.
+    fn pname_support(&self) -> super::PnameSupport {
+        if self.cgroup_sock_links.is_empty() {
+            super::PnameSupport::Unavailable
+        } else if self.pname_mode == PnameCaptureMode::Comm {
+            super::PnameSupport::ThreadName
+        } else {
+            super::PnameSupport::Full
+        }
+    }
+
+    fn set_outbound_alive(
+        &mut self,
+        outbound: u8,
+        domain: u32,
+        ipver: u32,
+        alive: bool,
+    ) -> anyhow::Result<()> {
+        let key = conn_key(outbound, domain, ipver);
+        self.array_set("OUTBOUND_CONNECTIVITY_MAP", key, &u64::from(alive))
+    }
+
+    fn get_outbound_alive(&self, outbound: u8, domain: u32, ipver: u32) -> anyhow::Result<bool> {
+        let key = conn_key(outbound, domain, ipver);
+        Ok(self
+            .array_get::<u64>("OUTBOUND_CONNECTIVITY_MAP", key)?
+            .unwrap_or(0)
+            != 0)
+    }
+
+    async fn cleanup(&mut self) -> anyhow::Result<()> {
+        // Detach eBPF programs immediately to restore network connectivity.
+        self.detach_hooks()?;
+
+        // Stop the aya-log flush task before dropping the Ebpf object.
+        if let Some(h) = self.log_flush_handle.take() {
+            h.abort();
+            let _ = h.await;
+        }
+        // The root and generated freplace links remain valid until every
+        // network entry point is detached above.
+        self.routing_generation = None;
+        // Stop the DaeEvent consumer, which owns a duplicate map handle.
+        if let Some(h) = self.event_flush_handle.take() {
+            h.abort();
+            let _ = h.await;
+        }
+        if let Some(programs) = &self.programs {
+            programs.close_receive_trace();
+        }
+
+        // Pending verifier jobs retain original map FDs until their blocking work finishes.
+        self.programs = None;
+        self.maps = None;
+
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        if let Err(error) = self.remove_nonpersistent_pins() {
+            if error.raw_os_error() == Some(libc::EBUSY) {
+                debug!(
+                    "BPF pin still busy after teardown, will be cleaned up later: {}",
+                    error
+                );
+            } else {
+                warn!("cleanup transient BPF pins: {}", error);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl EbpfBackend for RealEbpfBackend {
+    fn prepare_tc_programs(
+        &self,
+        programs: &[super::interface::TcProgram],
+    ) -> anyhow::Result<Option<programs::TcProgramPreparation>> {
+        RealEbpfBackend::prepare_tc_programs(self, programs).map(Some)
+    }
+
+    fn commit_tc_programs(&mut self, batch: programs::TcProgramBatch) -> anyhow::Result<()> {
+        RealEbpfBackend::commit_tc_programs(self, batch)
+    }
+
+    fn interface_binding_snapshot(&self) -> anyhow::Result<super::interface::BindingSnapshot> {
+        self.bindings.snapshot()
+    }
+
+    fn commit_interface_bindings(
+        &mut self,
+        commit: super::interface::BindingCommit,
+    ) -> Vec<std::os::fd::OwnedFd> {
+        self.bindings.commit(commit)
+    }
+
+    fn quiesce_udp_staging(&mut self) -> anyhow::Result<()> {
+        self.quiesce_staged_udp()
     }
 
     fn conn_state_lookup(&self, key: &TuplesKey) -> anyhow::Result<Option<ConnState>> {
@@ -682,7 +829,7 @@ impl EbpfBackend for RealEbpfBackend {
             "retirement ownership is unresolved"
         );
         Ok(TcpSocketOwnership::Kernel(tcp_binding::lookup(
-            self.bpf()?,
+            self.maps()?,
             fd,
         )?))
     }
@@ -692,10 +839,10 @@ impl EbpfBackend for RealEbpfBackend {
     }
 
     fn verify_udp_decision_sequence(&self) -> anyhow::Result<()> {
-        validate_loaded_udp_decision_sequence(self.bpf()?).map(|_| ())
+        validate_loaded_udp_decision_sequence(self.maps()?).map(|_| ())
     }
     fn udp_decision_sequence_status(&self) -> anyhow::Result<UdpDecisionSequenceStatus> {
-        let sequence = validate_loaded_udp_decision_sequence(self.bpf()?)?;
+        let sequence = validate_loaded_udp_decision_sequence(self.maps()?)?;
         Ok(UdpDecisionSequenceStatus {
             next: sequence.next & UDP_DECISION_SEQUENCE_MASK,
             generation: udp_decision_token_generation(sequence.next),
@@ -760,7 +907,7 @@ impl EbpfBackend for RealEbpfBackend {
         if live {
             return Ok(false);
         }
-        reset_udp_decision_sequence_locked(self.bpf()?, generation)?;
+        reset_udp_decision_sequence_locked(self.maps()?, generation)?;
         Ok(true)
     }
 
@@ -779,76 +926,28 @@ impl EbpfBackend for RealEbpfBackend {
         self.flow_insert("REDIRECT_TRACK", k, e)
     }
 
-    #[cfg(feature = "native-api")]
-    fn bind_kernel_trace_dictionary(
-        &mut self,
-        dictionary: crate::observe::flows::kernel::KernelTraceDictionary,
-    ) {
-        if let Some(owner) = &self.routing_generation {
-            self.trace_dictionaries
-                .bind(owner.trace_policy, owner.fingerprint, dictionary);
-        }
-    }
-
-    #[cfg(feature = "native-api")]
     fn capture_kernel_route(
         &self,
         key: &TuplesKey,
         reference: crate::observe::flows::kernel::KernelRouteReference,
-    ) -> Result<crate::observe::flows::kernel::CapturedKernelRoute, &'static str> {
+    ) -> Result<crate::observe::flows::kernel::CapturedKernelRoute, KernelRouteGap> {
         if reference.trace_id == 0 {
-            return Err("kernel_trace_not_captured");
+            return Err(KernelRouteGap::NotCaptured);
         }
         if reference.trace_id == ROUTE_TRACE_LOST {
-            return Err("kernel_trace_lost");
+            return Err(KernelRouteGap::Lost);
         }
         let witness = self
             .hash_lookup::<_, KernelRouteWitness>("ROUTE_TRACE_MAP", &reference.trace_id)
-            .map_err(|_| "kernel_trace_lookup_failed")?
-            .ok_or("kernel_trace_sidecar_missing")?;
+            .map_err(|_| KernelRouteGap::LookupFailed)?
+            .ok_or(KernelRouteGap::SidecarMissing)?;
         self.trace_dictionaries.capture(&witness, key, reference)
     }
 
-    /// Without the cgroup hooks `pname()` never matches and `!pname()`
-    /// always does; without argv capture they see the thread name.
-    fn pname_support(&self) -> super::PnameSupport {
-        if self.cgroup_sock_links.is_empty() {
-            super::PnameSupport::Unavailable
-        } else if self.pname_mode == process_name::PnameCaptureMode::Comm {
-            super::PnameSupport::ThreadName
-        } else {
-            super::PnameSupport::Full
-        }
-    }
-
-    #[cfg(feature = "native-api")]
-    fn receive_trace(&mut self) -> Option<std::sync::Arc<receive_trace::ReceiveTrace>> {
-        if !self.receive_trace_attempted {
-            // Kernel/loader offsets are fixed for this backend, and a partially loaded Aya
-            // program cannot be loaded again on listener reload. Restart retries attachment.
-            self.receive_trace_attempted = true;
-            if !self.receive_trace_available {
-                warn!(
-                    ipv4_unavailable = true,
-                    ipv6_unavailable = true,
-                    "kernel UDP trace unavailable: checked BTF offsets missing"
-                );
-            } else {
-                let result = btf::load_kernel().and_then(|(_, kernel_btf)| {
-                    receive_trace::ReceiveTrace::attach(self.bpf_mut()?, &kernel_btf)
-                });
-                match result {
-                    Ok(trace) => self.receive_trace = Some(trace),
-                    Err(error) => warn!(
-                        error = %format_args!("{error:#}"),
-                        ipv4_unavailable = true,
-                        ipv6_unavailable = true,
-                        "kernel UDP trace attach unavailable"
-                    ),
-                }
-            }
-        }
-        self.receive_trace.clone()
+    fn prepare_receive_trace(&self) -> Option<programs::ReceiveTracePreparation> {
+        self.programs
+            .as_ref()
+            .map(|loader| loader.prepare_receive_trace())
     }
 
     fn redirect_track_for_each_chunk(
@@ -907,25 +1006,6 @@ impl EbpfBackend for RealEbpfBackend {
         self.array_set("ADMISSION_PRESSURE", 0, &u32::from(pressured))
     }
 
-    fn set_outbound_alive(
-        &mut self,
-        outbound: u8,
-        domain: u32,
-        ipver: u32,
-        alive: bool,
-    ) -> anyhow::Result<()> {
-        let key = conn_key(outbound, domain, ipver);
-        self.array_set("OUTBOUND_CONNECTIVITY_MAP", key, &u64::from(alive))
-    }
-
-    fn get_outbound_alive(&self, outbound: u8, domain: u32, ipver: u32) -> anyhow::Result<bool> {
-        let key = conn_key(outbound, domain, ipver);
-        Ok(self
-            .array_get::<u64>("OUTBOUND_CONNECTIVITY_MAP", key)?
-            .unwrap_or(0)
-            != 0)
-    }
-
     fn get_bpf_stats(&self, k: u32) -> anyhow::Result<Option<u64>> {
         self.array_get("BPF_STATS_MAP", k)
     }
@@ -947,10 +1027,10 @@ impl EbpfBackend for RealEbpfBackend {
 
     fn attach_dae0_programs(&mut self) -> anyhow::Result<()> {
         // Both LAN and WAN-only deployments need this link to deliver proxied replies.
-        let id = Self::attach_tc(self.bpf_mut()?, "dae0_ingress", "dae0")
+        let id = Self::attach_tc(self.startup_object_mut()?, "dae0_ingress", "dae0")
             .map_err(|error| anyhow::anyhow!("attach dae0_ingress: {error}"))?;
         let program: &mut aya::programs::SchedClassifier = self
-            .bpf_mut()?
+            .startup_object_mut()?
             .program_mut("dae0_ingress")
             .ok_or_else(|| anyhow::anyhow!("dae0_ingress program disappeared"))?
             .try_into()?;
@@ -971,10 +1051,10 @@ impl EbpfBackend for RealEbpfBackend {
         // in the attaching thread's netns; the link handle persists after
         // switching back to the host netns.
         crate::daens::with_daens_netns("attach dae0peer_ingress", move || {
-            let id = Self::attach_tc(self.bpf_mut()?, "dae0peer_ingress", "dae0peer")
+            let id = Self::attach_tc(self.startup_object_mut()?, "dae0peer_ingress", "dae0peer")
                 .map_err(|error| anyhow::anyhow!("attach dae0peer_ingress: {error}"))?;
             let program: &mut aya::programs::SchedClassifier = self
-                .bpf_mut()?
+                .startup_object_mut()?
                 .program_mut("dae0peer_ingress")
                 .ok_or_else(|| anyhow::anyhow!("dae0peer_ingress program disappeared"))?
                 .try_into()?;
@@ -998,7 +1078,7 @@ impl EbpfBackend for RealEbpfBackend {
         crate::daens::with_daens_netns("attach tproxy_sk_lookup", move || {
             let netns = crate::daens::daens_fd()?;
             let p: &mut aya::programs::SkLookup = self
-                .bpf_mut()?
+                .startup_object_mut()?
                 .program_mut("tproxy_sk_lookup")
                 .ok_or_else(|| anyhow::anyhow!("tproxy_sk_lookup program not found"))?
                 .try_into()?;
@@ -1039,8 +1119,8 @@ impl EbpfBackend for RealEbpfBackend {
         // Invalidation precedes removal: a partial failure must not permit READY.
         self.listeners_published = false;
         let map = self
-            .bpf_mut()?
-            .map_mut("LISTEN_SOCKET_MAP")
+            .maps_mut()?
+            .get_mut("LISTEN_SOCKET_MAP")
             .ok_or_else(|| anyhow::anyhow!("listener socket map unavailable"))?;
         let mut sockets = AyaSockMap::try_from(map)?;
         for key in 0..10 {
@@ -1048,47 +1128,6 @@ impl EbpfBackend for RealEbpfBackend {
                 Ok(()) => {}
                 Err(error) if Self::sockmap_slot_is_empty(&error) => {}
                 Err(error) => return Err(error.into()),
-            }
-        }
-        Ok(())
-    }
-
-    async fn cleanup(&mut self) -> anyhow::Result<()> {
-        // Detach eBPF programs immediately to restore network connectivity.
-        self.detach_hooks()?;
-
-        // Stop the aya-log flush task before dropping the Ebpf object.
-        if let Some(h) = self.log_flush_handle.take() {
-            h.abort();
-            let _ = h.await;
-        }
-        // The root and generated freplace links remain valid until every
-        // network entry point is detached above.
-        self.routing_generation = None;
-        // Stop the DaeEvent ringbuf consumer as well; it owns the
-        // EVENT_RINGBUF MapData taken out of the Ebpf object.
-        if let Some(h) = self.event_flush_handle.take() {
-            h.abort();
-            let _ = h.await;
-        }
-        #[cfg(feature = "native-api")]
-        drop(self.receive_trace.take());
-
-        // Drop object map fds before unlinking generation-owned pins; both
-        // persistent sequence pins survive ordinary shutdown.
-        if let Some(bpf) = self.bpf.take() {
-            drop(bpf);
-        }
-
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-        if let Err(error) = self.remove_nonpersistent_pins() {
-            if error.raw_os_error() == Some(libc::EBUSY) {
-                debug!(
-                    "BPF pin still busy after teardown, will be cleaned up later: {}",
-                    error
-                );
-            } else {
-                warn!("cleanup transient BPF pins: {}", error);
             }
         }
         Ok(())
@@ -1105,6 +1144,9 @@ impl Drop for RealEbpfBackend {
         }
         if let Some(handle) = self.log_flush_handle.take() {
             handle.abort();
+        }
+        if let Some(programs) = &self.programs {
+            programs.close_receive_trace();
         }
         self.routing_generation = None;
         let _ = self.remove_nonpersistent_pins();

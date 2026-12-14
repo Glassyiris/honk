@@ -5,9 +5,13 @@ use crate::dae_ip::In6Addr;
 pub mod conn;
 pub mod dae_ip;
 pub mod event;
+pub mod host;
 pub mod receive_trace;
 pub mod redirect_need;
 pub mod routing_policy;
+pub mod tun;
+pub mod xdp;
+pub mod xdp_gateway;
 
 // Re-export types moved to sub-modules (for honk-core compatibility)
 pub use crate::conn::{
@@ -26,9 +30,9 @@ pub use routing_policy::{
     ROUTE_TRACE_SKIPPED, ROUTE_TRACE_UNAVAILABLE, ROUTE_TRACE_VALUES, ROUTE_TRACE_VERSION,
     ROUTE_TRACE_VERSION_MASK, ROUTE_TRACE_WORDS, ROUTING_FACT_CAPACITY, ROUTING_FEATURE_DOMAIN,
     ROUTING_FEATURE_DOMAIN_REROUTE, ROUTING_FEATURE_PROCESS, ROUTING_INPUT_ALLOW_DIRECT_FINALITY,
-    ROUTING_INPUT_MAC_PRESENT, ROUTING_POLICY_ROOT_NAME, ROUTING_PROCESS_MAX_LEN,
-    ROUTING_SLOT_NAMES, RoutingDecision, RoutingInput, RoutingPolicyDescriptor, RoutingTestResult,
-    normalize_process_name,
+    ROUTING_INPUT_MAC_PRESENT, ROUTING_MARK_KEEP, ROUTING_MARK_SET, ROUTING_POLICY_ROOT_NAME,
+    ROUTING_PROCESS_MAX_LEN, ROUTING_SLOT_NAMES, RoutingDecision, RoutingInput,
+    RoutingPolicyDescriptor, RoutingTestResult, normalize_process_name,
 };
 
 pub const TASK_COMM_LEN: usize = 16;
@@ -269,7 +273,7 @@ impl Default for DaeParam {
 
 // Pod impls are only needed on the userspace side (honk-core).
 // The BPF side (honk-ebpf) uses aya-ebpf which doesn't have a Pod trait.
-#[cfg(not(target_arch = "bpf"))]
+#[cfg(all(not(target_arch = "bpf"), feature = "aya-pod"))]
 unsafe impl aya::Pod for DaeParam {}
 
 /// Outbound indices written into eBPF `match_set.outbound`.
@@ -410,6 +414,7 @@ impl RoutingMeta {
 // and field byte-offsets must match the bit-encoding in build_routing_meta().
 const _RT_META_SIZE: () = assert!(core::mem::size_of::<RoutingMeta>() == 8);
 const _RT_META_RAW_SIZE: () = assert!(core::mem::size_of::<u64>() == 8);
+const _: () = assert!(core::mem::size_of::<RoutingMetaData>() == 1 + 4 + 1 + 1 + 1);
 
 impl Default for RoutingMeta {
     fn default() -> Self {
@@ -556,7 +561,7 @@ pub struct LpmKey {
     pub data: [u32; 4],
 }
 
-#[cfg(not(target_arch = "bpf"))]
+#[cfg(all(not(target_arch = "bpf"), feature = "aya-pod"))]
 unsafe impl aya::Pod for LpmKey {}
 
 /// One per-CPU `OUTBOUND_STATS` value for an outbound. Keeping the four
@@ -571,7 +576,7 @@ pub struct OutboundStatsCounters {
     pub rx_bytes: u64,
 }
 
-#[cfg(not(target_arch = "bpf"))]
+#[cfg(all(not(target_arch = "bpf"), feature = "aya-pod"))]
 unsafe impl aya::Pod for OutboundStatsCounters {}
 
 impl OutboundStatsCounters {
@@ -634,9 +639,22 @@ pub struct OutboundStats {
     pub _pad: u32,
 }
 
-#[cfg(not(target_arch = "bpf"))]
+// All fields of the userspace Pod types below are integer scalars/arrays.
+// Address and routing unions are checked separately; sums count explicit pads.
+const _: () = {
+    use core::mem::size_of;
+    assert!(size_of::<DaeParam>() == 5 * 4 + 6 + 2 + 1 + 1 + 2 + 4 + 4 + 4);
+    assert!(size_of::<LpmKey>() == 4 + size_of::<[u32; 4]>());
+    assert!(size_of::<OutboundStatsCounters>() == 4 * 8);
+    assert!(size_of::<RedirectTuple>() == 16 + 16 + 2 + 2 + 1 + 3);
+    assert!(size_of::<RedirectEntry>() == 8 + 6 + 6 + 1 + 1 + 2 + 4 + 4 + 8);
+};
+
+// SAFETY: Integer leaves admit every bit pattern; the recursive field-size
+// checks exclude implicit padding in both these structs and their unions.
+#[cfg(all(not(target_arch = "bpf"), feature = "aya-pod"))]
 unsafe impl aya::Pod for RedirectTuple {}
-#[cfg(not(target_arch = "bpf"))]
+#[cfg(all(not(target_arch = "bpf"), feature = "aya-pod"))]
 unsafe impl aya::Pod for RedirectEntry {}
 
 #[cfg(test)]

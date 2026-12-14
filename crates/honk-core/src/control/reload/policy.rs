@@ -8,6 +8,32 @@ pub(crate) struct LogFiles {
     pub(crate) effective: Option<PathBuf>,
 }
 
+/// Settings this process turned off at startup because the host cannot honour
+/// them. Reload candidates get the same downgrade, so a value the process could
+/// never apply neither reads as a restart-only change nor reaches the active
+/// configuration.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct StartupDowngrades {
+    nfqueue: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl StartupDowngrades {
+    pub(crate) fn record_nfqueue_unavailable(&self) {
+        self.nfqueue
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn nfqueue_unavailable(&self) -> bool {
+        self.nfqueue.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub(crate) fn apply(&self, config: &mut Config) {
+        if self.nfqueue_unavailable() {
+            config.global.nfqueue_enable = false;
+        }
+    }
+}
+
 /// A restart-only setting that differs, with a safe message naming it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct RestartField {
@@ -31,15 +57,37 @@ pub(crate) fn restart_required_fields(
     current: &Config,
     candidate: &Config,
     log_files: &LogFiles,
+    downgrades: &StartupDowngrades,
+) -> Vec<RestartField> {
+    restart_required_fields_with_udp_dns(
+        current,
+        candidate,
+        log_files,
+        downgrades,
+        current.global.effective_udp_check_dns(),
+    )
+}
+
+pub(super) fn restart_required_fields_with_udp_dns(
+    current: &Config,
+    candidate: &Config,
+    log_files: &LogFiles,
+    downgrades: &StartupDowngrades,
+    current_udp_check_dns: &[String],
 ) -> Vec<RestartField> {
     let candidate_log_file =
         crate::resolved_log_file_path(candidate, log_files.cli_override.as_deref());
-    restart_required_changes(
+    let mut changed = restart_required_changes(
         current,
         candidate,
         log_files.effective.as_deref(),
         candidate_log_file.as_deref(),
-    )
+        current_udp_check_dns,
+    );
+    if downgrades.nfqueue_unavailable() {
+        changed.retain(|field| *field != field!("global.nfqueue_enable"));
+    }
+    changed
 }
 
 /// Fields whose current consumers are process-scoped and therefore cannot be
@@ -49,14 +97,28 @@ pub(crate) fn restart_required_changes(
     candidate: &Config,
     current_log_file: Option<&Path>,
     candidate_log_file: Option<&Path>,
+    current_udp_check_dns: &[String],
 ) -> Vec<RestartField> {
     let mut changed = Vec::new();
+    if !current.same_device_setup(candidate) {
+        changed.push(field!("datapath"));
+    }
     let dns_bind_changed = match (current.dns.bind_endpoint(), candidate.dns.bind_endpoint()) {
         (Ok(current), Ok(candidate)) => current != candidate,
         _ => current.dns.bind != candidate.dns.bind,
     };
     if dns_bind_changed {
         changed.push(field!("dns.bind"));
+    }
+    let capacity = |config: &Config| {
+        config
+            .dns
+            .cache
+            .max_size
+            .clamp(1, honk_dns::cache::MAX_CACHE_ENTRIES)
+    };
+    if capacity(current) != capacity(candidate) {
+        changed.push(field!("dns.cache.size"));
     }
     let old_global = &current.global;
     let new_global = &candidate.global;
@@ -71,7 +133,7 @@ pub(crate) fn restart_required_changes(
     if old_http.map(|input| input.1) != new_http.map(|input| input.1) {
         changed.push(field!("global.tcp_check_http_method"));
     }
-    if udp_probe_input_changed(&old_global.udp_check_dns, &new_global.udp_check_dns) {
+    if udp_probe_input_changed(current_udp_check_dns, new_global.effective_udp_check_dns()) {
         changed.push(field!("global.udp_check_dns"));
     }
     if old_global.tls_implementation.eq_ignore_ascii_case("utls")
@@ -93,6 +155,21 @@ pub(crate) fn restart_required_changes(
     }
     if old_global.so_mark_from_dae != new_global.so_mark_from_dae {
         changed.push(field!("global.so_mark_from_dae"));
+    }
+    if old_global.syslog_addr != new_global.syslog_addr {
+        changed.push(field!("global.syslog_addr"));
+    }
+    if old_global.syslog_dns_enabled != new_global.syslog_dns_enabled {
+        changed.push(field!("global.syslog_dns_enabled"));
+    }
+    if old_global.syslog_cee_enabled != new_global.syslog_cee_enabled {
+        changed.push(field!("global.syslog_cee_enabled"));
+    }
+    if old_global.syslog_hostname != new_global.syslog_hostname {
+        changed.push(field!("global.syslog_hostname"));
+    }
+    if old_global.syslog_app_name != new_global.syslog_app_name {
+        changed.push(field!("global.syslog_app_name"));
     }
     if old_global.log_level != new_global.log_level {
         changed.push(field!("global.log_level"));
@@ -142,6 +219,9 @@ pub(crate) fn restart_required_changes(
     if current.experimental.native_api != candidate.experimental.native_api {
         changed.push(field!("experimental.native_api"));
     }
+    if current.assets.geodata != candidate.assets.geodata {
+        changed.push(field!("assets.geodata"));
+    }
     if serde_json::to_value(&current.experimental.cache_file).ok()
         != serde_json::to_value(&candidate.experimental.cache_file).ok()
     {
@@ -181,5 +261,75 @@ fn udp_probe_input_changed(current: &[String], candidate: &[String]) -> bool {
                     .eq_ignore_ascii_case(b.strip_suffix('.').unwrap_or(b))
         }
         (a, b) => a != b,
+    }
+}
+
+#[cfg(test)]
+mod syslog_tests {
+    use super::*;
+
+    #[test]
+    fn effective_dns_cache_size_is_restart_only() {
+        let current = Config::default();
+        let check = |current: &Config, size| {
+            let mut next = current.clone();
+            next.dns.cache.max_size = size;
+            restart_required_changes(
+                current,
+                &next,
+                None,
+                None,
+                current.global.effective_udp_check_dns(),
+            )
+        };
+        assert_eq!(check(&current, 42), [field!("dns.cache.size")]);
+        let mut current = current;
+        current.dns.cache.max_size = usize::MAX;
+        assert!(check(&current, honk_dns::cache::MAX_CACHE_ENTRIES).is_empty());
+    }
+
+    #[test]
+    fn dns_syslog_settings_require_restart() {
+        let current = Config::default();
+        let mut candidate = current.clone();
+        candidate.global.syslog_addr = "192.0.2.10:514".into();
+        candidate.global.syslog_dns_enabled = true;
+        candidate.global.syslog_cee_enabled = true;
+        candidate.global.syslog_hostname = "router01".into();
+        candidate.global.syslog_app_name = "dns-audit".into();
+        let changed = restart_required_changes(
+            &current,
+            &candidate,
+            None,
+            None,
+            current.global.effective_udp_check_dns(),
+        );
+        let paths: Vec<_> = changed.iter().map(|field| field.path).collect();
+        assert_eq!(
+            paths,
+            [
+                "global.syslog_addr",
+                "global.syslog_dns_enabled",
+                "global.syslog_cee_enabled",
+                "global.syslog_hostname",
+                "global.syslog_app_name"
+            ]
+        );
+    }
+
+    #[test]
+    fn cee_mode_requires_restart_while_dns_audit_is_disabled() {
+        let current = Config::default();
+        let mut candidate = current.clone();
+        candidate.global.syslog_cee_enabled = true;
+        let changed = restart_required_changes(
+            &current,
+            &candidate,
+            None,
+            None,
+            current.global.effective_udp_check_dns(),
+        );
+        let paths: Vec<_> = changed.iter().map(|field| field.path).collect();
+        assert_eq!(paths, ["global.syslog_cee_enabled"]);
     }
 }

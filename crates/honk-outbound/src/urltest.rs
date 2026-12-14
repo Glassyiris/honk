@@ -17,12 +17,9 @@
 //! Native probes use a caller-owned absolute deadline and cancellation signal;
 //! cold probes include connection setup and do not publish legacy health/Score feedback.
 
-use crate::alive::{AliveDialerSet, IpVersion, ProbeCancellation, ProbeDomain, ProbeMeasurement};
-use crate::group::{
-    GroupManager, ScoreFeedback, ScoreOutcome, ScoreReporter, ScoreSelectionContext, ScoreSource,
-    SelectionNetwork,
-};
-use crate::proxy::{ProxyRegistry, TcpOutbound};
+use crate::alive::{AliveDialerSet, ProbeCancellation, ProbeMeasurement, ProbeTicket};
+use crate::group::GroupManager;
+use crate::proxy::{AsyncReadWrite, ProxyRegistry, ProxyStream, TcpOutbound};
 use anyhow::{Context, anyhow};
 use honk_config::check::{HttpCheckTarget, decode_health_http_target, decode_http_check_target};
 use honk_config::node::Node;
@@ -33,46 +30,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 mod exchange;
-use exchange::{exchange_http1, exchange_http2};
+use exchange::{exchange_http1, exchange_http2, exchange_routed_http1};
 
-fn start_feedback(feedback: Option<ScoreFeedback>) -> Option<ScoreReporter> {
-    feedback.map(|feedback| feedback.start())
-}
-
-fn reporter_setup(reporter: &Option<ScoreReporter>) {
-    if let Some(reporter) = reporter {
-        reporter.setup_succeeded();
-    }
-}
-
-fn reporter_first_response(reporter: &Option<ScoreReporter>) {
-    if let Some(reporter) = reporter {
-        reporter.first_response();
-    }
-}
-
-fn reporter_tx(reporter: &Option<ScoreReporter>, bytes: usize) {
-    if let Some(reporter) = reporter {
-        reporter.tx(bytes as u64);
-    }
-}
-
-fn reporter_rx(reporter: &Option<ScoreReporter>, bytes: usize) {
-    if let Some(reporter) = reporter {
-        reporter.rx(bytes as u64);
-    }
-}
-
-fn reporter_error(reporter: &Option<ScoreReporter>, error: &anyhow::Error) {
-    if let Some(reporter) = reporter {
-        reporter.finish(ScoreOutcome::from_error(error));
-    }
-}
-
-fn reporter_success(reporter: &Option<ScoreReporter>) {
-    if let Some(reporter) = reporter {
-        reporter.finish(ScoreOutcome::Success);
-    }
+enum HttpProbeMode {
+    Warm,
+    Cold,
+    Routed,
 }
 
 /// Default liveness URL (sing-box / clash convention).
@@ -151,8 +114,7 @@ fn urltest_timeout(timeout: Duration) -> Duration {
 }
 
 fn validate_runtime(runtime: &Arc<crate::runtime::NodeRuntime>) -> anyhow::Result<()> {
-    crate::runtime::NodeRuntime::validate_for_ephemeral(runtime.node.as_ref())
-        .map_err(anyhow::Error::new)
+    runtime.validate_for_probe().map_err(anyhow::Error::new)
 }
 
 /// Optional resolver for check-URL hosts: `(host, port) → Result<addrs>`.
@@ -177,7 +139,7 @@ pub const URLTEST_MAX_CONCURRENT: usize = 10;
 
 pub async fn urltest_node(
     runtime: &Arc<crate::runtime::NodeRuntime>,
-    handler: &dyn TcpOutbound,
+    handler: &(impl TcpOutbound + ?Sized),
     url: &str,
     timeout: Duration,
 ) -> anyhow::Result<Duration> {
@@ -191,21 +153,25 @@ pub async fn urltest_node(
         &ProbeCancellation::default(),
     )
     .await
+    .map(|measurement| measurement.latency)
 }
 
 async fn urltest_request_impl(
     runtime: &Arc<crate::runtime::NodeRuntime>,
-    handler: &dyn TcpOutbound,
+    handler: &(impl TcpOutbound + ?Sized),
     request: &http::Request<()>,
     timeout: Duration,
     cancel: &ProbeCancellation,
-) -> anyhow::Result<Duration> {
+) -> anyhow::Result<ProbeMeasurement> {
     validate_runtime(runtime)?;
     let target = request_target(request)?;
     let host = target.host();
     let port = target.port();
     let addr = cancel
         .scope_resolution(resolve_urltest_address(host, port))
+        .await?;
+    let _io = cancel
+        .acquire_io(tokio::time::Instant::now() + timeout)
         .await?;
     measure_http_probe(
         runtime,
@@ -218,7 +184,6 @@ async fn urltest_request_impl(
         None,
     )
     .await
-    .map(|measurement| measurement.latency)
 }
 
 async fn resolve_urltest_address(host: &str, port: u16) -> anyhow::Result<SocketAddr> {
@@ -252,6 +217,11 @@ pub fn try_probe_runtime(
     ),
     crate::runtime::RuntimeRegistryError,
 > {
+    if node.chain_hops().is_some() {
+        return generation
+            .admitted_chain_runtime(node)
+            .map(|runtime| (runtime, None));
+    }
     // Validate before looking up a warm runtime: a stale ID must not buy a
     // warm-path shortcut or cause feedback/resources to be initialized.
     crate::runtime::NodeRuntime::validate_for_ephemeral(node)?;
@@ -272,10 +242,9 @@ pub fn try_probe_runtime(
 /// The caller owns generation dial scoping and any ephemeral runtime guard.
 pub async fn warm_http_probe(
     runtime: &Arc<crate::runtime::NodeRuntime>,
-    warmable: Option<&dyn crate::proxy::WarmableOutbound>,
+    warmable: Option<&(impl crate::proxy::WarmableOutbound + ?Sized)>,
     connect_timeout: Duration,
     timeout: Duration,
-    feedback: Option<ScoreFeedback>,
 ) -> anyhow::Result<()> {
     validate_runtime(runtime)?;
     if runtime.is_warm_or_stateless_for(crate::proxy::WarmRequirement::Session)
@@ -284,8 +253,7 @@ pub async fn warm_http_probe(
     {
         return Ok(());
     }
-    let reporter = start_feedback(feedback);
-    let result = match warmable {
+    match warmable {
         Some(warmable) => {
             let warm = crate::runtime::capture_dial_admission().scope(warmable.warm(
                 Arc::clone(runtime),
@@ -298,19 +266,6 @@ pub async fn warm_http_probe(
             }
         }
         None => Err(anyhow!("no warm handler for node '{}'", runtime.node.name)),
-    };
-    match result {
-        Ok(()) => {
-            reporter_setup(&reporter);
-            if let Some(reporter) = &reporter {
-                reporter.finish_setup_only();
-            }
-            Ok(())
-        }
-        Err(error) => {
-            reporter_error(&reporter, &error);
-            Err(error)
-        }
     }
 }
 
@@ -320,13 +275,13 @@ pub async fn warm_http_probe(
 pub async fn urltest_node_in_generation_with_feedback(
     generation: &Arc<crate::runtime::OutboundRuntimeRegistry>,
     node: &Node,
-    handler: &dyn TcpOutbound,
-    warmable: Option<&dyn crate::proxy::WarmableOutbound>,
+    handler: &(impl TcpOutbound + ?Sized),
+    warmable: Option<&(impl crate::proxy::WarmableOutbound + ?Sized)>,
     url: &str,
     timeout: Duration,
     group_manager: &GroupManager,
     cancel: ProbeCancellation,
-) -> anyhow::Result<Duration> {
+) -> anyhow::Result<ProbeMeasurement> {
     urltest_node_in_generation_impl(
         generation,
         node,
@@ -344,13 +299,13 @@ pub async fn urltest_node_in_generation_with_feedback(
 async fn urltest_node_in_generation_impl(
     generation: &Arc<crate::runtime::OutboundRuntimeRegistry>,
     node: &Node,
-    handler: &dyn TcpOutbound,
-    warmable: Option<&dyn crate::proxy::WarmableOutbound>,
+    handler: &(impl TcpOutbound + ?Sized),
+    warmable: Option<&(impl crate::proxy::WarmableOutbound + ?Sized)>,
     url: &str,
     timeout: Duration,
-    group_manager: Option<&GroupManager>,
+    _group_manager: Option<&GroupManager>,
     cancel: ProbeCancellation,
-) -> anyhow::Result<Duration> {
+) -> anyhow::Result<ProbeMeasurement> {
     if cancel.is_cancelled() {
         return Err(crate::proxy::PacketRejection::Cancelled.into());
     }
@@ -358,26 +313,14 @@ async fn urltest_node_in_generation_impl(
     let request = http_probe_request(url, "")?;
     let (runtime, guard) =
         try_probe_runtime(generation, node, crate::proxy::WarmRequirement::Session)?;
-    let warm_feedback = if runtime.is_warm_or_stateless_for(crate::proxy::WarmRequirement::Session)
-    {
-        None
-    } else {
-        group_manager.and_then(|manager| {
-            manager
-                .feedback_for_node(
-                    node.id,
-                    ScoreSelectionContext::aggregate(
-                        SelectionNetwork::Tcp,
-                        ProbeDomain::Tcp,
-                        IpVersion::V4,
-                    ),
-                )
-                .map(|feedback| feedback.with_source(ScoreSource::Warmup))
-        })
-    };
     let result = cancel
         .run(runtime.scope_tasks(generation.scope_dials(Box::pin(async {
-            warm_http_probe(&runtime, warmable, timeout, timeout, warm_feedback).await?;
+            if !runtime.is_warm_or_stateless_for(crate::proxy::WarmRequirement::Session) {
+                let _io = cancel
+                    .acquire_io(tokio::time::Instant::now() + timeout)
+                    .await?;
+                warm_http_probe(&runtime, warmable, timeout, timeout).await?;
+            }
             urltest_request_impl(&runtime, handler, &request, timeout, &cancel).await
         }))))
         .await
@@ -394,7 +337,7 @@ async fn urltest_node_in_generation_impl(
 /// explicit v4/v6 target) — TLS SNI/Host still come from `url`.
 pub async fn urltest_node_addr(
     runtime: &Arc<crate::runtime::NodeRuntime>,
-    handler: &dyn TcpOutbound,
+    handler: &(impl TcpOutbound + ?Sized),
     url: &str,
     addr: SocketAddr,
     timeout: Duration,
@@ -417,13 +360,13 @@ fn phase_timeout(message: &'static str) -> anyhow::Error {
 #[allow(clippy::too_many_arguments)]
 pub async fn measure_http_probe(
     runtime: &Arc<crate::runtime::NodeRuntime>,
-    handler: &dyn TcpOutbound,
+    handler: &(impl TcpOutbound + ?Sized),
     request: &http::Request<()>,
     addr: SocketAddr,
     target_domain: Option<&str>,
     connect_timeout: Duration,
     timeout: Duration,
-    feedback: Option<ScoreFeedback>,
+    qualified: Option<&mut Option<Duration>>,
 ) -> anyhow::Result<ProbeMeasurement> {
     measure_http_probe_mode(
         runtime,
@@ -433,7 +376,7 @@ pub async fn measure_http_probe(
         target_domain,
         connect_timeout,
         timeout,
-        feedback,
+        qualified,
         false,
     )
     .await
@@ -442,25 +385,20 @@ pub async fn measure_http_probe(
 #[allow(clippy::too_many_arguments)]
 async fn measure_http_probe_mode(
     runtime: &Arc<crate::runtime::NodeRuntime>,
-    handler: &dyn TcpOutbound,
+    handler: &(impl TcpOutbound + ?Sized),
     request: &http::Request<()>,
     addr: SocketAddr,
     target_domain: Option<&str>,
     connect_timeout: Duration,
     timeout: Duration,
-    feedback: Option<ScoreFeedback>,
+    qualified: Option<&mut Option<Duration>>,
     cold: bool,
 ) -> anyhow::Result<ProbeMeasurement> {
     validate_runtime(runtime)?;
     let target = request_target(request)?;
     let normalized_request = build_http_probe_request(&target, request.method().clone())?;
     let request = &normalized_request;
-    let host = target.host();
-    let is_https = target.is_https();
     let node = runtime.node.as_ref();
-    let reporter = start_feedback(feedback.map(|feedback| {
-        feedback.with_probe_identity(&request.uri().to_string(), request.method().as_str())
-    }));
     let start = cold.then(Instant::now);
     let result = async {
         // Legacy callers renew each phase budget; native callers also bound
@@ -474,31 +412,21 @@ async fn measure_http_probe_mode(
         let proxy = tokio::time::timeout(timeout, dial)
             .await
             .map_err(|_| phase_timeout("HTTP probe dial timed out"))??;
-        reporter_setup(&reporter);
         tracing::debug!(node = %node.name, %addr, "HTTP probe dial established");
-        let stream = proxy.stream;
-        if is_https {
-            let connector = https_connector()?;
-            let tls = tokio::time::timeout(timeout, connector.connect(host, stream))
-                .await
-                .map_err(|_| phase_timeout("HTTP probe TLS handshake timed out"))?
-                .context("HTTP probe TLS handshake failed")?;
-            tracing::debug!(
-                node = %node.name,
-                alpn = ?tls.ssl().selected_alpn_protocol().map(|p| String::from_utf8_lossy(p).into_owned()),
-                "HTTP probe TLS established"
-            );
-            match tls.ssl().selected_alpn_protocol() {
-                Some(b"h2") => exchange_http2(tls, request, &reporter, timeout, cold).await,
-                _ => {
-                    let mut tls = tls;
-                    exchange_http1(&mut tls, request, &reporter, timeout, cold).await
-                }
-            }
-        } else {
-            let mut stream = stream;
-            exchange_http1(&mut stream, request, &reporter, timeout, cold).await
-        }
+        exchange_http_probe(
+            proxy.into_boxed_io(),
+            &target,
+            request,
+            qualified,
+            timeout,
+            if cold {
+                HttpProbeMode::Cold
+            } else {
+                HttpProbeMode::Warm
+            },
+            &node.name,
+        )
+        .await
     }
     .await;
     match result {
@@ -506,13 +434,64 @@ async fn measure_http_probe_mode(
             if let Some(start) = start {
                 elapsed.latency = start.elapsed();
             }
-            reporter_success(&reporter);
             Ok(elapsed)
         }
-        Err(error) => {
-            reporter_error(&reporter, &error);
-            Err(error)
+        Err(error) => Err(error),
+    }
+}
+
+/// Validate one configured HTTP request on an already connected route.
+/// The caller retains the absolute deadline. Host and verified TLS identity
+/// come from the request URI independently of the pinned dial address.
+pub async fn validate_routed_http_probe(
+    proxy: ProxyStream,
+    request: &http::Request<()>,
+    timeout: Duration,
+) -> anyhow::Result<ProbeMeasurement> {
+    let target = request_target(request)?;
+    exchange_http_probe(
+        proxy.into_boxed_io(),
+        &target,
+        request,
+        None,
+        timeout,
+        HttpProbeMode::Routed,
+        "group exit route",
+    )
+    .await
+}
+
+async fn exchange_http_probe(
+    mut stream: Box<dyn AsyncReadWrite>,
+    target: &HttpCheckTarget,
+    request: &http::Request<()>,
+    qualified: Option<&mut Option<Duration>>,
+    timeout: Duration,
+    mode: HttpProbeMode,
+    node: &str,
+) -> anyhow::Result<ProbeMeasurement> {
+    let cold = !matches!(mode, HttpProbeMode::Warm);
+    let routed = matches!(mode, HttpProbeMode::Routed);
+    if !target.is_https() {
+        if routed {
+            return exchange_routed_http1(stream, request, timeout).await;
         }
+        return exchange_http1(&mut stream, request, qualified, timeout, cold).await;
+    }
+    let connector = https_connector()?;
+    let mut tls = tokio::time::timeout(timeout, connector.connect(target.host(), stream))
+        .await
+        .map_err(|_| phase_timeout("HTTP probe TLS handshake timed out"))?
+        .context("HTTP probe TLS handshake failed")?;
+    tracing::debug!(
+        %node,
+        alpn = ?tls.ssl().selected_alpn_protocol().map(|p| String::from_utf8_lossy(p).into_owned()),
+        "HTTP probe TLS established"
+    );
+    match tls.ssl().selected_alpn_protocol() {
+        Some(b"h2") => exchange_http2(tls, request, qualified, timeout, cold).await,
+        _ if routed => exchange_routed_http1(tls, request, timeout).await,
+        _ => exchange_http1(&mut tls, request, qualified, timeout, cold).await,
     }
 }
 
@@ -523,10 +502,9 @@ async fn measure_http_probe_mode(
 /// `timeout` bounds each phase; the caller owns any absolute deadline,
 /// cancellation and runtime teardown. HTTP/2 is driven inline, so dropping this
 /// future releases its connection without a detached driver task.
-#[cfg(feature = "flow-observation")]
 pub async fn measure_pinned_http_probe(
     runtime: &Arc<crate::runtime::NodeRuntime>,
-    handler: &dyn TcpOutbound,
+    handler: &(impl TcpOutbound + ?Sized),
     request: &http::Request<()>,
     addr: SocketAddr,
     cold: bool,
@@ -538,28 +516,21 @@ pub async fn measure_pinned_http_probe(
     .await
 }
 
-/// BoringSSL connector with webpki root verification for HTTP probes.
-/// Built once and reused across measurements (it never changes at runtime).
-/// Offers `h2,http/1.1`; the exchange dispatches on the negotiated ALPN.
+/// Shared BoringSSL probe connector (`h2,http/1.1`, webpki roots) tracking active TLS mode.
 fn https_connector() -> anyhow::Result<crate::tls::TlsConnector> {
-    static CONNECTOR: std::sync::OnceLock<anyhow::Result<crate::tls::TlsConnector>> =
-        std::sync::OnceLock::new();
-    let connector = CONNECTOR.get_or_init(|| crate::tls::build_http_probe_connector(false));
-    match connector {
-        Ok(c) => Ok(c.clone()),
-        Err(e) => Err(anyhow!("failed to build urltest TLS connector: {e:#}")),
-    }
+    crate::tls::build_http_probe_connector(false).context("failed to build urltest TLS connector")
 }
 
 /// Measure every member of a group concurrently (at most
 /// [`URLTEST_MAX_CONCURRENT`] at a time) and fold the results into the
-/// alive set: successes record measured TCP latency. An arbitrary measurement
-/// target failing does not establish a real dial failure or node-wide outage.
+/// alive set: successful measurements from current tickets record TCP latency.
+/// An arbitrary measurement target failing does not establish a real dial
+/// failure or node-wide outage.
 ///
 /// Returns one `(node_name, result)` entry per member, in member order.
 #[allow(clippy::too_many_arguments)]
 pub async fn urltest_group_with_feedback(
-    members: &[Node],
+    members: &[(&Node, ProbeTicket)],
     generation: &Arc<crate::runtime::OutboundRuntimeRegistry>,
     registry: &Arc<ProxyRegistry>,
     alive_set: &Arc<AliveDialerSet>,
@@ -583,7 +554,7 @@ pub async fn urltest_group_with_feedback(
 
 #[allow(clippy::too_many_arguments)]
 async fn urltest_group_impl(
-    members: &[Node],
+    members: &[(&Node, ProbeTicket)],
     generation: &Arc<crate::runtime::OutboundRuntimeRegistry>,
     registry: &Arc<ProxyRegistry>,
     alive_set: &Arc<AliveDialerSet>,
@@ -596,8 +567,9 @@ async fn urltest_group_impl(
     let semaphore = Arc::new(tokio::sync::Semaphore::new(URLTEST_MAX_CONCURRENT));
     let url = url.to_string();
     let mut join_set = tokio::task::JoinSet::new();
-    for node in members {
-        let node = node.clone();
+    for (node, ticket) in members {
+        let node = (*node).clone();
+        let ticket = ticket.clone();
         let generation = Arc::clone(generation);
         let registry = registry.clone();
         let alive_set = alive_set.clone();
@@ -617,8 +589,8 @@ async fn urltest_group_impl(
                     urltest_node_in_generation_impl(
                         &generation,
                         &node,
-                        entry.tcp.as_ref(),
-                        entry.warmable.as_deref(),
+                        entry,
+                        entry.has_warmable().then_some(entry),
                         &url,
                         timeout,
                         group_manager.as_deref(),
@@ -628,9 +600,10 @@ async fn urltest_group_impl(
                 }
                 None => Err(anyhow!("no handler for protocol {:?}", node.protocol())),
             };
-            if let Ok(latency) = &result {
-                alive_set.record_probe_latency(node.id, ProbeDomain::Tcp, IpVersion::V4, *latency);
-            }
+            let result = result.map(|measurement| {
+                alive_set.record_urltest_latency(&generation, &ticket, measurement);
+                measurement.latency
+            });
             (node.name.clone(), result)
         });
     }
@@ -645,7 +618,7 @@ async fn urltest_group_impl(
     let order: std::collections::HashMap<&str, usize> = members
         .iter()
         .enumerate()
-        .map(|(i, n)| (n.name.as_str(), i))
+        .map(|(i, (node, _))| (node.name.as_str(), i))
         .collect();
     results.sort_by_key(|(name, _)| order.get(name.as_str()).copied().unwrap_or(usize::MAX));
     results

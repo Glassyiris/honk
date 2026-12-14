@@ -10,9 +10,12 @@ use std::{
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
+mod delivery;
+
 #[derive(Debug, Default)]
 struct IoControl {
     mode: AtomicU8,
+    first_flush: parking_lot::Mutex<Option<Result<(), std::io::ErrorKind>>>,
     waker: futures_util::task::AtomicWaker,
     dropped: AtomicBool,
 }
@@ -72,7 +75,19 @@ impl AsyncWrite for ControlledIo {
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.inner).poll_flush(cx)
+        let result = match self.control.mode.load(Ordering::Acquire) {
+            3 => {
+                self.control.waker.register(cx.waker());
+                return Poll::Pending;
+            }
+            4 => Err(std::io::ErrorKind::BrokenPipe.into()),
+            _ => std::task::ready!(Pin::new(&mut self.inner).poll_flush(cx)),
+        };
+        self.control
+            .first_flush
+            .lock()
+            .get_or_insert_with(|| result.as_ref().copied().map_err(std::io::Error::kind));
+        Poll::Ready(result)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
@@ -547,6 +562,118 @@ async fn grpc_read_driver_wakes_a_different_tasks_pending_flush() {
     })
     .await
     .expect("read driver failed to wake the flushing task");
+}
+
+#[cfg(feature = "rprx")]
+#[tokio::test(start_paused = true)]
+async fn grpc_reader_preserves_the_terminal_flush_through_websocket() {
+    use super::super::{AsyncReadWrite, ObservedWs, relay_upload};
+    use tokio_tungstenite::{WebSocketStream, tungstenite::protocol::Role};
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let (client, peer) = tokio::io::duplex(4096);
+        let control = Arc::new(IoControl::default());
+        let client = ControlledIo {
+            inner: client,
+            control: control.clone(),
+            dribble: false,
+        };
+        let bridge = async |io: Box<dyn AsyncReadWrite>, role| {
+            ObservedWs::bridge(WebSocketStream::from_raw_socket(io, role, None).await, true)
+                .unwrap()
+        };
+        let carrier = bridge(Box::new(client), Role::Client).await;
+        let mut peer = bridge(Box::new(peer), Role::Server).await;
+        let stream = wrap_grpc(&grpc_node(), Box::new(carrier)).await.unwrap();
+        read_request(&mut peer).await;
+        let mut ready = frame(SETTINGS, 0, 0, &[]);
+        ready.extend(frame(HEADERS, END_HEADERS, 1, &response_headers()));
+        ready.extend(data(b"!"));
+        peer.write_all(&ready).await.unwrap();
+        let (mut reader, mut writer) = tokio::io::split(stream);
+        assert_eq!(reader.read_u8().await.unwrap(), b'!');
+
+        relay_upload::scope(writer.write_all(b"terminal chunk"))
+            .await
+            .unwrap();
+        control.mode.store(1, Ordering::Release);
+        assert!(futures_util::poll!(std::pin::pin!(reader.read_u8())).is_pending());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(1), writer.flush())
+                .await
+                .is_err(),
+            "flush reported success while the reader's DATA was still buffered in WS"
+        );
+        control.mode.store(0, Ordering::Release);
+        control.waker.wake();
+        writer.flush().await.unwrap();
+        loop {
+            let (kind, _, stream, bytes) = read_frame(&mut peer).await;
+            if kind == DATA {
+                assert_eq!((stream, bytes), (1, gun_message(b"terminal chunk")));
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn grpc_read_driver_progress_does_not_report_an_unfinished_request_flush() {
+    use crate::proxy::request_observation_support::{milestones, observed};
+    use crate::proxy::transport::write_request;
+    use crate::runtime::flow_observation::Milestone;
+
+    let (client, mut server) = tokio::io::duplex(4096);
+    let control = Arc::new(IoControl::default());
+    let carrier = ControlledIo {
+        inner: client,
+        control: control.clone(),
+        dribble: false,
+    };
+    let stream = tokio::time::timeout(
+        Duration::from_secs(3),
+        wrap_grpc(&grpc_node(), Box::new(carrier)),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), read_request(&mut server))
+        .await
+        .unwrap();
+    server.write_all(&frame(SETTINGS, 0, 0, &[])).await.unwrap();
+    let (mut reader, mut writer) = tokio::io::split(stream);
+    let (observer, events) = observed();
+
+    control.mode.store(1, Ordering::Release);
+    let mut request = std::pin::pin!(observer.scope(write_request(&mut writer, b"request")));
+    assert!(futures_util::poll!(request.as_mut()).is_pending());
+    control.mode.store(0, Ordering::Release);
+    let mut byte = [0];
+    assert!(futures_util::poll!(std::pin::pin!(reader.read(&mut byte))).is_pending());
+
+    const PING: u8 = 6;
+    const ACK: u8 = 1;
+    async fn acked(server: &mut tokio::io::DuplexStream) {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !matches!(read_frame(server).await, (PING, ACK, 0, _)) {}
+        })
+        .await
+        .expect("the PING is answered");
+    }
+    server.write_all(&frame(PING, 0, 0, &[0; 8])).await.unwrap();
+    assert!(futures_util::poll!(std::pin::pin!(reader.read(&mut byte))).is_pending());
+    acked(&mut server).await;
+    assert_eq!(milestones(&events.lock(), Milestone::TargetRequestSent), 0);
+
+    server.write_all(&frame(PING, 0, 0, &[1; 8])).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), request)
+        .await
+        .unwrap()
+        .unwrap();
+    acked(&mut server).await;
+    assert_eq!(milestones(&events.lock(), Milestone::TargetRequestSent), 1);
 }
 
 #[tokio::test]

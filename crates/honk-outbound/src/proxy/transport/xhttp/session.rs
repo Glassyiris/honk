@@ -79,7 +79,7 @@ pub(super) struct QueueProgress {
 }
 
 impl DataProgress for QueueProgress {
-    fn released(&self) {
+    fn released(&self, _remaining: usize) {
         // DATA ownership can end before the encoded frame reaches physical I/O.
         self.io.writing();
         self.pending.fetch_sub(1, Ordering::AcqRel);
@@ -88,6 +88,7 @@ impl DataProgress for QueueProgress {
 }
 
 pub(crate) struct XhttpSession {
+    pub(super) peer: Option<std::net::SocketAddr>,
     state: AtomicU8,
     created: Instant,
     idle: IdleClock,
@@ -269,7 +270,10 @@ impl Drop for XhttpSession {
     }
 }
 
-pub(super) async fn connect(inner: Box<dyn AsyncReadWrite>) -> anyhow::Result<Arc<XhttpSession>> {
+pub(super) async fn connect(
+    inner: Box<dyn AsyncReadWrite>,
+    peer: Option<std::net::SocketAddr>,
+) -> anyhow::Result<Arc<XhttpSession>> {
     let progress = Arc::new(IoProgress::default());
     let (sender, mut connection) = h2::client::Builder::new()
         .enable_push(false)
@@ -287,6 +291,7 @@ pub(super) async fn connect(inner: Box<dyn AsyncReadWrite>) -> anyhow::Result<Ar
         })
         .await?;
     let session = Arc::new(XhttpSession {
+        peer,
         state: AtomicU8::new(TerminalState::Active as u8),
         created: Instant::now(),
         idle: IdleClock::new(),

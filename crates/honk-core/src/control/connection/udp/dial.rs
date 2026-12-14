@@ -1,51 +1,42 @@
 use super::*;
-use crate::control::reload::ResolvedUdpPlan;
-use crate::control::udp_dial::{UdpPrepare, UdpStaggerCallbacks, prepare_udp_plan};
-use crate::control::udp_endpoint::SourcePath;
+use crate::control::reload::{ResolvedCandidate, ResolvedScorePlan};
+use crate::control::udp_dial::{UdpStaggerCallbacks, prepare_udp_plan};
+use crate::control::udp_endpoint::{SharedSourceKey, UdpTrafficEvidence};
 use crate::group::SelectionPlanMode;
+use honk_outbound::group::OwnedTarget;
+use honk_outbound::proxy::{DialRef, PacketRejection};
 
 pub(super) struct PreparedEndpoint {
     pub(super) transport: PreparedEndpointTransport,
-    pub(super) reporter: Option<crate::group::ScoreReporter>,
-    pub(super) chain: Vec<String>,
-    #[cfg(feature = "native-api")]
+    pub(super) reporter: Option<CoreFlowMeter>,
+    pub(super) evidence: Option<Arc<UdpTrafficEvidence>>,
     pub(super) attempt: Option<super::super::observation::ConnectionAttempt>,
 }
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "keep source preparation inline without a per-attempt allocation"
+)]
 pub(super) enum PreparedEndpointTransport {
     Flow(honk_outbound::proxy::PreparedUdpTransport),
+    #[cfg(packet_datapath)]
+    Direct(honk_outbound::proxy::direct::DirectUdpCandidate),
     Source(crate::control::udp_endpoint::SourcePreparation),
+}
+
+pub(super) fn standalone_udp_target(target: &OwnedTarget) -> bool {
+    target.node.chain_hops().is_none() && !target.uses_route_evidence()
 }
 
 /// The registry decides which protocols share one association per source: a
 /// protocol joins by registering a shared-source slot, not by a core list.
-pub(super) fn source_path(registry: &ProxyRegistry, node: &Node, port: u16) -> Option<SourcePath> {
-    let protocol = node.protocol();
-    let shared = || {
-        registry
-            .has_shared_source(protocol)
-            .then_some(SourcePath::Shared)
-    };
-    match protocol {
-        honk_config::types::NodeProtocol::Hysteria2 => Some(SourcePath::Hysteria2),
-        honk_config::types::NodeProtocol::Tuic => Some(SourcePath::Tuic),
-        #[cfg(feature = "rprx")]
-        honk_config::types::NodeProtocol::VLess => {
-            use honk_config::node::VlessUdpPath;
-            let path = node.vless()?.udp_path(port)?;
-            match path {
-                VlessUdpPath::Xudp | VlessUdpPath::CoolShared | VlessUdpPath::CoolSeparate => {
-                    Some(SourcePath::Vless(path))
-                }
-                VlessUdpPath::UotV2 | VlessUdpPath::H2 => shared(),
-                VlessUdpPath::Native => None,
-            }
-        }
-        _ => {
-            let _ = port;
-            shared()
-        }
-    }
+pub(super) fn source_path(
+    registry: &ProxyRegistry,
+    generation: &honk_outbound::runtime::OutboundRuntimeRegistry,
+    node: &Node,
+    port: u16,
+) -> Option<SharedSourceKey> {
+    registry.shared_source_key(generation.get_ref(&node.id)?, port)
 }
 
 impl ControlPlaneHandle {
@@ -55,7 +46,10 @@ impl ControlPlaneHandle {
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn prepare_udp_candidates(
         &self,
-        plan: ResolvedUdpPlan,
+        scope: honk_datapath::ScopeId,
+        packet_source: Option<crate::control::netstack::SourceWork>,
+        #[cfg(packet_datapath)] plain_numeric: bool,
+        plan: ResolvedScorePlan,
         mark: Option<honk_outbound::proxy::DirectMark>,
         client_addr: SocketAddr,
         original_dst: SocketAddr,
@@ -63,209 +57,304 @@ impl ControlPlaneHandle {
         connect_timeout: Duration,
         transport_deadline: tokio::time::Instant,
         runtime_generation: &Arc<honk_outbound::runtime::OutboundRuntimeRegistry>,
-        #[cfg(feature = "native-api")] observation: &ConnectionObservation,
-    ) -> anyhow::Result<Option<(Node, PreparedEndpoint)>> {
-        let ResolvedUdpPlan {
+        selection_manager: &Arc<GroupManager>,
+        observation: &ConnectionObservation,
+    ) -> anyhow::Result<Option<(ResolvedCandidate, PreparedEndpoint)>> {
+        let ResolvedScorePlan {
             mode: plan_mode,
-            nodes,
-            ipver: scheduler_ipver,
-            feedback: score_feedback,
-            selection_chains,
+            mut candidates,
+            health_family: scheduler_ipver,
+            route_revision,
             ..
         } = plan;
+        let cold = plan_mode == SelectionPlanMode::ColdUrlTest;
+        if cold && candidates.len() > 1 {
+            let mut seen = std::collections::HashSet::new();
+            candidates.retain(|row| seen.insert(row.target.key()));
+        }
         let target_is_domain = target_domain.is_some();
         // Only a literal direct route keeps a mark, and Cold URLTest is always
         // a group route, so speculative preparation never needs one.
-        debug_assert!(plan_mode != SelectionPlanMode::ColdUrlTest || mark.is_none());
-        let prepare_generation = Arc::clone(runtime_generation);
-        let prepare: UdpPrepare<PreparedEndpoint> = {
-            let registry = self.proxy_registry.clone();
-            let stats = self.stats.clone();
-            let feedback = score_feedback.clone();
-            let udp_pool = Arc::clone(&self.udp_pool);
-            let alive_set = Arc::clone(&self.alive_set);
-            let target_domain = target_domain.clone();
-            #[cfg(feature = "native-api")]
-            let native = observation.shared();
-            Arc::new(move |index: usize, node: Node| {
-                let registry = registry.clone();
-                let stats = stats.clone();
-                let runtime_generation = Arc::clone(&prepare_generation);
-                let feedback = feedback.get(index).cloned().flatten();
-                let selection_chain = selection_chains.get(index).cloned().unwrap_or_default();
-                let udp_pool = Arc::clone(&udp_pool);
-                let alive_set = Arc::clone(&alive_set);
-                let target_domain = target_domain.clone();
-                #[cfg(feature = "native-api")]
-                let native = native.clone();
-                Box::pin(async move {
-                    #[cfg(feature = "native-api")]
-                    let mut native_attempt = native.as_ref().and_then(|observation| {
-                        observation.attempt(&selection_chain, &node, target_domain.as_deref())
-                    });
-                    let reporter = feedback
-                        .as_ref()
-                        .map(crate::group::ScoreAttempt::begin)
-                        .transpose()
-                        .map_err(|error| {
-                            let error: anyhow::Error = error.into();
-                            #[cfg(feature = "native-api")]
-                            if let Some(attempt) = &mut native_attempt {
-                                attempt.tcp_finished(Some(&error), &node);
-                            }
-                            error
-                        })?
-                        .map(crate::group::ScoreBusinessGuard::start);
-                    let dial_started_at = std::time::Instant::now();
-                    let flow_transport = async {
-                        (if let Some(mark) = mark {
+        debug_assert!(!cold || mark.is_none());
+        let registry = &self.proxy_registry;
+        let stats = &self.stats;
+        let udp_pool = &self.udp_pool;
+        let native = observation.shared(
+            packet_source
+                .as_ref()
+                .map(|source| source.memory_budget())
+                .or(udp_pool.packet_memory_budget()),
+        );
+        let started = candidates
+            .iter()
+            .any(|row| row.feedback.is_some())
+            .then(|| Arc::new(parking_lot::Mutex::new(Some(Vec::new()))));
+        let mut expired_started = Vec::new();
+        let domain = target_domain.as_deref();
+        let prepare = async |_: usize, row: &ResolvedCandidate| {
+            let target = &row.target;
+            let node = &target.node;
+            let path = if target.route().is_none() {
+                source_path(registry, runtime_generation, node, original_dst.port())
+            } else {
+                None
+            };
+            let configured_chain = target.route().is_none() && node.chain_hops().is_some();
+            let evidence = if !standalone_udp_target(target) {
+                Some(
+                    UdpTrafficEvidence::capture_route(
+                        selection_manager,
+                        runtime_generation,
+                        target,
+                        &row.selection_chain,
+                        &row.final_owners,
+                        route_revision,
+                        scheduler_ipver,
+                    )
+                    .ok_or(PacketRejection::Cancelled)?,
+                )
+            } else {
+                UdpTrafficEvidence::capture_bare(
+                    selection_manager,
+                    runtime_generation,
+                    node.id,
+                    scheduler_ipver,
+                )
+            }
+            .map(Arc::new);
+            let mut native_attempt = native
+                .as_ref()
+                .map(|observation| observation.attempt(&row.selection_chain, target, domain));
+            let reporter = row
+                .feedback
+                .as_ref()
+                .map(CoreFlowMeter::admit)
+                .transpose()
+                .map_err(|error| {
+                    let error: anyhow::Error = error.into();
+                    if let Some(attempt) = &mut native_attempt {
+                        attempt.tcp_finished(Some(&error), node);
+                    }
+                    error
+                })?;
+            let dial_started_at = std::time::Instant::now();
+            let operation = async {
+                use honk_outbound::proxy::PreparedUdpTransport;
+                let generation = Arc::clone(runtime_generation);
+                if configured_chain {
+                    let framing =
+                        registry.udp_framing_node(runtime_generation, target.dial_ref())?;
+                    if !honk_outbound::descriptor::udp_target_allowed(framing, original_dst.port())
+                    {
+                        return Err(PacketRejection::Policy.into());
+                    }
+                }
+                if let Some(path) = path {
+                    let runtime = runtime_generation.get(&node.id).ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "node {} is not in the captured runtime generation",
+                            node.id
+                        )
+                    })?;
+                    let creator_evidence = if target.uses_route_evidence() && !configured_chain {
+                        UdpTrafficEvidence::capture_bare(
+                            selection_manager,
+                            runtime_generation,
+                            node.id,
+                            scheduler_ipver,
+                        )
+                        .map(Arc::new)
+                    } else {
+                        evidence.clone()
+                    };
+                    return udp_pool
+                        .prepare_source(
+                            scope,
+                            registry,
+                            generation,
+                            runtime,
+                            client_addr,
+                            path,
+                            target_is_domain.then_some(original_dst),
+                            original_dst,
+                            domain,
+                            connect_timeout,
+                            Arc::clone(&self.alive_set),
+                            Arc::clone(stats),
+                            scheduler_ipver,
+                            cold,
+                            packet_source.clone(),
+                        )
+                        .await
+                        .map(|source| {
+                            PreparedEndpointTransport::Source(
+                                source.with_evidence(creator_evidence),
+                            )
+                        });
+                }
+                #[cfg(packet_datapath)]
+                if plain_numeric
+                    && domain.is_none()
+                    && let Some(candidate) = registry
+                        .prepare_direct_udp(generation.clone(), target, original_dst, mark)
+                        .await?
+                {
+                    return Ok(PreparedEndpointTransport::Direct(candidate));
+                }
+                let dst = original_dst;
+                let timeout = connect_timeout;
+                let transport = match target.dial_ref() {
+                    DialRef::Route(route) => {
+                        registry
+                            .dial_udp_route(generation, route, dst, domain, timeout)
+                            .await
+                    }
+                    DialRef::Node(id) if cold => {
+                        return registry
+                            .dial_udp_transport_speculative(generation, id, dst, domain, timeout)
+                            .await
+                            .map(PreparedEndpointTransport::Flow);
+                    }
+                    DialRef::Node(id) => match mark {
+                        Some(mark) => {
                             registry
                                 .dial_udp_transport_runtime_marked(
-                                    Arc::clone(&runtime_generation),
-                                    node.id,
-                                    original_dst,
-                                    target_domain.as_deref(),
-                                    connect_timeout,
-                                    mark,
+                                    generation, id, dst, domain, timeout, mark,
                                 )
                                 .await
-                        } else {
-                            registry
-                                .dial_udp_transport_runtime(
-                                    Arc::clone(&runtime_generation),
-                                    node.id,
-                                    original_dst,
-                                    target_domain.as_deref(),
-                                    connect_timeout,
-                                )
-                                .await
-                        })
-                        .map(honk_outbound::proxy::PreparedUdpTransport::ready)
-                        .map(PreparedEndpointTransport::Flow)
-                    };
-                    let operation = async {
-                        if let Some(path) = source_path(&registry, &node, original_dst.port()) {
-                            let runtime = runtime_generation.get(&node.id).ok_or_else(|| {
-                                anyhow::anyhow!(
-                                    "node {} is not in the captured runtime generation",
-                                    node.id
-                                )
-                            })?;
-                            udp_pool
-                                .prepare_source(
-                                    &registry,
-                                    Arc::clone(&runtime_generation),
-                                    runtime,
-                                    client_addr,
-                                    path,
-                                    target_is_domain.then_some(original_dst),
-                                    original_dst,
-                                    target_domain.as_deref(),
-                                    connect_timeout,
-                                    Arc::clone(&alive_set),
-                                    Arc::clone(&stats),
-                                    scheduler_ipver,
-                                    plan_mode == SelectionPlanMode::ColdUrlTest,
-                                )
-                                .await
-                                .map(PreparedEndpointTransport::Source)
-                        } else if plan_mode == SelectionPlanMode::ColdUrlTest {
-                            registry
-                                .dial_udp_transport_speculative(
-                                    Arc::clone(&runtime_generation),
-                                    node.id,
-                                    original_dst,
-                                    target_domain.as_deref(),
-                                    connect_timeout,
-                                )
-                                .await
-                                .map(PreparedEndpointTransport::Flow)
-                        } else {
-                            flow_transport.await
                         }
-                    };
-                    #[cfg(feature = "native-api")]
-                    let result = match native_attempt
-                        .as_ref()
-                        .and_then(|attempt| attempt.observer())
+                        None => {
+                            registry
+                                .dial_udp_transport_runtime(generation, id, dst, domain, timeout)
+                                .await
+                        }
+                    },
+                }?;
+                Ok(PreparedEndpointTransport::Flow(
+                    PreparedUdpTransport::ready(transport),
+                ))
+            };
+            let operation = async {
+                let Some((list, meter)) = started.as_ref().zip(reporter.as_ref()) else {
+                    return operation.await;
+                };
+                // A pool-owned dial can outlive this race. It must not retain the generation.
+                let entry = Arc::new((meter.clone(), evidence.clone()));
+                let pending = Arc::downgrade(&entry);
+                let list = Arc::clone(list);
+                let scope = runtime_generation.dial_scope(move || {
+                    if let Some(open) = list.lock().as_mut()
+                        && let Some(entry) = pending.upgrade()
                     {
-                        Some(observer) => observer.scope(operation).await,
-                        None => operation.await,
-                    };
-                    #[cfg(not(feature = "native-api"))]
-                    let result = operation.await;
-                    stats.record_udp_dial_latency(dial_started_at.elapsed());
-                    match result {
-                        Ok(transport) => {
-                            #[cfg(feature = "native-api")]
-                            if let Some(attempt) = &native_attempt {
-                                attempt.udp_prepared();
-                            }
-                            Ok(PreparedEndpoint {
-                                transport,
-                                reporter,
-                                chain: selection_chain,
-                                #[cfg(feature = "native-api")]
-                                attempt: native_attempt,
-                            })
-                        }
-                        Err(error) => {
-                            #[cfg(feature = "native-api")]
-                            if let Some(attempt) = &mut native_attempt {
-                                attempt.tcp_finished(Some(&error), &node);
-                            }
-                            if let Some(reporter) = &reporter {
-                                reporter.setup_failed(score_runtime_outcome(
-                                    &runtime_generation,
-                                    &error,
-                                ));
-                            }
-                            Err(error)
-                        }
+                        open.push(entry);
                     }
-                })
-            })
+                });
+                scope.scope(operation).await
+            };
+            let result = match native_attempt
+                .as_ref()
+                .and_then(|attempt| attempt.observer())
+            {
+                Some(observer) => observer.scope(operation).await,
+                None => operation.await,
+            };
+            stats.record_udp_dial_latency(dial_started_at.elapsed());
+            match result {
+                Ok(transport) => {
+                    if let Some(attempt) = &native_attempt {
+                        attempt.udp_prepared();
+                    }
+                    Ok(PreparedEndpoint {
+                        transport,
+                        reporter,
+                        evidence,
+                        attempt: native_attempt,
+                    })
+                }
+                Err(error) => {
+                    if let Some(attempt) = &mut native_attempt {
+                        attempt.tcp_finished(Some(&error), node);
+                    }
+                    finish_udp_score(
+                        runtime_generation,
+                        reporter.as_ref(),
+                        evidence.as_deref(),
+                        Some(&error),
+                    );
+                    if let Some(evidence) = &evidence {
+                        evidence.report_failure(error.as_ref());
+                    }
+                    Err(error)
+                }
+            }
         };
         let callbacks = UdpStaggerCallbacks {
-            allows_target: Arc::new(move |node| {
-                honk_outbound::descriptor::udp_target_allowed(node, original_dst.port())
-            }),
-            is_eligible: {
-                let group_manager = self.group_manager.clone();
-                Arc::new(move |node| {
-                    group_manager.read().is_node_selectable_for_domain(
-                        node.id,
+            on_stop: |expired| {
+                if let Some(list) = &started {
+                    let snapshot = std::mem::take(&mut *list.lock());
+                    if expired {
+                        expired_started = snapshot.unwrap_or_default();
+                    }
+                }
+            },
+            on_discard: |p: PreparedEndpoint, expired| {
+                if expired {
+                    finish_udp_score(
+                        runtime_generation,
+                        p.reporter.as_ref(),
+                        p.evidence.as_deref(),
+                        None,
+                    );
+                } else if let Some(r) = p.reporter {
+                    r.discard();
+                }
+            },
+            allows_target: |row: &ResolvedCandidate| {
+                let target = &row.target;
+                target.route().is_some()
+                    || target.node.chain_hops().is_some()
+                    || honk_outbound::descriptor::udp_target_allowed(
+                        &target.node,
+                        original_dst.port(),
+                    )
+            },
+            is_eligible: |row: &ResolvedCandidate| {
+                !runtime_generation.is_shutdown()
+                    && self.published.load().group_manager.target_selectable(
+                        &row.target,
                         ProbeDomain::DataUdp,
                         scheduler_ipver,
                     )
-                })
             },
-            on_dial_error: {
-                let alive_set = self.alive_set.clone();
-                let runtime_generation = Arc::clone(runtime_generation);
-                Arc::new(move |node| {
-                    report_dial_failure_if_current(
-                        &runtime_generation,
-                        &alive_set,
-                        node.id,
+            on_dial_error: |row: &ResolvedCandidate, error: &anyhow::Error| {
+                let target = &row.target;
+                if standalone_udp_target(target)
+                    && let Some(owner) = target.failure_owner(error)
+                {
+                    report_dial_failure_origin_if_current(
+                        runtime_generation,
+                        &self.alive_set,
+                        owner,
                         ProbeDomain::DataUdp,
                         scheduler_ipver,
+                        error,
                     );
-                })
+                }
             },
-            on_attempt: {
-                let stats = self.stats.clone();
-                Arc::new(move || stats.record_udp_stagger_attempt())
-            },
-            on_winner: {
-                let stats = self.stats.clone();
-                Arc::new(move || stats.record_udp_stagger_winner())
-            },
-            on_cancellation: {
-                let stats = self.stats.clone();
-                Arc::new(move || stats.record_udp_stagger_cancellation())
-            },
+            stats: Arc::clone(stats),
         };
-        prepare_udp_plan(plan_mode, nodes, transport_deadline, prepare, callbacks).await
+        let winner = prepare_udp_plan(
+            plan_mode,
+            &candidates,
+            transport_deadline,
+            prepare,
+            callbacks,
+        )
+        .await;
+        // Ready errors and refusals from the final drain own their real result first.
+        for entry in expired_started {
+            finish_udp_score(runtime_generation, Some(&entry.0), entry.1.as_deref(), None);
+        }
+        Ok(winner?.map(|(index, prepared)| (candidates.swap_remove(index), prepared)))
     }
 }

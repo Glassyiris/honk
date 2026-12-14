@@ -1,4 +1,4 @@
-//! Raw extensions for BPF map commands that Aya 0.14 does not expose.
+//! Raw extensions for BPF map commands that Aya does not expose.
 //!
 //! Ordinary map reads, writes, deletes, iteration, and per-CPU access use
 //! Aya's typed map APIs in `real::mod`. This module owns the atomic commands,
@@ -6,6 +6,7 @@
 
 use super::*;
 
+use crate::ebpf::common::syscall::{bpf_syscall, map_raw_fd, raw_map_info};
 use crate::ebpf::map_snapshot::{self, BatchError, BatchSpec};
 use aya::Pod;
 use aya_obj::generated::bpf_cmd::*;
@@ -16,24 +17,6 @@ use std::path::Path;
 pub const BPF_BATCH_CHUNK: usize = 128;
 
 pub type BatchVisitor<'a, K, V> = dyn FnMut(&[(K, V)]) -> bool + 'a;
-
-pub(super) unsafe fn bpf_syscall(cmd: c_long, attr: &mut bpf_attr) -> Result<c_long, c_long> {
-    let ret = unsafe {
-        libc::syscall(
-            libc::SYS_bpf,
-            cmd,
-            attr as *mut bpf_attr,
-            core::mem::size_of::<bpf_attr>(),
-        )
-    };
-    if ret < 0 {
-        Err(std::io::Error::last_os_error()
-            .raw_os_error()
-            .unwrap_or(libc::EIO) as c_long)
-    } else {
-        Ok(ret)
-    }
-}
 
 pub(super) fn next_flow_key(
     fd: RawFd,
@@ -78,58 +61,10 @@ pub(super) fn remove_tcp_live_pin(map: &AyaMapData, incarnation: u64) -> anyhow:
         })
 }
 
-fn map_raw_fd(map: &aya::maps::Map) -> RawFd {
-    use aya::maps::Map;
-    let data: &aya::maps::MapData = match map {
-        Map::Array(d)
-        | Map::ArrayOfMaps(d)
-        | Map::BloomFilter(d)
-        | Map::CgroupArray(d)
-        | Map::CgroupStorage(d)
-        | Map::CgrpStorage(d)
-        | Map::CpuMap(d)
-        | Map::DevMap(d)
-        | Map::DevMapHash(d)
-        | Map::HashMap(d)
-        | Map::HashOfMaps(d)
-        | Map::InodeStorage(d)
-        | Map::LpmTrie(d)
-        | Map::LruHashMap(d)
-        | Map::PerCpuArray(d)
-        | Map::PerCpuCgroupStorage(d)
-        | Map::PerCpuHashMap(d)
-        | Map::PerCpuLruHashMap(d)
-        | Map::PerfEventArray(d)
-        | Map::ProgramArray(d)
-        | Map::Queue(d)
-        | Map::ReusePortSockArray(d)
-        | Map::RingBuf(d)
-        | Map::SockHash(d)
-        | Map::SockMap(d)
-        | Map::SkStorage(d)
-        | Map::Stack(d)
-        | Map::StackTraceMap(d)
-        | Map::Unsupported(d)
-        | Map::XskMap(d) => d,
-    };
-    data.fd().as_fd().as_raw_fd()
-}
-
-pub(super) fn map_fd(bpf: &Ebpf, name: &str) -> anyhow::Result<RawFd> {
-    bpf.map(name)
+pub(super) fn map_fd(bpf: &super::programs::KernelMaps, name: &str) -> anyhow::Result<RawFd> {
+    bpf.get(name)
         .map(map_raw_fd)
         .ok_or_else(|| anyhow::anyhow!("map '{name}' not found"))
-}
-
-fn raw_map_info(fd: RawFd) -> anyhow::Result<bpf_map_info> {
-    let mut info: bpf_map_info = unsafe { core::mem::zeroed() };
-    let mut attr: bpf_attr = unsafe { core::mem::zeroed() };
-    attr.info.bpf_fd = fd as u32;
-    attr.info.info_len = core::mem::size_of::<bpf_map_info>() as u32;
-    attr.info.info = (&mut info as *mut bpf_map_info) as u64;
-    unsafe { bpf_syscall(BPF_OBJ_GET_INFO_BY_FD as c_long, &mut attr) }
-        .map_err(|error| anyhow::anyhow!("BPF_OBJ_GET_INFO_BY_FD errno={error}"))?;
-    Ok(info)
 }
 
 fn locked_udp_decision_sequence(fd: RawFd) -> anyhow::Result<UdpDecisionSequence> {
@@ -218,7 +153,7 @@ fn validate_udp_decision_sequence_value(sequence: UdpDecisionSequence) -> anyhow
     Ok(())
 }
 
-fn validate_udp_decision_sequence_fd(fd: RawFd) -> anyhow::Result<UdpDecisionSequence> {
+pub(super) fn validate_udp_decision_sequence_fd(fd: RawFd) -> anyhow::Result<UdpDecisionSequence> {
     let info = raw_map_info(fd)?;
     validate_udp_decision_sequence_info(&info)?;
     let sequence = locked_udp_decision_sequence(fd)?;
@@ -232,16 +167,23 @@ pub fn validate_pinned_udp_decision_sequence(path: &Path) -> anyhow::Result<()> 
     validate_udp_decision_sequence_fd(map.fd().as_fd().as_raw_fd()).map(|_| ())
 }
 
-pub fn validate_loaded_udp_decision_sequence(bpf: &Ebpf) -> anyhow::Result<UdpDecisionSequence> {
+pub fn validate_loaded_udp_decision_sequence(
+    bpf: &super::programs::KernelMaps,
+) -> anyhow::Result<UdpDecisionSequence> {
     validate_udp_decision_sequence_fd(map_fd(bpf, super::super::UDP_DECISION_SEQUENCE_MAP)?)
 }
 
 #[cfg(test)]
-pub(super) fn read_udp_decision_sequence_locked(bpf: &Ebpf) -> anyhow::Result<UdpDecisionSequence> {
+pub(super) fn read_udp_decision_sequence_locked(
+    bpf: &super::programs::KernelMaps,
+) -> anyhow::Result<UdpDecisionSequence> {
     locked_udp_decision_sequence(map_fd(bpf, super::super::UDP_DECISION_SEQUENCE_MAP)?)
 }
 
-pub fn reset_udp_decision_sequence_locked(bpf: &Ebpf, generation: u32) -> anyhow::Result<()> {
+pub fn reset_udp_decision_sequence_locked(
+    bpf: &super::programs::KernelMaps,
+    generation: u32,
+) -> anyhow::Result<()> {
     let value = UdpDecisionSequence {
         next: generation << honk_ebpf_common::UDP_DECISION_GENERATION_SHIFT,
         ..Default::default()
@@ -254,7 +196,7 @@ pub fn reset_udp_decision_sequence_locked(bpf: &Ebpf, generation: u32) -> anyhow
 
 #[cfg(test)]
 pub(super) fn write_udp_decision_sequence_locked(
-    bpf: &Ebpf,
+    bpf: &super::programs::KernelMaps,
     value: &UdpDecisionSequence,
 ) -> anyhow::Result<()> {
     update_locked_udp_decision_sequence(
@@ -263,35 +205,9 @@ pub(super) fn write_udp_decision_sequence_locked(
     )
 }
 
-pub(super) fn validate_map_layout(
-    bpf: &Ebpf,
-    name: &str,
-    type_: bpf_map_type,
-    key: u32,
-    value: u32,
-    entries: u32,
-    flags: u32,
-) -> anyhow::Result<()> {
-    let info = raw_map_info(map_fd(bpf, name)?)?;
-    anyhow::ensure!(
-        info.type_ == type_ as u32
-            && info.key_size == key
-            && info.value_size == value
-            && info.max_entries == entries
-            && info.map_flags == flags,
-        "map '{name}' has incompatible lifetime layout: type={} key={} value={} entries={} flags={}",
-        info.type_,
-        info.key_size,
-        info.value_size,
-        info.max_entries,
-        info.map_flags
-    );
-    Ok(())
-}
-
 /// Streaming lookup-batch variant that keeps memory bounded to one chunk.
 pub fn bpf_lookup_batch_scan_cb<K: Pod, V: Pod>(
-    bpf: &Ebpf,
+    bpf: &super::programs::KernelMaps,
     cap: &BatchCapability,
     map: &str,
     visit: &mut BatchVisitor<'_, K, V>,
@@ -300,7 +216,7 @@ pub fn bpf_lookup_batch_scan_cb<K: Pod, V: Pod>(
 }
 
 pub(super) fn bpf_lookup_batch_scan_cb_flags<K: Pod, V: Pod>(
-    bpf: &Ebpf,
+    bpf: &super::programs::KernelMaps,
     cap: &BatchCapability,
     map: &str,
     elem_flags: u64,

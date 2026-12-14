@@ -17,22 +17,19 @@ impl SupervisorState {
                 continue;
             };
             let mut diagnostics = Vec::new();
-            match store
-                .load_nodes_with_diagnostics(subscription, &mut diagnostics)
-                .await
-            {
+            match store.load_parsed(subscription, &mut diagnostics).await {
                 Ok(Some(nodes)) => {
                     honk_config::diagnostic::report_detailed_diagnostics(&diagnostics);
-                    let count = nodes.len();
-                    if !self.add_startup_nodes(
+                    let Some(count) = self.add_startup_nodes(
                         &mut config.nodes,
+                        &config.subscriptions,
                         subscription,
                         nodes,
                         true,
                         SubscriptionUserinfo::default(),
-                    ) {
+                    ) else {
                         continue;
-                    }
+                    };
                     crate::config_diagnostics::declare_provider_diagnostics(
                         subscription,
                         &mut diagnostics,
@@ -56,6 +53,7 @@ impl SupervisorState {
                     );
                     requires_network.insert(subscription.id);
                     self.observations
+                        .loads
                         .write()
                         .get_mut(&subscription.id)
                         .unwrap()
@@ -63,6 +61,9 @@ impl SupervisorState {
                         .error = Some("cache_load_failed");
                 }
             }
+        }
+        if !self.observations.auto_update.load(Ordering::Acquire) {
+            return startup_diagnostics;
         }
 
         // Routing starts after this, so routed first fetches stay queued for
@@ -107,8 +108,7 @@ impl SupervisorState {
                         let subscription = authorized.subscription;
                         match result {
                             Some(Ok((nodes, userinfo))) => {
-                                let count = nodes.len();
-                                if self.add_startup_nodes(&mut config.nodes, &subscription, nodes, false, userinfo) {
+                                if let Some(count) = self.add_startup_nodes(&mut config.nodes, &config.subscriptions, &subscription, nodes, false, userinfo) {
                                     startup_diagnostics
                                         .replace_provider(subscription.id, diagnostics);
                                     info!(
@@ -119,7 +119,11 @@ impl SupervisorState {
                                 }
                             }
                             Some(Err(error)) => {
-                                self.fail_startup_load(subscription.id, super::super::failure_code(&error));
+                                self.fail_startup_load(
+                                    subscription.id,
+                                    super::super::failure_code(&error),
+                                    super::super::failure_stage(&error),
+                                );
                                 warn!(subscription = %subscription.name, %error, "Failed to fetch subscription");
                             }
                             None => {}
@@ -130,7 +134,7 @@ impl SupervisorState {
                         if let Some(id) = self.fetch_ids.remove(&error.id()) {
                             self.flights.remove(&id);
                             requires_network.remove(&id);
-                            self.fail_startup_load(id, "fetch_failed");
+                            self.fail_startup_load(id, "fetch_failed", None);
                         }
                         tracing::error!(%error, "Subscription startup task failed");
                     }
@@ -156,49 +160,75 @@ impl SupervisorState {
         startup_diagnostics
     }
 
-    /// Replaces the provider's nodes unless one of the new IDs is already
-    /// taken, which a runtime publication would reject as well. The check
-    /// runs before removal, so a rejection keeps the nodes accepted earlier.
+    /// Replaces the provider's nodes, less those another provider published
+    /// first, unless one of the remaining IDs is already taken, which a
+    /// runtime publication would reject as well. The check runs before
+    /// removal, so a rejection keeps the nodes accepted earlier. Returns the
+    /// number of nodes published.
     fn add_startup_nodes(
         &self,
         current: &mut Vec<Node>,
+        subscriptions: &[Subscription],
         subscription: &Subscription,
-        nodes: Vec<Node>,
+        parsed: ParsedSubscription,
         cached: bool,
         userinfo: SubscriptionUserinfo,
-    ) -> bool {
+    ) -> Option<usize> {
+        let ParsedSubscription { mut nodes, format } = parsed;
+        super::drop_nodes_published_elsewhere(current, subscriptions, subscription.id, &mut nodes);
         let mut ids: HashSet<_> = current
             .iter()
-            .filter(|node| node.subscription_id != Some(subscription.id))
+            .filter(|node| {
+                node.chain_hops().is_none() && node.subscription_id != Some(subscription.id)
+            })
             .map(|node| node.id)
             .collect();
-        let mut observations = self.observations.write();
+        let mut observations = self.observations.loads.write();
         let load = &mut observations.get_mut(&subscription.id).unwrap().load;
-        if nodes.iter().any(|node| !ids.insert(node.id)) {
+        if nodes
+            .iter()
+            .filter(|node| node.chain_hops().is_none())
+            .any(|node| !ids.insert(node.id))
+        {
             warn!(
                 subscription = %subscription.name,
                 "Subscription node ID duplicates another node; provider rejected"
             );
             load.error = Some("publication_rejected");
             load.rejection = Some("duplicate-node-id");
-            return false;
+            load.fetch = None;
+            return None;
         }
+        let count = nodes.len();
         current.retain(|node| node.subscription_id != Some(subscription.id));
         current.extend(nodes);
         *load = ProviderLoad {
             updated_at: Some(SystemTime::now()),
             userinfo,
+            format: Some(format),
             cached,
             error: None,
             rejection: None,
+            fetch: None,
         };
-        true
+        Some(count)
     }
 
-    fn fail_startup_load(&self, id: uuid::Uuid, error: &'static str) {
-        let mut observations = self.observations.write();
-        let load = &mut observations.get_mut(&id).unwrap().load;
-        load.error = Some(error);
-        load.rejection = None;
+    fn fail_startup_load(
+        &mut self,
+        id: uuid::Uuid,
+        error: &'static str,
+        fetch: Option<super::super::route::FetchFailure>,
+    ) {
+        {
+            let mut observations = self.observations.loads.write();
+            let load = &mut observations.get_mut(&id).unwrap().load;
+            load.error = Some(error);
+            load.rejection = None;
+            load.fetch = fetch;
+        }
+        if let Some(provider) = self.providers.get_mut(&id) {
+            provider.finished(Instant::now(), Some(error));
+        }
     }
 }
