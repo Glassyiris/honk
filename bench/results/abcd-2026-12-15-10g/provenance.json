@@ -1,0 +1,424 @@
+{
+  "date": "2026-12-15 UTC+08:00",
+  "binaries": {
+    "honk": {
+      "version": "honk-core v0.1.0-beta.5-674-gb8329885a",
+      "sha256": "df3fbbdabf5bcab0f825b62fa3bf53f44fdf05d489a4f884e90d4652bc1eb699",
+      "merge": "b8329885a0427a0ea90ac5f8fc80e12c02ce1afc",
+      "base": "164ca4978eab1190fb6816b890e3debc593b6206",
+      "source": "f605231430ed7661b48d44906e4c0f7cd1af8108",
+      "command": "ci/build-musl.sh honk-core --features ebpf,native-api --offline --locked"
+    },
+    "sing_tun": {
+      "version": "sing-box version 1.15.0-alpha.16",
+      "sha256": "ff5674b285befbad306dc7f3913af6570c955ba1e7116715fb71dd79759eca8a",
+      "sing_tun": "v0.9.7-0.20261130054406-f1dd9d4d8bb9",
+      "stack": "default (no with_gvisor)"
+    },
+    "sing_box_server": {
+      "version": "sing-box version 1.14.3",
+      "sha256": "768d31fa7f68debc067bb4626539498a1e8751d36a7b99e1a54bee6a23815f93"
+    },
+    "juicity_server": {
+      "version": "juicity-server version v0.4.3",
+      "sha256": "16ff506d3c8d229d7fc49e550592cbdec286ac2805909f57d8ed36506882dfc0"
+    },
+    "anytls_server": {
+      "version": "anytls-go",
+      "sha256": "c1a3a52cf3246a51b2cbf427283cde2482fe99b6868588a57786c24324ac44fa"
+    }
+  },
+  "topology": {
+    "client": "10.10.10.20, i5-13600K, Linux 6.18.23-production+truenas, private macvlan/netns, iperf3 3.18",
+    "dut": "10.10.10.70, i9-13900H (20 threads), Linux 7.2.7-cachyos, X710 i40e 10GbE 1 combined queue, private netns and cgroup",
+    "upstream": "veth to separate netns on DUT, iperf3 3.21, isolated HTTP and UDP targets",
+    "mtu": 1500,
+    "wireguard_inner_mtu": 1420,
+    "client_ip": "198.18.10.2",
+    "gateway_ip": "198.18.10.1",
+    "proxy_ip": "198.18.20.2",
+    "target_ip": "198.18.20.3",
+    "server_ports": {
+      "hy2": 18443,
+      "tuic": 12444,
+      "ss2022": 12447,
+      "ss-aead": 12453,
+      "trojan": 12446,
+      "anytls-sb": 12445,
+      "anytls-go": 12443,
+      "vision": 18444,
+      "reality": 18445,
+      "vmess": 18446,
+      "juicity": 12451,
+      "socks5": 11080,
+      "wireguard": 12452
+    }
+  },
+  "arms": {
+    "A": {
+      "engine": "honk-tc",
+      "start": {
+        "version": {
+          "meta": true,
+          "premium": true,
+          "version": "honk v0.1.0-beta.5-674-gb8329885a"
+        },
+        "cgroup_hooks": 6,
+        "negative_control": 2,
+        "started": "2026-12-14T18:15:14.392+00:00",
+        "load1": 1.22216796875
+      },
+      "end": {
+        "version": {
+          "meta": true,
+          "premium": true,
+          "version": "honk v0.1.0-beta.5-674-gb8329885a"
+        },
+        "cgroup_hooks": 6,
+        "ended": "2026-12-14T18:19:46.998+00:00",
+        "load1": 3.904296875,
+        "drop_delta": [
+          851,
+          0,
+          48,
+          803,
+          0
+        ]
+      },
+      "vmess_control": {
+        "start": {
+          "version": {
+            "meta": true,
+            "premium": true,
+            "version": "honk v0.1.0-beta.5-674-gb8329885a"
+          },
+          "cgroup_hooks": 6,
+          "negative_control": 2,
+          "started": "2026-12-14T18:33:23.238+00:00",
+          "load1": 2.74609375
+        },
+        "end": {
+          "version": {
+            "meta": true,
+            "premium": true,
+            "version": "honk v0.1.0-beta.5-674-gb8329885a"
+          },
+          "cgroup_hooks": 6,
+          "ended": "2026-12-14T18:33:43.047+00:00",
+          "load1": 2.02783203125,
+          "drop_delta": [
+            0,
+            0,
+            0,
+            0,
+            0
+          ]
+        }
+      }
+    },
+    "B": {
+      "engine": "honk-xdp",
+      "start": {
+        "version": {
+          "meta": true,
+          "premium": true,
+          "version": "honk v0.1.0-beta.5-674-gb8329885a"
+        },
+        "xsk_modes": [
+          "zerocopy"
+        ],
+        "negative_control": 2,
+        "started": "2026-12-14T18:19:51.662+00:00",
+        "load1": 3.67138671875
+      },
+      "end": {
+        "version": {
+          "meta": true,
+          "premium": true,
+          "version": "honk v0.1.0-beta.5-674-gb8329885a"
+        },
+        "xsk_modes": [
+          "zerocopy"
+        ],
+        "ended": "2026-12-14T18:24:21.508+00:00",
+        "load1": 4.31787109375,
+        "drop_delta": [
+          0,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "vmess_control": {
+        "start": {
+          "version": {
+            "meta": true,
+            "premium": true,
+            "version": "honk v0.1.0-beta.5-674-gb8329885a"
+          },
+          "xsk_modes": [
+            "zerocopy"
+          ],
+          "negative_control": 2,
+          "started": "2026-12-14T18:33:47.742+00:00",
+          "load1": 1.865234375
+        },
+        "end": {
+          "version": {
+            "meta": true,
+            "premium": true,
+            "version": "honk v0.1.0-beta.5-674-gb8329885a"
+          },
+          "xsk_modes": [
+            "zerocopy"
+          ],
+          "ended": "2026-12-14T18:34:07.374+00:00",
+          "load1": 2.03173828125,
+          "drop_delta": [
+            0,
+            0,
+            0,
+            0,
+            0
+          ]
+        }
+      }
+    },
+    "C": {
+      "engine": "honk-tun",
+      "start": {
+        "version": {
+          "meta": true,
+          "premium": true,
+          "version": "honk v0.1.0-beta.5-674-gb8329885a"
+        },
+        "tun_queues": 1,
+        "negative_control": 2,
+        "started": "2026-12-14T18:24:26.276+00:00",
+        "load1": 4.1318359375
+      },
+      "end": {
+        "version": {
+          "meta": true,
+          "premium": true,
+          "version": "honk v0.1.0-beta.5-674-gb8329885a"
+        },
+        "tun_queues": 1,
+        "ended": "2026-12-14T18:28:56.494+00:00",
+        "load1": 3.3896484375,
+        "drop_delta": [
+          0,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "vmess_control": {
+        "start": {
+          "version": {
+            "meta": true,
+            "premium": true,
+            "version": "honk v0.1.0-beta.5-674-gb8329885a"
+          },
+          "tun_queues": 1,
+          "negative_control": 2,
+          "started": "2026-12-14T18:34:11.715+00:00",
+          "load1": 2.02880859375
+        },
+        "end": {
+          "version": {
+            "meta": true,
+            "premium": true,
+            "version": "honk v0.1.0-beta.5-674-gb8329885a"
+          },
+          "tun_queues": 1,
+          "ended": "2026-12-14T18:34:31.268+00:00",
+          "load1": 1.662109375,
+          "drop_delta": [
+            0,
+            0,
+            0,
+            0,
+            0
+          ]
+        }
+      }
+    },
+    "D": {
+      "engine": "sing-tun",
+      "start": {
+        "version": {
+          "meta": true,
+          "premium": true,
+          "version": "sing-box 1.15.0-alpha.16"
+        },
+        "tun_queues": 1,
+        "negative_control": 2,
+        "started": "2026-12-14T18:29:01.099+00:00",
+        "load1": 3.1181640625
+      },
+      "end": {
+        "version": {
+          "meta": true,
+          "premium": true,
+          "version": "sing-box 1.15.0-alpha.16"
+        },
+        "tun_queues": 1,
+        "ended": "2026-12-14T18:33:16.722+00:00",
+        "load1": 2.8984375,
+        "drop_delta": [
+          0,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "vmess_control": {
+        "start": {
+          "version": {
+            "meta": true,
+            "premium": true,
+            "version": "sing-box 1.15.0-alpha.16"
+          },
+          "tun_queues": 1,
+          "negative_control": 2,
+          "started": "2026-12-14T18:34:35.568+00:00",
+          "load1": 1.52880859375
+        },
+        "end": {
+          "version": {
+            "meta": true,
+            "premium": true,
+            "version": "sing-box 1.15.0-alpha.16"
+          },
+          "tun_queues": 1,
+          "ended": "2026-12-14T18:34:55.237+00:00",
+          "load1": 1.24169921875,
+          "drop_delta": [
+            0,
+            0,
+            0,
+            0,
+            0
+          ]
+        }
+      }
+    }
+  },
+  "unsupported": {
+    "D/juicity": "sing-box check: unknown outbound type: juicity"
+  },
+  "ports_iperf_http_echo": {
+    "direct": [
+      5300,
+      8080,
+      53530
+    ],
+    "hy2": [
+      5201,
+      8001,
+      53531
+    ],
+    "tuic": [
+      5202,
+      8002,
+      53532
+    ],
+    "ss2022": [
+      5203,
+      8003,
+      53533
+    ],
+    "trojan": [
+      5204,
+      8004,
+      53534
+    ],
+    "anytls-sb": [
+      5205,
+      8005,
+      53535
+    ],
+    "anytls-go": [
+      5206,
+      8006,
+      53536
+    ],
+    "vision": [
+      5207,
+      8007,
+      53537
+    ],
+    "reality": [
+      5208,
+      8008,
+      53538
+    ],
+    "vmess": [
+      5209,
+      8009,
+      53539
+    ],
+    "juicity": [
+      5210,
+      8010,
+      53540
+    ],
+    "socks5": [
+      5211,
+      8011,
+      53541
+    ],
+    "wireguard": [
+      5212,
+      8012,
+      53542
+    ],
+    "ss-aead": [
+      5213,
+      8013,
+      53543
+    ]
+  },
+  "samples": {
+    "layout": "One line per measured cell, in execution order; UTC times, seconds unless noted. load1 = DUT one-minute load average.",
+    "tcp": "iperf3 -4 -R -J -t 12, single stream. http = [start lag ms, elapsed ms or null, error or null] per request; 200 fresh HTTP/1.1 connections, 1 KiB HTTP 200, 1.5 s timeout, deadlines at 1 s + i * 50 ms.",
+    "udp": "iperf3 -4 -R -J -t 6 -u -b 10G -l 1200. rx pps = rx.bytes / 1200 / rx.seconds. tx pps = tx.packets / tx.seconds. Loss from rx.lost_percent.",
+    "echo": "Idle 32-byte UDP RTTs in ms before load, 2 ms sleep between requests; 400 ms timeout. Exact source and payload required.",
+    "quantiles": "nearest rank: sort successes, take 1-based ceil(n * p / 100); failures counted separately.",
+    "cpu": "100 * delta process ticks / 100 / elapsed; wall seconds include remote command overhead. One logical CPU = 100%. VmRSS sampled after the command.",
+    "guards": "negative_control = blocked packets before start. drop_delta and guard_drop_delta = [DUT forward to target, upstream non-direct target drops, ICMP port unreachable, TCP, UDP] packets; the final three classify the first. Counters are read in separate calls so per-cell differences need not sum exactly. carrier_bytes = ingress bytes by upstream listener port (Direct = target address), not payload bytes.",
+    "interval_bytes": "iperf3 receiver bytes per reported interval; rx and tx are end.sum_received and end.sum_sent.",
+    "profiles": "primary: 55 attempted cells. vmess_control: 4 further cells with TCP -b 100M and UDP -b 24M, otherwise identical. Each arm runs in a fresh engine process per profile. CSV blanks are invalid windows, not zero. A UDP run with any empty one-second receive interval in the six-second window is marked stalled even if iperf exits successfully. See error, interval_bytes and HTTP attempts in the JSONL.",
+    "commands": "iperf3 -4 -c 198.18.20.3 -p PORT -B 198.18.10.2 -R -J --connect-timeout 2500 --rcv-timeout 5000 plus the transport-specific flags. 16 HTTP workers; schedule from iperf launch."
+  },
+  "post_run_checks": {
+    "matched_before_after": [
+      "dev",
+      "mtu",
+      "state",
+      "addr",
+      "chan",
+      "offloads",
+      "cgroup",
+      "hooks",
+      "management",
+      "ns",
+      "peer",
+      "ipv6"
+    ],
+    "lab_cgroup_removed": true
+  },
+  "sha256": {
+    "samples.jsonl": "da38daef1802ce28bf87b5b2b436c561de088923d5291f2eb6ed5fd0605cd311",
+    "summary.csv": "2c1193cee5dbbde7a30b188ba39ee980930984a0584b6b3877478448beea080d"
+  },
+  "configuration": {
+    "honk": "dial_mode ip, nfqueue_enable false, per-port fixed groups including Direct. A: TC (LAN X710, WAN veth); B: LAN X710, xsk auto, workers 1, poll_mode event; C: queues 1, host_facts false.",
+    "tun": "MTU 1500, 198.18.63.1/32, capture only 198.18.20.3/32, table 202, priority 1200; D: multi_queue false, stack omitted.",
+    "protocols": "TUIC Cubic, SS 2022-blake3-aes-128-gcm and aes-128-gcm, VLESS REALITY with and without Vision, XUDP on both; VMess AEAD AES-128-GCM over TCP, honk UoT v2 vs sing-box default UDP framing. WireGuard kernel peer. Local TLS handshake target for REALITY. AnyTLS-Go uses a lab-only self-signed certificate."
+  }
+}

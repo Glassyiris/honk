@@ -1,11 +1,136 @@
 # Benchmark Lab and Results
 
-This document describes the reproducible honk benchmark environment and
-same-host A/B/C results against [dae](https://github.com/daeuniverse/dae) and
-[sing-box](https://github.com/SagerNet/sing-box). Dated results retain their
-original binaries and server fixtures; the newest campaign appears first.
+The latest run compares three honk datapaths with [sing-box](https://github.com/SagerNet/sing-box) TUN. Earlier comparisons with [dae](https://github.com/daeuniverse/dae) and other engines retain their original topologies, binaries and server fixtures.
+
+## 2026-12-15 · 10 GbE protocol comparison (A/B/C/D)
+
+**A = honk-tc, B = honk-xdp, C = honk-tun, D = sing-tun 1.15.** All four used `10.10.10.20` as the traffic source. On Direct, B received UDP at **599,690 pps**, but its loaded HTTP p99 reached **1,002.26 ms**. Ten of 200 requests took at least one second; all ten are included.
+
+Each column is the median across the **11 proxy cases** that completed the full-load tests on all four arms. This excludes Direct, VMess and Juicity. Latencies are medians of per-case percentiles, not percentiles of pooled requests. One run cannot establish small differences as repeatable.
+
+| Engine | TCP Mbps | UDP pps | HTTP p95 / p99 (ms) | UDP RTT p95 / p99 (ms) |
+| --- | --- | --- | --- | --- |
+| A · honk-tc | 8752.6 | 194,822 | 6.54 / 8.77 | 0.52 / 0.91 |
+| B · honk-xdp | 9017.0 | 292,560 | 6.35 / 11.76 | 0.44 / 0.64 |
+| C · honk-tun | 8581.4 | 317,198 | 7.76 / 10.76 | 0.86 / 1.15 |
+| D · sing-tun 1.15 | 8003.8 | 307,065 | 5.27 / 9.09 | 0.90 / 1.15 |
+
+B had the highest median TCP throughput and C the highest median UDP packet rate in this run. Comparing the two TUN stacks case by case, C exceeded D on TCP throughput in 9 of 11 cases but on UDP received pps in only 4 of 11. The medians do not predict which stack led on a given protocol.
+
+### Setup and interpretation
+
+The i5-13600K client used a private macvlan and network namespace. On `10.10.10.70` (i9-13900H, Linux `7.2.7-cachyos`), each engine ran once in A → B → C → D order, one protocol at a time. Traffic entered via an Intel X710 (i40e, one queue, MTU 1500) and crossed a veth to servers and targets in a separate namespace on the same host. They shared CPU with the engine. This is neither a two-NIC forwarding test nor directly comparable to the December 4 KVM/veth run.
+
+A/B/C shared the static musl build of `bench` merge `b8329885a` (source `refactor/layer`: `f60523143`), with eBPF and rprx enabled and NFQUEUE off. A used a private lab cgroup. B ran one worker in Event mode; AF_XDP reported `zerocopy` before and after the run. C/D each had one verified TUN queue and MTU 1500. D used the default Go stack in `sing-box 1.15.0-alpha.16`, built without `with_gvisor`.
+
+Each case ran in this order: ① 200 idle 32-byte UDP echoes; ② a single reverse TCP stream (`iperf3 -R -t 12`) with 200 fresh HTTP connections at 50 ms intervals starting one second after launch, each checking a 1 KiB response; ③ a single reverse UDP stream (`-R -u -t 6 -b 10G -l 1200`). Percentiles use rank `ceil(n × p)` among successful samples, with p = 0.95 or 0.99.
+
+The servers were sing-box 1.14.3, anytls-go, Juicity v0.4.3 and a kernel WireGuard peer. SS 2022 and SS AEAD used `2022-blake3-aes-128-gcm` and `aes-128-gcm`, respectively. Both VLESS cases used REALITY and XUDP. VMess used AES-128-GCM, with UoT v2 for UDP on honk and default UDP framing on D. These measurements compare configured stacks, not isolated protocol implementations.
+
+### TCP receiver throughput (Mbps)
+
+`—` means an incomplete or stalled transfer, not zero. `N/A` means this sing-box build has no Juicity outbound.
+
+| Protocol | A · honk-tc | B · honk-xdp | C · honk-tun | D · sing-tun 1.15 |
+| --- | --- | --- | --- | --- |
+| Direct | 9396.1 | 8933.7 | 9400.6 | 8943.4 |
+| Hysteria2 | 3324.9 | 3662.2 | 3345.9 | 3137.4 |
+| TUIC | 5849.7 | 4211.3 | 5893.9 | 4839.6 |
+| SS 2022 | 9400.1 | 8974.5 | 9023.2 | 8535.6 |
+| SS AEAD | 9312.4 | 8079.4 | 8101.1 | 7558.8 |
+| Trojan | 9193.0 | 9017.0 | 9302.8 | 8889.0 |
+| AnyTLS (sing-box) | 8217.3 | 9071.2 | 8581.4 | 8003.8 |
+| AnyTLS (Go) | 9390.6 | 9028.8 | 9381.2 | 7258.4 |
+| VLESS Vision + REALITY | 8752.6 | 9108.4 | 9297.4 | 8883.9 |
+| VLESS REALITY | 7975.2 | 9035.8 | 7808.7 | 8838.3 |
+| VMess | — | — | — | 7492.1 |
+| SOCKS5 | 9397.2 | 9158.6 | 8814.2 | 9363.6 |
+| WireGuard | 5185.3 | 5444.0 | 4891.7 | 4118.5 |
+| Juicity | 4794.6 | 4457.1 | 2735.4 | N/A |
+
+### UDP received pps / loss
+
+Pps counts application datagrams, not NIC frames: received bytes / 1200 / receiver seconds. The requested rate was 10 Gbps; actual sender pps is in the CSV. Loss is from the iperf3 receiver under overload, not normal network loss.
+
+| Protocol | A · honk-tc | B · honk-xdp | C · honk-tun | D · sing-tun 1.15 |
+| --- | --- | --- | --- | --- |
+| Direct | 383,576 / 26.74% | 599,690 / 2.15% | 508,359 / 0.77% | 569,368 / 3.59% |
+| Hysteria2 | 76,952 / 88.35% | 84,473 / 87.36% | 78,345 / 88.00% | 92,108 / 85.79% |
+| TUIC | 79,898 / 88.05% | 90,783 / 86.53% | 88,170 / 86.47% | 101,713 / 84.17% |
+| SS 2022 | 286,367 / 47.89% | 380,339 / 33.03% | 428,982 / 25.06% | 307,065 / 46.39% |
+| SS AEAD | 223,653 / 61.46% | 265,431 / 53.72% | 263,455 / 54.76% | 209,018 / 62.79% |
+| Trojan | 246,704 / 60.96% | 292,560 / 53.43% | 401,503 / 32.74% | 341,750 / 44.08% |
+| AnyTLS (sing-box) | 106,750 / 82.88% | 107,808 / 82.47% | 115,320 / 81.61% | 151,292 / 74.59% |
+| AnyTLS (Go) | 102,501 / 84.40% | 116,008 / 81.84% | 116,556 / 82.22% | 121,984 / 81.45% |
+| VLESS Vision + REALITY | 194,822 / 70.39% | 358,257 / 42.52% | 343,322 / 45.58% | 343,934 / 44.45% |
+| VLESS REALITY | 179,127 / 72.45% | 356,533 / 41.11% | 344,654 / 45.13% | 346,977 / 44.59% |
+| VMess | — | — | — | 329,048 / 47.34% |
+| SOCKS5 | 271,777 / 54.07% | 324,681 / 44.36% | 317,198 / 45.89% | 349,875 / 39.78% |
+| WireGuard | 199,815 / 63.00% | 422,496 / 25.96% | 444,657 / 25.34% | 332,785 / 41.86% |
+| Juicity | 115,469 / 82.55% | 113,488 / 82.30% | 121,186 / 81.43% | N/A |
+
+### HTTP p95 / p99 under TCP load (ms)
+
+All 10,400 requests in valid windows succeeded; maximum start lag was 0.93 ms. Each arm ran at its own throughput, not at a matched rate.
+
+| Protocol | A · honk-tc | B · honk-xdp | C · honk-tun | D · sing-tun 1.15 |
+| --- | --- | --- | --- | --- |
+| Direct | 3.97 / 5.93 | 9.47 / 1002.26 | 3.12 / 3.43 | 3.73 / 4.15 |
+| Hysteria2 | 2.33 / 5.32 | 2.48 / 8.72 | 2.09 / 4.32 | 2.74 / 5.33 |
+| TUIC | 9.72 / 13.55 | 10.88 / 11.76 | 7.76 / 9.22 | 2.85 / 3.05 |
+| SS 2022 | 4.86 / 7.93 | 3.74 / 5.37 | 7.18 / 9.24 | 4.56 / 8.70 |
+| SS AEAD | 6.44 / 8.30 | 4.16 / 6.74 | 8.77 / 11.20 | 4.18 / 5.89 |
+| Trojan | 3.74 / 5.91 | 10.61 / 16.54 | 9.46 / 11.31 | 8.89 / 13.42 |
+| AnyTLS (sing-box) | 7.49 / 13.14 | 6.35 / 10.62 | 6.77 / 10.76 | 6.08 / 12.77 |
+| AnyTLS (Go) | 6.54 / 8.77 | 5.61 / 13.26 | 6.64 / 8.91 | 4.97 / 9.09 |
+| VLESS Vision + REALITY | 11.61 / 16.95 | 17.32 / 19.24 | 13.55 / 19.62 | 14.40 / 20.54 |
+| VLESS REALITY | 14.63 / 18.16 | 10.56 / 12.71 | 11.07 / 13.22 | 10.41 / 14.07 |
+| VMess | — | — | — | 4.54 / 6.58 |
+| SOCKS5 | 3.14 / 3.85 | 2.62 / 4.81 | 4.48 / 7.64 | 5.27 / 8.62 |
+| WireGuard | 16.11 / 17.28 | 14.43 / 19.32 | 14.27 / 16.70 | 18.12 / 20.80 |
+| Juicity | 3.41 / 4.27 | 3.51 / 4.43 | 6.03 / 7.66 | N/A |
+
+### Idle UDP echo RTT p95 / p99 (ms)
+
+All 11,000 echoes across the 55 primary cases succeeded. Echo and throughput were measured separately; a successful echo does not establish sustained delivery.
+
+| Protocol | A · honk-tc | B · honk-xdp | C · honk-tun | D · sing-tun 1.15 |
+| --- | --- | --- | --- | --- |
+| Direct | 0.29 / 0.33 | 0.54 / 0.64 | 0.42 / 0.50 | 0.52 / 0.60 |
+| Hysteria2 | 0.43 / 0.91 | 0.93 / 1.10 | 0.51 / 2.96 | 1.28 / 1.44 |
+| TUIC | 0.51 / 0.85 | 0.45 / 0.55 | 0.37 / 0.43 | 1.27 / 1.70 |
+| SS 2022 | 0.44 / 0.57 | 0.44 / 0.58 | 0.43 / 0.49 | 0.59 / 0.71 |
+| SS AEAD | 0.49 / 0.69 | 0.38 / 0.42 | 0.86 / 0.97 | 0.73 / 1.29 |
+| Trojan | 0.52 / 0.64 | 0.42 / 0.49 | 1.06 / 1.21 | 0.82 / 0.90 |
+| AnyTLS (sing-box) | 1.35 / 4.31 | 0.62 / 0.68 | 0.44 / 0.75 | 0.99 / 1.19 |
+| AnyTLS (Go) | 0.90 / 1.14 | 0.49 / 0.64 | 0.86 / 1.15 | 1.00 / 1.15 |
+| VLESS Vision + REALITY | 1.08 / 1.23 | 0.42 / 0.65 | 1.05 / 1.17 | 1.05 / 1.15 |
+| VLESS REALITY | 1.02 / 1.21 | 0.43 / 0.53 | 0.74 / 0.97 | 0.52 / 0.62 |
+| VMess | 0.89 / 1.11 | 0.44 / 0.68 | 1.02 / 1.54 | 1.05 / 1.20 |
+| SOCKS5 | 0.40 / 0.43 | 0.48 / 0.98 | 1.03 / 1.35 | 0.79 / 0.87 |
+| WireGuard | 0.58 / 1.31 | 0.44 / 0.68 | 1.07 / 1.31 | 0.90 / 1.08 |
+| Juicity | 0.64 / 0.81 | 0.40 / 1.28 | 1.01 / 1.57 | N/A |
+
+### Rate-limited VMess control
+
+The main VMess TCP transfers on A/B/C timed out on receive, so HTTP percentiles from those windows are excluded. UDP also timed out on A/C. B’s UDP command exited successfully but received 65,535 datagrams in the first second and none in the next five. Fresh processes repeated VMess on all four arms at 100 Mbps TCP and 24 Mbps UDP (2,500 pps), otherwise unchanged. This control measures only that load and does not replace the main run.
+
+| Engine | TCP Mbps | UDP pps / loss | HTTP p95 / p99 (ms) | UDP RTT p95 / p99 (ms) |
+| --- | --- | --- | --- | --- |
+| A · honk-tc | 100.4 | 2,515 / 0.05% | 3.70 / 4.47 | 1.01 / 1.18 |
+| B · honk-xdp | 100.1 | 2,500 / 0.00% | 3.87 / 7.05 | 1.22 / 1.42 |
+| C · honk-tun | 100.0 | 2,500 / 0.00% | 2.16 / 4.30 | 0.32 / 0.41 |
+| D · sing-tun 1.15 | 100.0 | 2,500 / 0.00% | 4.64 / 6.70 | 0.78 / 0.95 |
+
+### Path checks and records
+
+Before each start, the HTTP negative control was blocked with the engine off. In the main run the FORWARD rule dropped 851 packets on A (803 TCP and 48 ICMP port-unreachable), none on B/C/D. Without per-packet records the cause of those 803 TCP drops is undetermined. The upstream guard against plain access to proxied target ports recorded no hits. The corresponding server counters advanced in every case. Post-run network checks matched the pre-run snapshots on both hosts.
+
+[Metrics, CPU and RSS](../bench/results/abcd-2026-12-15-10g/summary.csv) · [Probe samples and transfer records](../bench/results/abcd-2026-12-15-10g/samples.jsonl) · [Versions, hashes and checks](../bench/results/abcd-2026-12-15-10g/provenance.json)
 
 ## Lab topology
+
+The following reference setup and methodology apply to earlier runs, not to the four-arm 10 GbE test above.
 
 ```text
 ┌──────────────────────────────────────┐       ┌─────────────────────────────┐
@@ -62,7 +187,7 @@ original binaries and server fixtures; the newest campaign appears first.
   are not a server-version regression baseline.
 - The 2026-08-08 proxy matrix covers every endpoint configured at that time:
   HY2, TUIC, SS2022, Trojan, two AnyTLS servers, VLESS Vision/REALITY, and
-  VMess. No SOCKS5 endpoint is available. Juicity was absent from that matrix;
+  VMess. No SOCKS5 endpoint was configured then. Juicity was absent from that matrix;
   a dedicated 2026-08-26 comparison against the existing Go server is reported
   below. The older Juicity direct-UDP offload result is not a proxy comparison.
 - REALITY fixtures need a `dest` this host can actually reach. A dest whose
